@@ -55,6 +55,32 @@ def test_terminal_run_is_selected_only_for_explicit_terminal_requests():
     assert router.select_for_request("Dimmi una curiosità", declarations) == []
 
 
+@pytest.mark.parametrize(
+    ("phrase", "expected"),
+    [
+        ("Salva idea: un'app accessibile", "idea_save"),
+        ("Ho un'idea", "idea_save"),
+        ("Prendi nota di un'idea", "idea_save"),
+        ("Mostra le mie idee", "idea_list"),
+        ("Che idee ho?", "idea_list"),
+        ("Ricordami l'idea del dizionario tra 3 giorni", "idea_remind"),
+        ("Cancella idea del dizionario", "idea_delete"),
+        ("Cerca info sull'idea del dizionario", "idea_research"),
+    ],
+)
+def test_idea_phrases_route_to_idea_actions(phrase, expected):
+    declarations = [decl(f"idea_{name}") for name in (
+        "save", "list", "remind", "delete", "research"
+    )]
+
+    selected = names(ToolRouter().select_for_request(phrase, declarations))
+    assert expected in selected
+    if expected in {"idea_remind", "idea_delete", "idea_research"}:
+        assert "idea_list" in selected
+    else:
+        assert selected == {expected}
+
+
 def test_computer_use_tools_are_selected_for_perception_and_input_requests():
     declarations = [
         decl("computer_perception"),

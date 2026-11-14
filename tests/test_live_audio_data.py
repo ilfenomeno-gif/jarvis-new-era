@@ -70,6 +70,33 @@ def test_closed_live_socket_requests_reconnect_without_sending(method, closed_be
         assert not live._session_ready_event.is_set()
         assert live._last_live_send == 123.0
         assert send.await_count == (0 if closed_before_send else 1)
+        if method == "send_client_content":
+            assert main.JarvisLive._live_turn_tracker(live).current(session) == (
+                None, None
+            )
+
+    asyncio.run(scenario())
+
+
+def test_send_live_tracks_unscoped_client_content_without_a_task_id():
+    async def scenario():
+        session = SimpleNamespace(send_client_content=AsyncMock())
+        live = SimpleNamespace(
+            session=session,
+            _session_ready_event=asyncio.Event(),
+        )
+
+        assert await main.JarvisLive._send_live(
+            live,
+            "send_client_content",
+            session=session,
+            turns={"parts": [{"text": "announcement"}]},
+            turn_complete=True,
+        )
+
+        token, task_id = main.JarvisLive._live_turn_tracker(live).current(session)
+        assert token is not None
+        assert task_id is None
 
     asyncio.run(scenario())
 
@@ -144,6 +171,74 @@ def test_receive_socket_close_requests_reconnect():
         await main.JarvisLive._receive_audio(live)
         assert idle == [True]
         assert live._reconnect_event.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_live_tool_turn_chain_keeps_its_queue_task_id_until_final_response():
+    async def scenario():
+        calls = [
+            SimpleNamespace(id=f"call-{index}", name=f"tool-{index}", args={})
+            for index in range(2)
+        ]
+        responses = [
+            SimpleNamespace(
+                server_content=SimpleNamespace(
+                    input_transcription=None,
+                    model_turn=None,
+                    output_transcription=None,
+                    turn_complete=True,
+                ),
+                tool_call=SimpleNamespace(function_calls=[call]),
+            )
+            for call in calls
+        ]
+        responses.append(SimpleNamespace(
+            server_content=SimpleNamespace(
+                input_transcription=None,
+                model_turn=None,
+                output_transcription=None,
+                turn_complete=True,
+            ),
+            tool_call=None,
+        ))
+
+        class Session:
+            async def receive(self):
+                for response in responses:
+                    yield response
+                raise ConnectionClosedError(None, None)
+
+            async def send_tool_response(self, **_kwargs):
+                return None
+
+        session = Session()
+        live = SimpleNamespace(
+            session=session,
+            _brain_router=SimpleNamespace(backend="gemini"),
+            _tools_used=set(),
+            _turn_done_event=asyncio.Event(),
+            _wake_word_gate=None,
+            _interrupted=False,
+            _pending_vision=None,
+            _vision_close_pending=False,
+            _session_ready_event=asyncio.Event(),
+            _reconnect_event=asyncio.Event(),
+            _set_task_idle=lambda _idle: None,
+        )
+        live._session_ready_event.set()
+        main.JarvisLive._live_turn_tracker(live).register(session, "queued-task")
+        observed_task_ids = []
+
+        async def execute_tool(_call, *, task_id=None):
+            observed_task_ids.append(task_id)
+            return SimpleNamespace(response={})
+
+        live._execute_voice_tool_or_error = execute_tool
+
+        await main.JarvisLive._receive_audio(live)
+
+        assert observed_task_ids == ["queued-task", "queued-task"]
 
     asyncio.run(scenario())
 

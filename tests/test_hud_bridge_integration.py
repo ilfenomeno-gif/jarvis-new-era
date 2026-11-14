@@ -171,7 +171,8 @@ def test_live_text_command_waits_for_reconnect_and_uses_ready_session():
         jarvis._live_send_lock = asyncio.Lock()
         pending = asyncio.create_task(
             jarvis._send_live_text_content(
-                {"parts": [{"text": "second prompt"}]}
+                {"parts": [{"text": "second prompt"}]},
+                task_id="queued-task",
             )
         )
         await asyncio.sleep(0)
@@ -185,6 +186,7 @@ def test_live_text_command_waits_for_reconnect_and_uses_ready_session():
             "turns": {"parts": [{"text": "second prompt"}]},
             "turn_complete": True,
         }]
+        assert jarvis._live_turn_tracker().current(jarvis.session)[1] == "queued-task"
 
     asyncio.run(scenario())
 

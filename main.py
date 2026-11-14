@@ -34,6 +34,7 @@ import re
 import threading
 import time
 import traceback
+import uuid
 from collections.abc import Coroutine
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime
@@ -47,6 +48,26 @@ def _live_log(message: str, level: int = logging.INFO) -> None:
     else:
         logging.getLogger(__name__).log(level, "%s", message.removeprefix("[JARVIS] "),
                                         extra={"component": "core.live"})
+
+
+def _tool_arguments_for_log(name: str, arguments: dict) -> dict:
+    if name.startswith("idea_"):
+        safe_fields = {
+            "idea_id",
+            "category",
+            "status",
+            "consent",
+            "limit",
+            "remind_at",
+            "when",
+        }
+        return {key: value for key, value in arguments.items() if key in safe_fields}
+    return arguments
+
+
+def _tool_result_for_log(name: str, result: object) -> str:
+    return "[REDACTED]" if name.startswith("idea_") else str(result)[:80]
+
 
 import numpy as np
 import sounddevice as sd
@@ -92,7 +113,7 @@ from core.accessibility import (
 )
 from core.action_loader import discover_actions
 from core.brain_router import get_router, ollama_tool_declarations
-from core.cancel_signal import CancelSignal
+from core.cancel_signal import CancelSignal, CommandCancelled
 from core.dependency_installer import (
     install_missing_module,
     run_with_missing_dependency_retry,
@@ -168,8 +189,16 @@ _VISION_QUEUE_WATCHDOG_SECONDS = 150.0
 
 
 class _QueueCommandState:
-    def __init__(self, name: str, timeout: float, watchdog_timeout: float) -> None:
+    def __init__(
+        self,
+        name: str,
+        timeout: float,
+        watchdog_timeout: float,
+        *,
+        task_id: str,
+    ) -> None:
         self._lock = threading.Lock()
+        self.task_id = task_id
         self.name = name
         self.timeout = timeout
         self.watchdog_timeout = watchdog_timeout
@@ -191,6 +220,42 @@ class _QueueCommandState:
                 self.watchdog_timeout,
                 self.started_at,
                 self.started_at + self.timeout,
+            )
+
+
+class _LiveTurnCorrelator:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._turns: collections.deque[tuple[str, object, str | None]] = (
+            collections.deque()
+        )
+
+    def register(self, session: object, task_id: str | None) -> str:
+        token = uuid.uuid4().hex
+        with self._lock:
+            self._turns.append((token, session, task_id))
+        return token
+
+    def current(self, session: object) -> tuple[str | None, str | None]:
+        with self._lock:
+            for token, bound_session, task_id in self._turns:
+                if bound_session is session:
+                    return token, task_id
+        return None, None
+
+    def finish(self, token: str | None) -> None:
+        if token is None:
+            return
+        with self._lock:
+            for index, (pending_token, _session, _task_id) in enumerate(self._turns):
+                if pending_token == token:
+                    del self._turns[index]
+                    return
+
+    def discard_session(self, session: object) -> None:
+        with self._lock:
+            self._turns = collections.deque(
+                turn for turn in self._turns if turn[1] is not session
             )
 
 # RMS below which 16-bit PCM is treated as room silence; above _LEVEL_FULL it
@@ -1246,6 +1311,7 @@ class JarvisLive:
         self._command_idle_event = threading.Event()
         self._command_idle_event.set()
         self._command_worker_active = threading.Event()
+        self._queue_task_context = threading.local()
         self._is_processing = False
         self._active_tool_lock = threading.Lock()
         self._active_tool_count = 0
@@ -1253,6 +1319,7 @@ class JarvisLive:
         self._vision_operation_lock = threading.RLock()
         self._vision_cancel_event = None
         self._barge_in_active = threading.Event()
+        self._live_turn_correlator = _LiveTurnCorrelator()
         self._command_fifo = queue.Queue()
         self._command_worker_thread = threading.Thread(
             target=self._run_command_queue,
@@ -1271,9 +1338,15 @@ class JarvisLive:
         if self._context_engine is not None:
             self._context_engine.set_busy_provider(lambda: JarvisLive._proactive_busy(self))
         self._ambient = AmbientPresence(self._context_engine)
+        idea_incubator = None
+        if os.environ.get("JARVIS_IDEA_INCUBATOR") == "1":
+            from core.idea_incubator import IdeaIncubator
+
+            idea_incubator = IdeaIncubator()
         self._proactive = ProactiveEngine(
             self._context_engine, self._queue_proactive_event, ambient=self._ambient,
             is_busy=lambda: JarvisLive._proactive_busy(self),
+            idea_incubator=idea_incubator,
         )
         from core.focus_mode import FocusModeController
 
@@ -1490,7 +1563,9 @@ class JarvisLive:
         if not opened:
             raise RuntimeError("The external browser could not be opened")
 
-    def _set_task_idle(self, idle: bool) -> None:
+    def _set_task_idle(self, idle: bool, *, task_id: str | None = None) -> None:
+        if task_id is not None and not self._queue_task_is_active(task_id):
+            return
         command_idle_event = getattr(self, "_command_idle_event", None)
         if command_idle_event is not None:
             if idle:
@@ -1520,6 +1595,8 @@ class JarvisLive:
                 return
 
             def update_events() -> None:
+                if task_id is not None and not self._queue_task_is_active(task_id):
+                    return
                 if clear_turn_done and turn_done_event is not None:
                     turn_done_event.clear()
                 if changed:
@@ -1531,6 +1608,12 @@ class JarvisLive:
                 loop.call_soon_threadsafe(update_events)
             else:
                 update_events()
+
+    def _set_task_idle_for_command(self, idle: bool, task_id: str | None) -> None:
+        if task_id is None:
+            self._set_task_idle(idle)
+        else:
+            self._set_task_idle(idle, task_id=task_id)
 
     @staticmethod
     def _connector_registry():
@@ -2081,6 +2164,9 @@ class JarvisLive:
     @staticmethod
     def _live_connection_closed(live, session) -> None:
         _live_log("[LIVE] Sessione chiusa, salto l'invio", logging.WARNING)
+        correlator = getattr(live, "_live_turn_correlator", None)
+        if correlator is not None:
+            correlator.discard_session(session)
         if session is not None and session is not getattr(live, "session", None):
             return
         live._session_closed = True
@@ -2124,24 +2210,46 @@ class JarvisLive:
         return True
 
     @staticmethod
-    async def _send_live(live, method: str, *, session=None, **payload) -> bool:
+    async def _send_live(
+        live, method: str, *, session=None, task_id: str | None = None, **payload
+    ) -> bool:
         if session is None:
             session = getattr(live, "session", None)
         if session is None or session is not getattr(live, "session", None):
             JarvisLive._live_connection_closed(live, session)
             return False
-        sent = await JarvisLive._safe_send(
-            live, getattr(session, method)(**payload), session=session
+        tracker = (
+            JarvisLive._live_turn_tracker(live)
+            if method == "send_client_content"
+            else None
         )
-        if not sent:
-            return False
-        if session is getattr(live, "session", None):
-            live._last_live_send = time.monotonic()
-            if method == "send_realtime_input":
-                live._last_audio_sent = live._last_live_send
-        return True
+        turn_token = tracker.register(session, task_id) if tracker else None
+        keep_turn = False
+        try:
+            sent = await JarvisLive._safe_send(
+                live, getattr(session, method)(**payload), session=session
+            )
+            if not sent:
+                return False
+            if session is getattr(live, "session", None):
+                live._last_live_send = time.monotonic()
+                if method == "send_realtime_input":
+                    live._last_audio_sent = live._last_live_send
+            keep_turn = tracker is not None
+            return True
+        finally:
+            if tracker is not None and not keep_turn:
+                tracker.finish(turn_token)
 
-    async def _send_live_text_content(self, turns: dict) -> None:
+    def _live_turn_tracker(self) -> _LiveTurnCorrelator:
+        tracker = getattr(self, "_live_turn_correlator", None)
+        if tracker is None:
+            tracker = self._live_turn_correlator = _LiveTurnCorrelator()
+        return tracker
+
+    async def _send_live_text_content(
+        self, turns: dict, *, task_id: str | None = None
+    ) -> None:
         while True:
             try:
                 await asyncio.wait_for(
@@ -2160,12 +2268,13 @@ class JarvisLive:
                     continue
                 sent = await JarvisLive._send_live(
                     self, "send_client_content", session=session,
+                    task_id=task_id,
                     turns=turns,
                     turn_complete=True,
                 )
                 if not sent:
                     if session is self.session:
-                        self._set_task_idle(True)
+                        self._set_task_idle_for_command(True, task_id)
                     self.ui.write_log("ERR: Sessione Live chiusa; comando non inviato. Riprovare.")
                 return
 
@@ -2176,6 +2285,7 @@ class JarvisLive:
                 self._command_fifo.task_done()
                 return
             text, from_hud = item
+            task_id = uuid.uuid4().hex
             command_timeout = self._command_timeout_for(text)
             abort = self._command_abort_event = threading.Event()
             watch_lock = threading.Lock()
@@ -2192,6 +2302,7 @@ class JarvisLive:
                 current_generation=watch_generation,
                 abort_event=abort,
                 state_holder=command_state,
+                command_task_id=task_id,
             ):
                 nonlocal timer
                 with lock:
@@ -2200,7 +2311,8 @@ class JarvisLive:
                     if not getattr(self, "_is_processing", False):
                         self._queue_log(
                             "Watchdog: worker idle",
-                            f"da {scheduled_timeout:g}s (nessuna azione)",
+                            f"task_id={command_task_id}, da {scheduled_timeout:g}s "
+                            "(nessuna azione)",
                         )
                         return
                     state = state_holder[0]
@@ -2236,7 +2348,8 @@ class JarvisLive:
                 self._set_task_idle(True)
                 self._queue_log(
                     f"Comando {name}:",
-                    f"timeout={timeout:g}s, elapsed={elapsed:g}s",
+                    f"task_id={state.task_id}, timeout={timeout:g}s, "
+                    f"elapsed={elapsed:g}s",
                 )
                 self._queue_log("Timeout scattato", "watchdog")
                 logging.getLogger(__name__).warning(
@@ -2264,7 +2377,7 @@ class JarvisLive:
             if worker_active is not None:
                 worker_active.set()
             try:
-                self._queue_log("Inizio")
+                self._queue_log("Inizio", f"task_id={task_id}")
                 timer.start()
                 # Waiting for the previous turn (e.g. TTS) is a silent watchdog.
                 became_idle = self._wait_for_command_idle(command_timeout, abort)
@@ -2291,11 +2404,15 @@ class JarvisLive:
                         else "default"
                     )
                     state = _QueueCommandState(
-                        initial_command_name, command_timeout, watchdog_timeout
+                        initial_command_name,
+                        command_timeout,
+                        watchdog_timeout,
+                        task_id=task_id,
                     )
                     command_state[0] = state
                     self._active_queue_command = state
                     self._is_processing = True
+                    self._queue_log("Task avviato", f"task_id={state.task_id}")
                     timer = threading.Timer(
                         watchdog_timeout, watchdog,
                         args=(watch_generation[0], watchdog_timeout),
@@ -2308,17 +2425,25 @@ class JarvisLive:
                     command_text: str = text,
                     command_from_hud: bool = from_hud,
                     errors: list[BaseException] = command_errors,
+                    active_state: _QueueCommandState = state,
                 ) -> None:
+                    task_context = getattr(self, "_queue_task_context", None)
+                    if task_context is None:
+                        task_context = self._queue_task_context = threading.local()
+                    task_context.task_id = active_state.task_id
                     try:
-                        self._process_text_command(
-                            command_text,
-                            from_hud=command_from_hud,
-                        )
-                    except asyncio.CancelledError as exc:
-                        logging.getLogger(__name__).warning("[QUEUE] Task cancellato, rilascio la coda")
-                        errors.append(exc)
-                    except (Exception, BaseExceptionGroup) as exc:
-                        errors.append(exc)
+                        try:
+                            self._process_text_command(
+                                command_text,
+                                from_hud=command_from_hud,
+                            )
+                        except asyncio.CancelledError as exc:
+                            logging.getLogger(__name__).warning("[QUEUE] Task cancellato, rilascio la coda")
+                            errors.append(exc)
+                        except (Exception, BaseExceptionGroup) as exc:
+                            errors.append(exc)
+                    finally:
+                        del task_context.task_id
 
                 command_thread = threading.Thread(
                     target=process_command,
@@ -2343,6 +2468,7 @@ class JarvisLive:
                         command_name=name,
                         elapsed_seconds=time.monotonic() - started,
                         cancel_signal=state.cancel_signal,
+                        task_id=state.task_id,
                     )
                 elif command_errors:
                     exc = command_errors[0]
@@ -2375,6 +2501,7 @@ class JarvisLive:
                                 command_name=name,
                                 elapsed_seconds=time.monotonic() - started,
                                 cancel_signal=state.cancel_signal,
+                                task_id=state.task_id,
                             )
             except asyncio.CancelledError:
                 logging.getLogger(__name__).warning("[QUEUE] Task cancellato, rilascio la coda")
@@ -2446,9 +2573,33 @@ class JarvisLive:
             return _QUEUE_WATCHDOG_SECONDS
         return max(_QUEUE_WATCHDOG_SECONDS, command_timeout)
 
-    def _set_active_queue_command_tool(self, tool_name: str) -> CancelSignal | None:
+    def _queue_command_state_for_task(
+        self, task_id: str | None
+    ) -> _QueueCommandState | None:
+        if task_id is None:
+            return None
         state = getattr(self, "_active_queue_command", None)
-        if state is None:
+        if state is None or state.task_id != task_id:
+            return None
+        return state
+
+    def _active_queue_task_id(self) -> str | None:
+        state = getattr(self, "_active_queue_command", None)
+        return state.task_id if state is not None else None
+
+    def _current_queue_task_id(self) -> str | None:
+        context = getattr(self, "_queue_task_context", None)
+        return getattr(context, "task_id", None)
+
+    def _queue_task_is_active(self, task_id: str) -> bool:
+        state = self._queue_command_state_for_task(task_id)
+        return state is not None and not state.cancel_signal.is_set()
+
+    def _set_active_queue_command_tool(
+        self, tool_name: str, *, task_id: str | None = None
+    ) -> CancelSignal | None:
+        state = self._queue_command_state_for_task(task_id)
+        if state is None or state.cancel_signal.is_set():
             return None
         timeout = self._command_timeout_for_tool(tool_name)
         watchdog_timeout = (
@@ -2459,12 +2610,14 @@ class JarvisLive:
         state.set_tool(tool_name, timeout, watchdog_timeout)
         self._queue_log(
             f"Comando {tool_name}:",
-            f"timeout={timeout:g}s, elapsed=0.0s",
+            f"task_id={task_id}, timeout={timeout:g}s, elapsed=0.0s",
         )
         return state.cancel_signal
 
-    def _active_queue_cancel_signal(self) -> CancelSignal | None:
-        state = getattr(self, "_active_queue_command", None)
+    def _active_queue_cancel_signal(
+        self, task_id: str | None = None
+    ) -> CancelSignal | None:
+        state = self._queue_command_state_for_task(task_id)
         return state.cancel_signal if state is not None else None
 
     def _wait_for_active_command_idle(
@@ -2486,17 +2639,23 @@ class JarvisLive:
         command_name: str = "default",
         elapsed_seconds: float | None = None,
         cancel_signal: CancelSignal | None = None,
+        task_id: str | None = None,
     ) -> None:
         if cancel_signal is None:
-            cancel_signal = self._active_queue_cancel_signal()
+            task_id = task_id or self._active_queue_task_id()
+            cancel_signal = self._active_queue_cancel_signal(task_id)
         if cancel_signal is not None:
             cancel_signal.cancel("command timeout")
         elapsed = timeout_seconds if elapsed_seconds is None else elapsed_seconds
         self._queue_log(
             f"Comando {command_name}:",
-            f"timeout={timeout_seconds:g}s, elapsed={elapsed:g}s",
+            f"task_id={task_id}, timeout={timeout_seconds:g}s, "
+            f"elapsed={elapsed:g}s",
         )
-        self._queue_log("Timeout scattato", f"timeout={timeout_seconds:g}s")
+        self._queue_log(
+            "Timeout scattato",
+            f"task_id={task_id}, timeout={timeout_seconds:g}s",
+        )
         if command_name == "default":
             logging.getLogger(__name__).warning(
                 "[QUEUE] Watchdog: task appeso da %gs, forzo il rilascio della coda",
@@ -2590,6 +2749,9 @@ class JarvisLive:
         self._enqueue_command(text)
 
     def _process_text_command(self, text: str, *, from_hud: bool = False):
+        task_id = self._current_queue_task_id()
+        if task_id is not None and not self._queue_task_is_active(task_id):
+            return
         if not from_hud:
             self._hud.push_chat("user", text)
         pending = getattr(self, "_local_pending_confirmation", None)
@@ -2603,13 +2765,25 @@ class JarvisLive:
         ):
             if not self._loop or not self._loop.is_running():
                 self.ui.write_log("ERR: Impossibile elaborare la conferma: sessione non disponibile.")
-                self._set_task_idle(True)
+                self._set_task_idle_for_command(True, task_id)
                 return
-            self._set_task_idle(False)
-            future = asyncio.run_coroutine_threadsafe(
-                self._resolve_terminal_app_confirmation(text), self._loop
+            self._set_task_idle_for_command(False, task_id)
+            confirmation = (
+                self._resolve_terminal_app_confirmation(text, task_id=task_id)
+                if task_id is not None
+                else self._resolve_terminal_app_confirmation(text)
             )
-            future.add_done_callback(self._report_live_chat_error)
+            future = asyncio.run_coroutine_threadsafe(
+                confirmation, self._loop
+            )
+            if task_id is None:
+                future.add_done_callback(self._report_live_chat_error)
+            else:
+                future.add_done_callback(
+                    lambda completed: self._report_live_chat_error(
+                        completed, task_id=task_id
+                    )
+                )
             return
         if (
             pending and pending.get("name") == "open_app_via_terminal"
@@ -2647,7 +2821,11 @@ class JarvisLive:
                     self._connect_service_from_voice(connector_id),
                     self._loop,
                 )
-                future.add_done_callback(self._report_local_chat_error)
+                future.add_done_callback(
+                    lambda completed: self._report_local_chat_error(
+                        completed, task_id=task_id
+                    )
+                )
                 return
         if self._try_handle_fables_text(text):
             return
@@ -2693,10 +2871,22 @@ class JarvisLive:
 
         if self._brain_router.backend == "local":
             self._set_task_idle(False)
-            future = asyncio.run_coroutine_threadsafe(
-                self._handle_local_text(text), self._loop
+            local_response = (
+                self._handle_local_text(text, task_id=task_id)
+                if task_id is not None
+                else self._handle_local_text(text)
             )
-            future.add_done_callback(self._report_local_chat_error)
+            future = asyncio.run_coroutine_threadsafe(
+                local_response, self._loop
+            )
+            if task_id is None:
+                future.add_done_callback(self._report_local_chat_error)
+            else:
+                future.add_done_callback(
+                    lambda completed: self._report_local_chat_error(
+                        completed, task_id=task_id
+                    )
+                )
             return
 
         self._observe_pattern_feedback(text)
@@ -2717,16 +2907,28 @@ class JarvisLive:
                 dynamic_instruction = personality + "\n" + dynamic_instruction
             dynamic_instruction += "\n" + context_engine.prompt_context()
         self._set_task_idle(False)
-        future = asyncio.run_coroutine_threadsafe(
-            self._send_live_text_content(
-                {"parts": [
-                    {"text": dynamic_instruction},
-                    {"text": text},
-                ]}
-            ),
-            self._loop
+        live_request = {
+            "parts": [
+                {"text": dynamic_instruction},
+                {"text": text},
+            ]
+        }
+        live_send = (
+            self._send_live_text_content(live_request, task_id=task_id)
+            if task_id is not None
+            else self._send_live_text_content(live_request)
         )
-        future.add_done_callback(self._report_live_chat_error)
+        future = asyncio.run_coroutine_threadsafe(
+            live_send, self._loop
+        )
+        if task_id is None:
+            future.add_done_callback(self._report_live_chat_error)
+        else:
+            future.add_done_callback(
+                lambda completed: self._report_live_chat_error(
+                    completed, task_id=task_id
+                )
+            )
 
     def _handle_gev_command(self, text: str) -> bool:
         command = classify_gev_command(text)
@@ -3348,15 +3550,23 @@ class JarvisLive:
         ).start()
         return True
 
-    def _report_local_chat_error(self, future) -> None:
+    def _report_local_chat_error(
+        self, future, *, task_id: str | None = None
+    ) -> None:
+        if task_id is not None and not self._queue_task_is_active(task_id):
+            return
         try:
             future.result()
         except Exception as exc:
             logging.getLogger(__name__).exception("Local brain request failed")
             self.ui.write_log(f"ERR: Cervello locale non disponibile: {exc}")
-            self._set_task_idle(True)
+            self._set_task_idle_for_command(True, task_id)
 
-    def _report_live_chat_error(self, future) -> None:
+    def _report_live_chat_error(
+        self, future, *, task_id: str | None = None
+    ) -> None:
+        if task_id is not None and not self._queue_task_is_active(task_id):
+            return
         try:
             future.result()
         except Exception as exc:
@@ -3367,7 +3577,7 @@ class JarvisLive:
             )
             self.ui.write_log(f"ERR: {message} ({exc})")
             self._hud.push_chat("system", message)
-            self._set_task_idle(True)
+            self._set_task_idle_for_command(True, task_id)
 
     @staticmethod
     def _is_explicit_app_launch(text: str, args: dict) -> bool:
@@ -3608,8 +3818,12 @@ class JarvisLive:
                 publish_chat_stream("end")
         return events
 
-    async def _handle_local_text(self, text: str) -> None:
-        self._set_task_idle(False)
+    async def _handle_local_text(
+        self, text: str, *, task_id: str | None = None
+    ) -> None:
+        if task_id is not None and not self._queue_task_is_active(task_id):
+            return
+        self._set_task_idle_for_command(False, task_id)
         speech_pending = False
         async with self._local_chat_lock:
             self.ui.set_state("THINKING")
@@ -3627,7 +3841,9 @@ class JarvisLive:
                     and pending.get("name") == "computer_input"
                     and self._is_explicit_confirmation(text)
                 )
-                if await self._resolve_local_tool_confirmation(text):
+                if await self._resolve_local_tool_confirmation(
+                    text, task_id=task_id
+                ):
                     return
                 if not self._local_messages:
                     task_orchestrator = getattr(
@@ -3818,11 +4034,16 @@ class JarvisLive:
                             )
                             should_stop = True
                         else:
-                            function_response = await self._execute_tool(SimpleNamespace(
+                            tool_call = SimpleNamespace(
                                 id=call_id,
                                 name=name,
                                 args=args,
-                            ))
+                            )
+                            function_response = (
+                                await self._execute_tool(tool_call, task_id=task_id)
+                                if task_id is not None
+                                else await self._execute_tool(tool_call)
+                            )
                             tool_result = function_response.response
                             if risk_class in {"write", "destructive"} or name in {
                                 "quick_notes",
@@ -3957,9 +4178,11 @@ class JarvisLive:
                 if not self.ui.muted:
                     self.ui.set_state("LISTENING")
                 if not speech_pending:
-                    self._set_task_idle(True)
+                    self._set_task_idle_for_command(True, task_id)
 
-    async def _resolve_local_tool_confirmation(self, text: str) -> bool:
+    async def _resolve_local_tool_confirmation(
+        self, text: str, *, task_id: str | None = None
+    ) -> bool:
         pending = self._local_pending_confirmation
         if pending is None:
             return False
@@ -4001,11 +4224,20 @@ class JarvisLive:
                 pending["name"] in {"terminal_run", "agent_loop"}
                 or registry_confirmation
             )
-            response = (
-                await self._execute_tool(tool_call, user_confirmed=True)
-                if needs_user_confirmed
-                else await self._execute_tool(tool_call)
-            )
+            if task_id is None:
+                response = (
+                    await self._execute_tool(tool_call, user_confirmed=True)
+                    if needs_user_confirmed
+                    else await self._execute_tool(tool_call)
+                )
+            else:
+                response = (
+                    await self._execute_tool(
+                        tool_call, user_confirmed=True, task_id=task_id
+                    )
+                    if needs_user_confirmed
+                    else await self._execute_tool(tool_call, task_id=task_id)
+                )
             response_result = response.response.get("result", "")
             assistant_text = (
                 (str(response_result) if response_result else
@@ -4022,18 +4254,26 @@ class JarvisLive:
             self.speak("Leggi ad alta voce solo questo messaggio: " + assistant_text)
         return True
 
-    async def _resolve_terminal_app_confirmation(self, text: str) -> None:
+    async def _resolve_terminal_app_confirmation(
+        self, text: str, *, task_id: str | None = None
+    ) -> None:
         pending = getattr(self, "_local_pending_confirmation", None)
         if not pending or pending.get("name") != "open_app_via_terminal":
-            self._set_task_idle(True)
+            self._set_task_idle_for_command(True, task_id)
             return
         self._local_pending_confirmation = None
         if not self._is_explicit_confirmation(text):
             reply = "Azione annullata; non è stato avviato nulla."
         else:
-            response = await self._execute_tool(
-                SimpleNamespace(id=pending["id"], name=pending["name"], args=pending["args"]),
-                user_confirmed=True,
+            tool_call = SimpleNamespace(
+                id=pending["id"],
+                name=pending["name"],
+                args=pending["args"],
+            )
+            response = (
+                await self._execute_tool(tool_call, user_confirmed=True, task_id=task_id)
+                if task_id is not None
+                else await self._execute_tool(tool_call, user_confirmed=True)
             )
             reply = str(response.response.get("result", "Risposta dell'azione non disponibile."))
         self.ui.write_log(f"{self._asst_name}: {reply}")
@@ -4042,7 +4282,7 @@ class JarvisLive:
             self._local_reply_echo_pending = True
             self.speak("Leggi ad alta voce solo questo messaggio: " + reply)
         else:
-            self._set_task_idle(True)
+            self._set_task_idle_for_command(True, task_id)
 
     def _schedule_geo_route(
         self, text: str
@@ -4679,21 +4919,71 @@ class JarvisLive:
             self._active_tool_count = getattr(self, "_active_tool_count", 0) + delta
 
     async def _execute_tool(
-        self, fc, *, user_confirmed: bool = False
+        self,
+        fc,
+        *,
+        user_confirmed: bool = False,
+        task_id: str | None = None,
     ) -> types.FunctionResponse:
-        self._set_active_queue_command_tool(getattr(fc, "name", "default"))
+        if task_id is not None:
+            signal = self._set_active_queue_command_tool(
+                getattr(fc, "name", "default"),
+                task_id=task_id,
+            )
+            if signal is None or signal.is_set():
+                return types.FunctionResponse(
+                    id=getattr(fc, "id", None),
+                    name=getattr(fc, "name", None),
+                    response={
+                        "error": "La richiesta originale è scaduta; azione non eseguita."
+                    },
+                )
         self._change_tool_activity(1)
         try:
-            return await self._execute_tool_impl(fc, user_confirmed=user_confirmed)
+            return (
+                await self._execute_tool_impl(
+                    fc,
+                    user_confirmed=user_confirmed,
+                    task_id=task_id,
+                )
+                if task_id is not None
+                else await self._execute_tool_impl(
+                    fc, user_confirmed=user_confirmed
+                )
+            )
         finally:
             self._change_tool_activity(-1)
 
     async def _execute_tool_impl(
-        self, fc, *, user_confirmed: bool = False
+        self,
+        fc,
+        *,
+        user_confirmed: bool = False,
+        task_id: str | None = None,
     ) -> types.FunctionResponse:
+        state = self._queue_command_state_for_task(task_id)
+        if task_id is not None and (
+            state is None or state.cancel_signal.is_set()
+        ):
+            return types.FunctionResponse(
+                id=getattr(fc, "id", None),
+                name=getattr(fc, "name", None),
+                response={
+                    "error": "La richiesta originale è scaduta; azione non eseguita."
+                },
+            )
         require_policy_file()
         name = fc.name
-        cancel_signal = self._active_queue_cancel_signal()
+        cancel_signal = state.cancel_signal if state is not None else None
+        if cancel_signal is not None:
+            try:
+                cancel_signal.raise_if_cancelled()
+            except CommandCancelled as exc:
+                return types.FunctionResponse(
+                    id=getattr(fc, "id", None),
+                    name=getattr(fc, "name", None),
+                    response={"error": f"Azione annullata: {exc}"},
+                )
         if name in {"capture_and_analyze_screen", "screen_process"}:
             self._vision_tool_last_run = time.monotonic()
         args = dict(fc.args or {})
@@ -4718,6 +5008,7 @@ class JarvisLive:
         )
 
         logged_args = dict(args)
+        logged_args = _tool_arguments_for_log(name, logged_args)
         if name == "open_website" and "url" in logged_args:
             logged_args["url"] = "[URL REDACTED]"
         if name == "computer_input" and "text" in logged_args:
@@ -5189,6 +5480,8 @@ class JarvisLive:
                         ),
                         "harness_runtime": getattr(self, "_harness_runtime", None),
                         "cancel_signal": cancel_signal,
+                        "task_id": task_id,
+                        "step_id": str(getattr(fc, "id", "0")),
                     }
                     if name == "organize_chat":
                         ctx["conversation_history"] = list(getattr(self, "_session_log", [])[-40:])
@@ -5515,7 +5808,7 @@ class JarvisLive:
         if not self.ui.muted:
             self.ui.set_state("LISTENING")
 
-        _live_log(f"[JARVIS] 📤 {name} → {str(result)[:80]}")
+        _live_log(f"[JARVIS] 📤 {name} → {_tool_result_for_log(name, result)}")
         response = (
             result
             if name == "terminal_run" and isinstance(result, dict)
@@ -5806,6 +6099,21 @@ class JarvisLive:
         try:
             while True:
                 async for response in session.receive():
+                    response_server_content = response.server_content
+                    input_transcription = (
+                        getattr(response_server_content, "input_transcription", None)
+                        if response_server_content is not None
+                        else None
+                    )
+                    if (
+                        input_transcription is not None
+                        and getattr(input_transcription, "text", None)
+                        and not in_buf
+                    ):
+                        JarvisLive._live_turn_tracker(self).register(session, None)
+                    response_turn_token, response_task_id = (
+                        JarvisLive._live_turn_tracker(self).current(session)
+                    )
 
                     # ── Session resumption ───────────────────────────────────
                     # The server sends this periodically. `resumable` goes false
@@ -5825,11 +6133,13 @@ class JarvisLive:
 
                     from core.voice_transport import live_audio_data
 
-                    sc = response.server_content
+                    sc = response_server_content
                     if sc and sc.input_transcription and sc.input_transcription.text:
                         txt = _clean_transcript(sc.input_transcription.text)
                         if txt:
-                            self._set_task_idle(False)
+                            self._set_task_idle_for_command(
+                                False, response_task_id
+                            )
                             if not in_buf:
                                 self._user_turn_id = getattr(self, "_user_turn_id", 0) + 1
                             _append_transcript(in_buf, txt)
@@ -5852,7 +6162,9 @@ class JarvisLive:
                         ):
                             pass  # discard: interrupted
                         else:
-                            self._set_task_idle(False)
+                            self._set_task_idle_for_command(
+                                False, response_task_id
+                            )
                             personality = getattr(self, "_live_personality", None)
                             if personality is not None and not output_started:
                                 nudge = personality.take_nudge()
@@ -5896,6 +6208,9 @@ class JarvisLive:
                                 self._interrupted = False
                                 in_buf  = []
                                 out_buf = []
+                                JarvisLive._live_turn_tracker(self).finish(
+                                    response_turn_token
+                                )
                                 continue
 
                             barge_in_turn = bool(
@@ -6007,6 +6322,7 @@ class JarvisLive:
                                 print(f"[Vision] 📤 {len(img_b):,} bytes (angle={angle}) → main session")
                                 sent = await JarvisLive._send_live(
                                     self, "send_client_content", session=session,
+                                    task_id=response_task_id,
                                     turns={"parts": [
                                         {"inline_data": {"mime_type": mime_t, "data": b64}},
                                         {"text": question},
@@ -6037,13 +6353,29 @@ class JarvisLive:
                         for fc in response.tool_call.function_calls:
                             _live_log(f"[JARVIS] 📞 {fc.name}")
                             self._tools_used.add(fc.name)
-                            fr = await self._execute_voice_tool_or_error(fc)
+                            fr = (
+                                await self._execute_voice_tool_or_error(
+                                    fc, task_id=response_task_id
+                                )
+                                if response_task_id is not None
+                                else await self._execute_voice_tool_or_error(fc)
+                            )
                             fn_responses.append(fr)
                         if not await JarvisLive._send_live(
                             self, "send_tool_response", session=session,
                             function_responses=fn_responses
                         ):
                             return
+                    if (
+                        sc
+                        and sc.turn_complete
+                        and not getattr(
+                            getattr(response, "tool_call", None),
+                            "function_calls",
+                            None,
+                        )
+                    ):
+                        JarvisLive._live_turn_tracker(self).finish(response_turn_token)
         except ConnectionClosed as e:
             _live_log(f"[LIVE] Ricezione interrotta: {e}", logging.WARNING)
             JarvisLive._live_connection_closed(self, session)
@@ -6064,7 +6396,9 @@ class JarvisLive:
             if session is getattr(self, "session", None):
                 self._set_task_idle(True)
 
-    async def _execute_voice_tool(self, fc):
+    async def _execute_voice_tool(
+        self, fc, *, task_id: str | None = None
+    ):
         from opentelemetry import trace
 
         from core.telemetry import record_span_error
@@ -6074,14 +6408,24 @@ class JarvisLive:
         ) as span:
             span.set_attribute("tool.name", str(getattr(fc, "name", "")))
             try:
-                return await self._execute_tool(fc)
+                return (
+                    await self._execute_tool(fc, task_id=task_id)
+                    if task_id is not None
+                    else await self._execute_tool(fc)
+                )
             except Exception as error:
                 record_span_error(span, error)
                 raise
 
-    async def _execute_voice_tool_or_error(self, fc) -> types.FunctionResponse:
+    async def _execute_voice_tool_or_error(
+        self, fc, *, task_id: str | None = None
+    ) -> types.FunctionResponse:
         try:
-            return await self._execute_voice_tool(fc)
+            return (
+                await self._execute_voice_tool(fc, task_id=task_id)
+                if task_id is not None
+                else await self._execute_voice_tool(fc)
+            )
         except Exception as error:
             logging.getLogger(__name__).exception(
                 "Voice tool %s failed; keeping the live session available",
@@ -6522,7 +6866,11 @@ class JarvisLive:
                 return
             if channel == "UI_ONLY":
                 self._hud.push_chat("assistant", event.detail)
-                self.ui.write_log(f"SYS: {event.detail}")
+                if event.kind == "idea_reminder":
+                    idea_id = event.key.partition(":")[2].partition(":")[0]
+                    self.ui.write_log(f"SYS: Promemoria idea {idea_id}.")
+                else:
+                    self.ui.write_log(f"SYS: {event.detail}")
                 delivered = True
                 return
             with self._speaking_lock:
@@ -6550,6 +6898,8 @@ class JarvisLive:
                 self._set_task_idle(True)
                 raise
             delivered = True
+            if event.kind == "idea_reminder":
+                self._hud.push_chat("assistant", event.detail)
             self.ui.write_log(f"SYS: Intervento proattivo ({event.kind}).")
         except Exception:
             logging.getLogger(__name__).exception("Proactive delivery failed")

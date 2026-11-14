@@ -126,7 +126,12 @@ def _get_ddgs():
         return DDGS
 
 
-def _ddg_search(query: str, max_results: int = 6) -> list[dict]:
+def _ddg_search(
+    query: str,
+    max_results: int = 6,
+    *,
+    redact_errors: bool = False,
+) -> list[dict]:
     DDGS = _get_ddgs()
     results = []
     try:
@@ -138,7 +143,8 @@ def _ddg_search(query: str, max_results: int = 6) -> list[dict]:
                     "url":     r.get("href",   ""),
                 })
     except Exception as e:
-        print(f"[WebSearch] ⚠️ DDG text() failed: {e}")
+        detail = "Details redacted" if redact_errors else str(e)
+        print(f"[WebSearch] ⚠️ DDG text() failed: {detail}")
     return results
 
 

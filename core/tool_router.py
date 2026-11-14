@@ -150,6 +150,32 @@ GROUPS: tuple[Group, ...] = (
         {"organize_chat"},
     ),
     _group(
+        "idea_save",
+        r"\b(?:salva(?:mi)?\s+(?:(?:questa|un|l)[’']?\s*)?idea|"
+        r"ho\s+un[’']idea|prendi\s+nota\s+di\s+un[’']idea)\b",
+        {"idea_save"},
+    ),
+    _group(
+        "idea_list",
+        r"\bmostra(?:mi)?\s+(?:le\s+)?mie\s+idee\b|\bche\s+idee\s+ho\b",
+        {"idea_list"},
+    ),
+    _group(
+        "idea_remind",
+        r"\bricordami\b.*\bidea\b.*\b(?:tra\b|domani\b|il\s+\d{4}-\d{2}-\d{2}\b)",
+        {"idea_list", "idea_remind"},
+    ),
+    _group(
+        "idea_delete",
+        r"\b(?:cancella|elimina)\b.*\bidea\b",
+        {"idea_list", "idea_delete"},
+    ),
+    _group(
+        "idea_research",
+        r"\bcerca\b.*\b(?:info|informazioni)\b.*\bidea\b",
+        {"idea_list", "idea_research"},
+    ),
+    _group(
         "notes_save",
         r"\b(?:prendi|prenda|prendimi|scrivi|salva)\s+(?:un[oa]?\s+)?(?:appunto|nota)\b|"
         r"\bsegna\s+che\b",
@@ -315,6 +341,9 @@ class ToolRouter:
         agent_hits = [group for group in hits if group.name in agent_groups]
         if agent_hits:
             return agent_hits
+        idea_hits = [group for group in hits if group.name.startswith("idea_")]
+        if idea_hits:
+            return idea_hits
         if any(group.name == "terminal_app_launch" for group in hits):
             return [group for group in hits if group.name == "terminal_app_launch"]
         if any(group.name == "organize_chat" for group in hits):

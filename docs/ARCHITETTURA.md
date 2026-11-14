@@ -195,7 +195,7 @@ python -m pytest -q tests\test_fifo_timeouts.py tests\test_command_fifo.py tests
 Esito: **111 passed**. I test DevOps aggiuntivi hanno ottenuto **17 passed**
 con client GitHub stub in memoria; nessun servizio, rete o Docker reale è stato
 usato. Le durate lunghe sono simulate con timeout accelerati nei test.
-F2-F3 sono completate per il perimetro descritto sotto; F4-F6 restano da avviare.
+F2-F4 sono completate per il perimetro descritto sotto; F5-F6 sono parziali.
 
 Durante un comando o tool attivo la valutazione dei trigger proattivi è sospesa,
 anche per il canale UI; riprende quando Jarvis torna inattivo. Gli eventi già
@@ -205,6 +205,20 @@ Per i trigger proattivi restano attivi anche il
 cooldown globale e l'eventuale pausa proattiva.
 In caso di timeout durante la creazione, controllare e rimuovere manualmente
 l'eventuale container `jarvis-sandbox-…` indicato nell'errore.
+
+### [FASE 0C COMPLETATA] Correlazione dei task FIFO
+
+Ogni comando in coda riceve un `task_id` univoco, propagato dal worker al
+dispatch locale/Live e agli strumenti. Una callback può aggiornare timeout,
+cancellazione o stato inattivo solo se il suo ID corrisponde ancora al task
+attivo; quelle tardive vengono rifiutate prima di invocare l'azione. Poiché
+Live non espone un ID locale nella FunctionCall, i turni inviati sono associati
+in FIFO alla sessione e restano associati attraverso i turni di continuazione
+delle FunctionCall; vengono ritirati al completamento finale o alla chiusura
+della sessione. La correlazione assume che le risposte Live seguano l'ordine
+degli invii; se un turno non termina, le chiamate successive possono essere
+rifiutate per errore di correlazione (fail-closed), anziché essere attribuite a
+un task diverso.
 
 ### [FASE 2 COMPLETATA] Osservazione GUI e click verificato
 
@@ -330,8 +344,8 @@ solo conteggio/esito, non testo o citazioni. Il testo della query segue invece
 il normale percorso della richiesta utente al modello orchestratore.
 `JARVIS_LOCAL_RAG=1` abilita le azioni, tutte con `consent=true` a ogni
 invocazione; senza radici configurate o display privato disponibile, l'azione
-fallisce esplicitamente. Questa tranche copre il RAG; Graph Memory e Idea
-Incubator restano backlog F5.
+fallisce esplicitamente. Questa tranche copre il RAG; Graph Memory resta
+backlog F5.
 
 ### [FASE 6 PARZIALE] Briefing opt-in e Focus Mode reversibile
 
@@ -361,6 +375,33 @@ python -m pytest -q -p no:cacheprovider tests\test_screen_watchdog.py tests\test
 Esito combinato: **151 passed**. Accesso file, UIA/OCR, fonti briefing,
 scheduler e output locale sono fixture/mock; non sono state fatte query di
 rete, interazioni desktop reali, email o inviti.
+
+### [FASE B2.2 COMPLETATA] Idea Incubator locale
+
+`idea_save`, `idea_list`, `idea_update`, `idea_delete`, `idea_remind` e
+`idea_research` sono **OFF per default**; impostare
+`JARVIS_IDEA_INCUBATOR=1` prima dell'avvio. Lo storage è un JSON locale in
+`data/ideas.json`, scritto con sostituzione atomica. Il testo è limitato a
+2000 caratteri e i caratteri di controllo vengono rimossi. Un archivio
+corrotto genera `IdeaIncubatorError`: i dati non vengono azzerati
+automaticamente.
+
+Tutte le azioni richiedono `consent=true`, inclusa la sola lettura. Comandi
+vocali riconosciuti: «salva idea», «ho un'idea», «prendi nota di un'idea»,
+«mostra le mie idee», «che idee ho», «ricordami l'idea … tra N giorni»,
+«cancella idea …» e «cerca info sull'idea …». Le date accettano `Nd`,
+`tomorrow`/`domani` e ISO8601; una data senza orario usa le 09:00 locali.
+
+Il testo dell'idea non viene scritto nei log degli argomenti o dei risultati.
+I promemoria mostrano il testo nella HUD locale; in modalità FOCUS sono
+esclusivamente UI, mentre in AVAILABLE la voce riceve soltanto un richiamo
+generico e il testo resta nella HUD locale. Il cooldown è di 24 ore per idea
+ed è registrato dopo la consegna riuscita.
+
+`idea_research` invia testo e categoria al provider web esistente soltanto
+dopo `consent=true`; restituisce al massimo cinque titoli/URL e non salva i
+risultati nell'idea. Non usa Gemini. I test usano `tmp_path` e provider
+mockati: non eseguono richieste di rete né scrivono nello storage reale.
 
 ### Code helper
 

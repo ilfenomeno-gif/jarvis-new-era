@@ -12,6 +12,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 
+from core.idea_incubator import IdeaIncubatorError
+
 _LOG = logging.getLogger(__name__)
 _CATEGORIES = frozenset({"browser", "editor di testo", "editor di codice", "gestore file", "altra applicazione", "ufficio", "relax", "call"})
 
@@ -28,6 +30,12 @@ class ProactiveEvent:
             raise ValueError("La confidenza deve essere compresa fra 0 e 1.")
 
     def prompt(self) -> str:
+        if self.kind == "idea_reminder":
+            return (
+                "[PROACTIVE_CHECK] Ricorda all'utente in modo breve e naturale "
+                "che ha un'idea salvata da coltivare e chiedi se vuole "
+                "approfondirla. Non accedere o inventare il testo dell'idea."
+            )
         return (
             "[PROACTIVE_CHECK] Avvisa l'utente con una sola breve frase naturale, "
             "rispettosa, nello stile della personalità corrente e nella lingua della conversazione. Non usare strumenti e "
@@ -41,6 +49,7 @@ class ProactiveEngine:
         interval: float = 30, cooldown: float = 900,
         ambient=None,
         is_busy: Callable[[], bool] | None = None,
+        idea_incubator=None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
         now: Callable[[], datetime] = datetime.now,
@@ -49,6 +58,7 @@ class ProactiveEngine:
             raise ValueError("Intervallo o cooldown non validi.")
         self._context = context
         self._ambient = ambient
+        self._idea_incubator = idea_incubator
         self._is_busy = is_busy if is_busy is not None else lambda: False
         self._dispatch = dispatch
         self._interval = interval
@@ -267,6 +277,21 @@ class ProactiveEngine:
                 candidates.append(ProactiveEvent("idle", f"idle:{self._idle_number}", f"L'utente è inattivo da oltre {threshold} minuti.", 0.95))
             if category and active and now_mono - self._category_since > 7200:
                 candidates.append(ProactiveEvent("long_work", f"work:{self._session_number}", f"L'utente usa la categoria {category} da oltre due ore.", 0.8))
+            if (
+                self._idea_incubator is not None
+                and os.environ.get("JARVIS_IDEA_INCUBATOR") == "1"
+            ):
+                for idea in self._idea_incubator.due_for_reminder(now=now):
+                    short_text = idea["text"][:160]
+                    if len(idea["text"]) > 160:
+                        short_text += "..."
+                    candidates.append(ProactiveEvent(
+                        "idea_reminder",
+                        f"idea:{idea['id']}:{now.date().isoformat()}",
+                        f"Signore, ha un'idea da coltivare: «{short_text}». "
+                        "Vuole approfondirla?",
+                        0.92,
+                    ))
             if self._is_busy():
                 return None
             if self._last_sent is not None and now_mono - self._last_sent < self._cooldown:
@@ -288,6 +313,7 @@ class ProactiveEngine:
         return event
 
     def complete(self, event: ProactiveEvent, *, delivered: bool, deferred: bool = False) -> None:
+        mark_idea_id = None
         with self._lock:
             if self._pending != event:
                 return
@@ -300,6 +326,13 @@ class ProactiveEngine:
                 self._seen.add(event.key)
                 if len(self._seen) > 256:
                     self._seen = {event.key}
+                if event.kind == "idea_reminder":
+                    mark_idea_id = event.key.partition(":")[2].partition(":")[0]
+        if delivered and mark_idea_id and self._idea_incubator is not None:
+            try:
+                self._idea_incubator.mark_reminded(mark_idea_id)
+            except IdeaIncubatorError:
+                _LOG.exception("Promemoria idea consegnato ma non persistito.")
 
 
 def parse_pause_command(text: str) -> tuple[str, float | None] | None:

@@ -21,6 +21,39 @@ Assistente desktop AI personale (Windows-first), fusione di:
   Python possono aprire servizi nel browser integrato, come code-server.
   Il caricatore attuale scopre plugin `.py`: non risulta un caricatore
   dedicato per plugin HTML/JS autonomi.
+- **Automazione GUI limitata**: click UIA e workflow su finestre/processi
+  consentiti, con consenso per invocazione e audit. La verifica post-click può
+  inviare a Gemini l'immagine della finestra autorizzata.
+- **Watchdog e accessibilità GUI**: monitoraggio OCR locale e lettura dei
+  controlli UIA visibili, limitati alla finestra autorizzata.
+- **RAG locale**: indicizzazione e ricerca FTS5 locale nelle sole radici
+  allowlist; la configurazione iniziale non autorizza cartelle.
+- **Briefing e Focus Mode**: briefing con fonti esplicite e stato per fonte;
+  Focus Mode sospende soltanto gli avvisi proattivi Jarvis.
+- **Idea Incubator**: archivio locale di idee, categorie e promemoria;
+  la ricerca web è facoltativa e richiede consenso esplicito.
+
+Le capacità opt-in sono **OFF per default**. Imposta i flag prima dell'avvio.
+Le workflow GUI, il watchdog/accessibilità, il RAG, il briefing, Focus Mode e
+tutte le azioni Idea Incubator richiedono anche `consent=true` a ogni
+invocazione; per gli altri gate valgono i requisiti descritti nella guida tecnica.
+
+| Flag | Capacità / prerequisito |
+|---|---|
+| `JARVIS_TASK_HUD_APPROVAL=1` | Conferma HUD keyed per le azioni `write` e `destructive`. |
+| `JARVIS_GUI_AUTOMATION=1` | Abilita `gui_click`; la finestra/processo deve essere in allowlist. |
+| `JARVIS_GUI_WORKFLOWS=1` | Abilita registrazione/replay con consenso; richiede anche `JARVIS_GUI_AUTOMATION=1`. |
+| `JARVIS_SCREEN_WATCHDOG=1` | Abilita il watchdog OCR locale con consenso per invocazione. |
+| `JARVIS_ACCESSIBILITY_ASSISTANT=1` | Abilita la lettura UIA accessibile con consenso per invocazione. |
+| `JARVIS_LOCAL_RAG=1` | Abilita il RAG con consenso; configura solo radici innocue e autorizzate in `config/rag_allowlist.json`. |
+| `JARVIS_DAILY_BRIEFING=1` | Abilita `morning_briefing` con consenso; le fonti meteo/notizie usano provider esterni. |
+| `JARVIS_FOCUS_MODE=1` | Abilita Focus Mode con consenso; non modifica le notifiche Windows né il microfono. |
+| `JARVIS_IDEA_INCUBATOR=1` | Abilita storage locale e promemoria idee; tutte le azioni richiedono consenso. La ricerca invia il testo dell'idea al provider web solo con consenso. |
+
+Dettagli, limiti e test mockati sono in
+[docs/ARCHITETTURA.md](docs/ARCHITETTURA.md). I flag vanno abilitati uno alla
+volta; non usare finestre o documenti contenenti dati sensibili durante le
+prove GUI.
 
 ## 🚀 Installazione e Avvio
 
@@ -64,6 +97,10 @@ L'interfaccia desktop usa PyQt e integra una HUD web.
 | «Jarvis, controlla la RAM» | Mostra l'utilizzo della memoria. |
 | «Jarvis, quali processi usano più CPU?» | Elenca i processi con maggiore utilizzo CPU. |
 | «Jarvis, leggi gli errori di Chromium» | Legge il log Chromium, se acquisito esternamente. |
+| «Jarvis, salva idea: un'app accessibile» | Salva l'idea localmente, con consenso esplicito. |
+| «Jarvis, mostra le mie idee» | Elenca le idee locali, con consenso esplicito. |
+| «Jarvis, ricordami l'idea tra 3 giorni» | Imposta un promemoria locale, con consenso esplicito. |
+| «Jarvis, cerca info sull'idea» | Cerca fonti web solo con consenso esplicito. |
 
 Il comando «Jarvis, apri il tornado» non risulta associato a un plugin
 dedicato nella versione attuale.
@@ -211,9 +248,11 @@ usano l'ora locale e vengono ricaricati all'avvio. Jarvis deve essere in
 esecuzione per consegnarli: quelli scaduti vengono elaborati al successivo
 avvio. Non sono supportati comandi terminale arbitrari programmati.
 
-Il briefing usa la città memorizzata o indicata nella richiesta, la ricerca web
-per meteo e notizie, e i task Jarvis di oggi; il calendario esterno non è
-integrato. Se la voce non è connessa, il risultato programmato appare nella UI.
+Per usare `morning_briefing` imposta `JARVIS_DAILY_BRIEFING=1`; ogni
+invocazione richiede consenso e la selezione esplicita di una o più fonti.
+Meteo e notizie usano provider esterni, mentre `tasks` legge solo lo scheduler
+locale. Il calendario esterno non è integrato. Se la voce non è connessa, il
+risultato programmato appare nella UI.
 Per sicurezza l'apertura app richiede conferma, come il terminale: `ipconfig`
 e `ipconfig /all` sono consentiti dalla policy; opzioni come `/release` e
 `/renew` restano bloccate. È consentito anche `ping` seguito da un solo host,
@@ -260,14 +299,14 @@ valida, viene segnalato un errore invece di inviare l'intero schermo.
 Se anche il fallback esaurisce la quota (429), Jarvis lo comunica senza mostrare
 l'errore tecnico e libera la coda; anche 503 e timeout producono un messaggio
 comprensibile quando i tentativi disponibili non vanno a buon fine.
-Un watchdog indipendente libera la FIFO dopo 60 secondi per gli altri comandi;
-per l'analisi Vision concede 150 secondi dall'inizio dell'esecuzione e registra
-gli stack dei thread coinvolti. Questo include tutti i tentativi e la cattura:
-ritardi aggiuntivi possono comunque consumare il tempo disponibile per Gemma.
-Anche il timeout ordinario e il timeout del processo Vision sono di 150 secondi.
-La visione gira in un processo separato che viene terminato se l'operazione
-scade o viene annullata. Per sbloccare manualmente, scrivi oppure pronuncia
-«Jarvis, sblocca la coda». I risultati tardivi vengono ignorati.
+Il watchdog FIFO usa 20 secondi per i comandi ordinari e timeout specifici
+per gli strumenti riconosciuti (fra cui 150 secondi per Vision e fino a
+330 secondi per il watchdog schermo GUI). Alla scadenza invia una cancellazione
+cooperativa; non termina forzatamente i thread. Le callback tool di task
+scaduti sono rifiutate e non possono aggiornare lo stato di un task successivo.
+Per sbloccare manualmente, scrivi oppure pronuncia «Jarvis, sblocca la coda».
+Per dettagli sui timeout e sulla correlazione dei task, consulta
+[docs/ARCHITETTURA.md](docs/ARCHITETTURA.md).
 
 La suite automatica non-live imposta Qt offscreen tramite `tests/conftest.py`;
 i test che creano finestre QtWebEngine reali vengono saltati in questa modalita
