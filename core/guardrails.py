@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 import re
 import subprocess
@@ -50,6 +51,32 @@ _INTERNAL_EXECUTABLES = {
 }
 
 
+def _sandbox_docker_command(command: Sequence[object] | str) -> bool:
+    if not isinstance(command, (list, tuple)):
+        return False
+    args = [str(part) for part in command[1:]]
+    name = r"jarvis-sandbox-[0-9a-f]{32}"
+    if len(args) == 18 and args[:2] == ["create", "--name"]:
+        return (
+            re.fullmatch(name, args[2]) is not None
+            and args[3:-4] == [
+                "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL",
+                "--security-opt=no-new-privileges", "--pids-limit=32",
+                "--memory=256m", "--cpus=0.5", "--user=65534:65534",
+                "--tmpfs=/tmp:rw,noexec,nosuid,size=16m", "-i",
+            ]
+            and re.fullmatch(r"[a-z0-9][a-z0-9._/:@-]*", args[-4]) is not None
+            and args[-3:] == ["python", "-I", "-"]
+        )
+    return (
+        len(args) == 4 and args[:3] == ["start", "-a", "-i"]
+        and re.fullmatch(name, args[3]) is not None
+    ) or (
+        len(args) == 3 and args[:2] == ["rm", "-f"]
+        and re.fullmatch(name, args[2]) is not None
+    )
+
+
 def _is_launcher_game_executable(command: Sequence[object]) -> bool:
     """Allow only executables inside conventional Steam/Epic game libraries."""
     if not command:
@@ -95,6 +122,15 @@ def validate_command(
     text = _command_text(command)
     if shell:
         raise PermissionError("Blocked: shell execution is disabled by the security policy")
+    if isinstance(command, str):
+        executable_match = re.match(r'^\s*(?:"([^"]+)"|(\S+))', command)
+        executable = next((part for part in executable_match.groups() if part), "") if executable_match else ""
+    else:
+        executable = str(command[0]) if command else ""
+    if ntpath.basename(executable).casefold() in {"docker", "docker.exe"}:
+        if internal and _sandbox_docker_command(command):
+            return
+        raise PermissionError("Blocked: Docker is restricted to the internal sandbox")
     if not internal and _SHELL_METACHARACTERS.search(text):
         raise PermissionError("Blocked: shell metacharacters are not allowed")
     if _BLOCKED_COMMAND.search(text):

@@ -25,13 +25,17 @@ of discover_actions() and never abort the scan of the remaining files.
 """
 from __future__ import annotations
 
+import copy
+import hashlib
 import importlib.util
 import inspect
+import json
 import logging
 import os
 import re
 import sys
 import traceback
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -43,6 +47,8 @@ _DEFAULT_PARAMS = {"type": "OBJECT", "properties": {}}
 _CTX_KEYS = (
     "player",
     "speak",
+    "show_private_local",
+    "focus_mode_controller",
     "response",
     "session_memory",
     "terminal_agent",
@@ -54,6 +60,7 @@ _CTX_KEYS = (
     "computer_loop",
     "chat_orchestrator",
     "harness_runtime",
+    "cancel_signal",
 )
 
 
@@ -85,6 +92,7 @@ CONFIRM_PARAM = "confirmed"
 # measured cost of deciding not to is the release's headline number.
 META_KEYS = ("tier", "brief")
 _STRIP_META_KEYS = (*META_KEYS, "capabilities")
+_APPROVAL_SALT = os.urandom(32)
 
 
 def strip_meta(decls):
@@ -123,13 +131,23 @@ class ActionRecord:
     capabilities_error: str = ""
     capability_contract: Capability | None = None
     capability_contract_error: str = ""
+    confirmation_managed: bool = False
 
 
 class ActionRegistry:
-    def __init__(self, actions: dict[str, ActionRecord], logger: Callable[[str], None]):
+    def __init__(
+        self,
+        actions: dict[str, ActionRecord],
+        logger: Callable[[str], None],
+        *,
+        audit_log=None,
+        context_provider: Callable[[], str | None] | None = None,
+    ):
         self._actions = actions          # name -> ActionRecord, VALID entries only
         self._all_records: list[ActionRecord] = []
         self._logger = logger
+        self._audit_log = audit_log
+        self._context_provider = context_provider
 
     # -- called by main.py at LiveConnectConfig build time --
     def get_tool_declarations(self) -> list[dict]:
@@ -194,11 +212,55 @@ class ActionRegistry:
         rec = self._actions.get(name)
         if rec is None or not rec.valid:
             return f"Action '{name}' is not available."
+        context = ctx or {}
+        if (
+            os.environ.get("JARVIS_TASK_HUD_APPROVAL") == "1"
+            and rec.risk_class in {"write", "destructive"}
+            and not rec.confirmation_managed
+        ):
+            return self._request_hud_approval(
+                name, rec.handler, rec.risk_class, parameters, context,
+            )
         if rec.risk_class == "destructive" and parameters.get(CONFIRM_PARAM) is not True:
             return (f"Action '{name}' is destructive. Ask the user for explicit "
                     f"confirmation, then call it again with {CONFIRM_PARAM}=true.")
+        return self._invoke(name, rec.handler, parameters, context)
+
+    def run_after_approval(
+        self, name: str, parameters: dict, ctx: dict | None = None,
+    ) -> str:
+        """Run a write step already approved by TaskRunner's keyed HUD gate."""
+        rec = self._actions.get(name)
+        if rec is None or not rec.valid:
+            return f"Action '{name}' is not available."
+        approved = dict(parameters)
+        if rec.risk_class == "destructive" or name == "terminal_run":
+            approved[CONFIRM_PARAM] = True
+        return self._invoke(name, rec.handler, approved, ctx or {})
+
+    def run_external_action(
+        self,
+        name: str,
+        parameters: dict,
+        handler: Callable,
+        *,
+        risk_class: str = "write",
+        ctx: dict | None = None,
+    ):
+        """Dispatch a built-in action declared outside actions/*.py."""
+        context = ctx or {}
+        if (
+            os.environ.get("JARVIS_TASK_HUD_APPROVAL") == "1"
+            and risk_class in {"write", "destructive"}
+        ):
+            return self._request_hud_approval(
+                name, handler, risk_class, parameters, context,
+            )
+        return self._invoke(name, handler, parameters, context)
+
+    def _invoke(self, name: str, handler: Callable, parameters: dict, ctx: dict):
         try:
-            return _call_handler(rec.handler, parameters, ctx or {}) or "Done."
+            return _call_handler(handler, parameters, ctx) or "Done."
         except ModuleNotFoundError:
             self._logger(
                 f"Action '{name}' requires a missing Python module; "
@@ -210,6 +272,190 @@ class ActionRegistry:
             traceback.print_exc()
             return f"Tool '{name}' failed: {e}"
 
+    def _approval_context_hash(self) -> str | None:
+        if self._context_provider is not None:
+            return self._context_provider()
+        from core.confirm import active_context_hash
+
+        return active_context_hash()
+
+    def _audit(self):
+        if self._audit_log is None:
+            from core.audit_log import AuditLog
+
+            path = Path(__file__).resolve().parent.parent / "config" / "audit.jsonl"
+            self._audit_log = AuditLog(path)
+        return self._audit_log
+
+    def _request_hud_approval(
+        self,
+        name: str,
+        handler: Callable,
+        risk_class: str,
+        parameters: dict,
+        ctx: dict,
+    ) -> str:
+        from core import confirm
+
+        task_id = str(ctx.get("task_id") or uuid.uuid4().hex)
+        step_id = str(ctx.get("step_id") or "0")
+        try:
+            approved_parameters = copy.deepcopy(parameters)
+            canonical = json.dumps(
+                approved_parameters,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+        except (TypeError, ValueError):
+            return "Action arguments cannot be safely bound to approval; nothing was done."
+
+        action_hash = hashlib.sha256(
+            _APPROVAL_SALT
+            + name.encode("utf-8")
+            + b"\0"
+            + risk_class.encode("ascii")
+            + b"\0"
+            + canonical.encode("utf-8")
+        ).hexdigest()
+        context_at_request = self._approval_context_hash()
+        context_hash = hashlib.sha256(
+            _APPROVAL_SALT
+            + action_hash.encode("ascii")
+            + (context_at_request or "unavailable").encode("utf-8")
+        ).hexdigest()
+        audit = self._audit()
+
+        try:
+            audit.record_confirmation(
+                task_id=task_id, step_id=step_id, action=name,
+                decision="request", context_hash=context_hash,
+            )
+        except (OSError, ValueError) as exc:
+            self._logger(f"[F1] Confirmation audit failed for {name}: {type(exc).__name__}")
+            return "Confirmation audit is unavailable; action refused."
+
+        if context_at_request is None:
+            audit.record_confirmation(
+                task_id=task_id, step_id=step_id, action=name,
+                decision="unavailable", context_hash=context_hash,
+            )
+            return "Active window context is unavailable; action refused."
+
+        from core.guardrails import redact_sensitive
+        if (
+            _has_sensitive_action_data(approved_parameters)
+            or redact_sensitive(approved_parameters) != approved_parameters
+        ):
+            audit.record_confirmation(
+                task_id=task_id, step_id=step_id, action=name,
+                decision="rejected", context_hash=context_hash,
+            )
+            return "Sensitive action arguments are not supported by HUD approval."
+
+        title = f"Approve action: {name}"
+        detail = _confirmation_detail(name, approved_parameters)
+
+        def audit_decision(decision: str) -> None:
+            audit.record_confirmation(
+                task_id=task_id, step_id=step_id, action=name,
+                decision=decision, context_hash=context_hash,
+            )
+
+        def execute() -> str:
+            if self._approval_context_hash() != context_at_request:
+                audit.record_confirmation(
+                    task_id=task_id, step_id=step_id, action=name,
+                    decision="context_changed", context_hash=context_hash,
+                )
+                return "Active window changed after approval; action cancelled."
+
+            audit.record_confirmation(
+                task_id=task_id, step_id=step_id, action=name,
+                decision="execution_started", context_hash=context_hash,
+            )
+            approved = dict(approved_parameters)
+            if risk_class == "destructive" or name == "terminal_run":
+                approved[CONFIRM_PARAM] = True
+            try:
+                result = _call_handler(handler, approved, ctx)
+            except Exception:
+                audit.record_confirmation(
+                    task_id=task_id, step_id=step_id, action=name,
+                    decision="execution_failed", context_hash=context_hash,
+                )
+                raise
+            audit.record_confirmation(
+                task_id=task_id, step_id=step_id, action=name,
+                decision="executed", context_hash=context_hash,
+            )
+            return result or "Done."
+
+        response = confirm.request_keyed(
+            action_hash, title, detail, execute, on_decision=audit_decision,
+        )
+        if "[CONFIRMATION_PENDING]" not in response:
+            decision = "rejected" if "limit" in response.lower() else "unavailable"
+            audit.record_confirmation(
+                task_id=task_id, step_id=step_id, action=name,
+                decision=decision, context_hash=context_hash,
+            )
+        return response
+
+
+def _confirmation_detail(name: str, parameters: dict) -> str:
+    from core.guardrails import redact_sensitive
+
+    safe = redact_sensitive(parameters)
+    if name in {"kill_process", "restart_process"}:
+        reference = parameters.get("reference")
+        from core.process_master import _get_reference
+
+        target = _get_reference(reference) if isinstance(reference, str) else None
+        subject = (
+            f"{target.expected_name} (PID {target.pid})"
+            if target is not None and target.expected_name
+            else f"Process PID {target.pid}" if target is not None
+            else "Selected process"
+        )
+        operation = "kill" if name == "kill_process" else "restart"
+        return f"{subject} - {operation}"
+    if name == "fix_github_issue":
+        return f"Fix issue #{parameters.get('issue_number')} on {parameters.get('repo_name')}"
+    if name in {"terminal_run", "terminal_exec"}:
+        return f"Run terminal command: {safe.get('command', '')}"
+    if name == "computer_control":
+        keys = ("action", "title", "description", "x", "y", "text")
+        detail = {key: safe[key] for key in keys if key in safe}
+        return f"Computer control: {json.dumps(detail, ensure_ascii=False, sort_keys=True)}"
+    if name == "export_note_to_file":
+        target = parameters.get("note_id") or parameters.get("category") or "selected notes"
+        return f"Export {target} to a file"
+    if name == "delete_note":
+        return f"Delete note {parameters.get('note_id', '')}"
+    if name == "save_preference":
+        return f"Save preference: {safe.get('preference', '')}"
+    return f"{name}: {json.dumps(safe, ensure_ascii=False, sort_keys=True)}"
+
+
+def _has_sensitive_action_data(value) -> bool:
+    if isinstance(value, dict):
+        return any(
+            not isinstance(key, str)
+            or re.search(
+                r"password|passwd|secret|token|authorization|api.?key|"
+                r"(?:^|[_-])(?:pin|otp)(?:$|[_-])",
+                key,
+                re.I,
+            )
+            or _has_sensitive_action_data(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, list):
+        return any(_has_sensitive_action_data(item) for item in value)
+    return False
+
 
 def _call_handler(fn: Callable, parameters: dict, ctx: dict) -> str:
     """Invoke the handler passing only the context kwargs it actually declares
@@ -219,6 +465,8 @@ def _call_handler(fn: Callable, parameters: dict, ctx: dict) -> str:
     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
     kwargs = {}
     for key in _CTX_KEYS:
+        if key == "cancel_signal" and key not in sig.parameters:
+            continue
         if has_var_kw or key in sig.parameters:
             kwargs[key] = ctx.get(key)
     return fn(parameters=parameters, **kwargs)
@@ -255,6 +503,12 @@ def _validate(module, filename: str) -> ActionRecord:
     if risk_class not in RISK_CLASSES:
         return ActionRecord(name=name, file=filename,
                             error=f"TOOL['risk_class'] must be one of {RISK_CLASSES}.")
+    confirmation_managed = tool.get("confirmation_managed", False)
+    if not isinstance(confirmation_managed, bool):
+        return ActionRecord(
+            name=name, file=filename,
+            error="TOOL['confirmation_managed'] must be a boolean.",
+        )
 
     capabilities = None
     capabilities_error = ""
@@ -283,6 +537,7 @@ def _validate(module, filename: str) -> ActionRecord:
                         capabilities_error=capabilities_error,
                         capability_contract=capability_contract,
                         capability_contract_error=capability_contract_error,
+                        confirmation_managed=confirmation_managed,
                         behavior=_opt_upper(tool.get("behavior"), _BEHAVIORS),
                         scheduling=_opt_upper(tool.get("scheduling"), _SCHEDULING))
 
@@ -340,6 +595,9 @@ def discover_actions(
 
             if getattr(module, "TOOL", None) is None:
                 continue   # not an action file — a helper/capture-only module
+            feature_flag = getattr(module, "FEATURE_FLAG", None)
+            if feature_flag and os.environ.get(feature_flag) != "1":
+                continue
 
             rec = _validate(module, path.name)
 

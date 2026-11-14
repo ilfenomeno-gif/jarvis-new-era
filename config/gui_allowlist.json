@@ -1,0 +1,9 @@
+{
+  "Notepad": [
+    "notepad.exe"
+  ],
+  "Calc": [
+    "calculatorapp.exe",
+    "calc.exe"
+  ]
+}

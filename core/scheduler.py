@@ -6,11 +6,12 @@ import os
 import tempfile
 import threading
 import uuid
+from collections.abc import Callable
 from datetime import datetime, time, timedelta
 from pathlib import Path
-from typing import Callable
 
 DEFAULT_PATH = Path(__file__).resolve().parents[1] / "config" / "scheduled_tasks.json"
+_BRIEFING_SOURCES = frozenset({"weather", "news", "tasks"})
 
 
 class Scheduler:
@@ -68,12 +69,23 @@ class Scheduler:
 
     def add(self, kind: str, message: str, schedule: str, *,
             delay_minutes: int | None = None, hour: int | None = None,
-            minute: int = 0, at: str | None = None, now: datetime | None = None) -> dict:
+            minute: int = 0, at: str | None = None, now: datetime | None = None,
+            sources: list[str] | None = None, consented: bool = False) -> dict:
         now = now or datetime.now().astimezone()
         if now.tzinfo is None:
             raise ValueError("Serve un orario con fuso orario.")
         if kind not in {"reminder", "weather", "briefing"} or schedule not in {"once", "daily", "interval"}:
             raise ValueError("Tipo o frequenza non supportati.")
+        if kind == "briefing" and (
+            consented is not True
+            or not isinstance(sources, list)
+            or not sources
+            or any(not isinstance(source, str) or source not in _BRIEFING_SOURCES for source in sources)
+            or len(set(sources)) != len(sources)
+        ):
+            raise ValueError(
+                "Un briefing pianificato richiede consenso e fonti opt-in esplicite."
+            )
         if not isinstance(message, str) or len(message.strip()) > 500 or (kind == "reminder" and not message.strip()):
             raise ValueError("Il promemoria deve contenere testo valido (massimo 500 caratteri).")
         interval = None
@@ -102,6 +114,8 @@ class Scheduler:
             task.update(hour=hour, minute=minute)
         if interval is not None:
             task["interval_seconds"] = interval
+        if kind == "briefing":
+            task.update(consented=True, sources=list(sources or []))
         with self._lock:
             updated = [*self._tasks, task]
             self._save(updated)

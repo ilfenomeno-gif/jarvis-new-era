@@ -1,11 +1,53 @@
 from __future__ import annotations
 
 import threading
+import ctypes
+import sys
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from actions import check_context
 from core.context_awareness import ContextEngine, _period
+
+
+def test_busy_context_reflects_live_provider():
+    engine = ContextEngine()
+    busy = [True]
+    engine.set_busy_provider(lambda: busy[0])
+    assert engine.get_context()["task_state"] == "BUSY"
+    busy[0] = False
+    assert engine.get_context()["task_state"] == "IDLE"
+
+
+def test_active_window_falls_back_to_win32_and_keeps_process_details(monkeypatch, caplog):
+    from core import context_awareness
+    import psutil
+    import win32process
+
+    def unavailable():
+        raise ctypes.ArgumentError("window unavailable")
+    monkeypatch.setitem(sys.modules, "pygetwindow", SimpleNamespace(getActiveWindow=unavailable))
+    monkeypatch.setitem(sys.modules, "win32gui", SimpleNamespace(
+        GetForegroundWindow=lambda: 42, GetWindowText=lambda hwnd: "YouTube - Chrome",
+    ))
+    monkeypatch.setattr(win32process, "GetWindowThreadProcessId", lambda hwnd: (1, 123))
+    monkeypatch.setattr(psutil, "Process", lambda pid: SimpleNamespace(name=lambda: "chrome.exe"))
+    assert context_awareness._window() == ("YouTube - Chrome", "relax", "Google Chrome", "chrome.exe")
+    assert not caplog.records
+
+
+def test_active_window_fallback_failure_is_silent(monkeypatch, caplog):
+    from core import context_awareness
+    import pywintypes
+
+    monkeypatch.setitem(sys.modules, "pygetwindow", SimpleNamespace(getActiveWindow=lambda: None))
+    def fail():
+        raise pywintypes.error("foreground unavailable")
+    monkeypatch.setitem(sys.modules, "win32gui", SimpleNamespace(GetForegroundWindow=fail))
+    assert context_awareness._window() == (None, None, None, None)
+    monkeypatch.setitem(sys.modules, "win32gui", SimpleNamespace(GetForegroundWindow=lambda: 0))
+    assert context_awareness._window() == (None, None, None, None)
+    assert not caplog.records
 
 
 def test_context_updates_windows_and_keeps_private_text_out_of_model():

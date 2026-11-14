@@ -1,5 +1,14 @@
+import pytest
+
 from core.action_loader import ActionRegistry
 from core.task_runner import TaskRunner, plan_for
+
+
+@pytest.fixture(autouse=True)
+def isolate_confirmation_audit(monkeypatch, tmp_path):
+    from core import task_runner
+
+    monkeypatch.setattr(task_runner, "_AUDIT_PATH", tmp_path / "audit.jsonl")
 
 
 def make_registry(log, fail=()):
@@ -234,3 +243,293 @@ def test_checkpoint_is_written(tmp_path):
     r.start("Smonta il PC e spiegami la RAM")
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["status"] == "done" and len(data["steps"]) == 3 and data["run_id"]
+
+
+def _strict_runner(log, checkpoint_path=None):
+    return TaskRunner(
+        make_registry(log), run_async=False, checkpoint_path=checkpoint_path,
+        require_hud_approval=True,
+        context_provider=lambda: "test-active-window",
+    )
+
+
+def test_strict_runner_fails_closed_without_keyed_hud(monkeypatch):
+    from core import confirm
+
+    monkeypatch.setattr(confirm, "_show_cb", None)
+    monkeypatch.setattr(confirm, "_hide_cb", None)
+    monkeypatch.setattr(confirm, "_keyed_bind", False)
+    log = []
+    r = _strict_runner(log)
+    r.start("test", [{"tool": "generate_3d_model", "args": {"prompt": "apple"}}])
+
+    assert "not available" in r.confirm().lower()
+    assert r.status == "awaiting_confirmation" and log == []
+
+
+def test_strict_runner_rejects_unkeyed_confirmation_interface(monkeypatch):
+    from core import confirm
+
+    shown, log = [], []
+    monkeypatch.setattr(confirm, "_pending", None)
+    monkeypatch.setattr(confirm, "_show_cb", None)
+    monkeypatch.setattr(confirm, "_hide_cb", None)
+    monkeypatch.setattr(confirm, "_log_cb", None)
+    monkeypatch.setattr(confirm, "_keyed_bind", False)
+    confirm.bind(lambda *args: shown.append(args), lambda: None)
+    r = _strict_runner(log)
+    r.start("test", [{"tool": "generate_3d_model", "args": {"prompt": "apple"}}])
+
+    assert "not available" in r.confirm().lower()
+    confirm.resolve(True)
+    assert shown == [] and log == [] and r.status == "awaiting_confirmation"
+
+
+def test_strict_runner_only_executes_after_keyed_hud_approval(monkeypatch):
+    import threading
+    from core import confirm
+
+    shown, done, log = [], threading.Event(), []
+    monkeypatch.setattr(confirm, "_pending", None)
+    monkeypatch.setattr(confirm, "_show_cb", None)
+    monkeypatch.setattr(confirm, "_hide_cb", None)
+    monkeypatch.setattr(confirm, "_log_cb", None)
+    monkeypatch.setattr(confirm, "_keyed_bind", False)
+    confirm.bind(lambda *args: shown.append(args), lambda *_: None, keyed=True)
+    r = _strict_runner(log)
+    original = r._registry._actions["generate_3d_model"].handler
+
+    def handler(parameters, **kwargs):
+        result = original(parameters, **kwargs)
+        done.set()
+        return result
+
+    r._registry._actions["generate_3d_model"].handler = handler
+    r.start("test", [{"tool": "generate_3d_model", "args": {"prompt": "apple"}}])
+    assert "[CONFIRMATION_PENDING]" in r.confirm()
+    assert log == [] and "apple" in shown[0][2]
+    confirm.resolve(True, key="wrong")
+    assert log == []
+    confirm.resolve(True, key=shown[0][0])
+    assert done.wait(2)
+    assert log == [("generate_3d_model", {"prompt": "apple"})]
+
+
+def test_strict_runner_denial_or_expiry_has_no_effect(monkeypatch):
+    from core import confirm
+
+    shown, log = [], []
+    monkeypatch.setattr(confirm, "_pending", None)
+    monkeypatch.setattr(confirm, "_show_cb", None)
+    monkeypatch.setattr(confirm, "_hide_cb", None)
+    monkeypatch.setattr(confirm, "_log_cb", None)
+    monkeypatch.setattr(confirm, "_keyed_bind", False)
+    confirm.bind(lambda *args: shown.append(args), lambda *_: None, keyed=True)
+    r = _strict_runner(log)
+    for mode in ("deny", "expire"):
+        r.start(mode, [{"tool": "generate_3d_model", "args": {"prompt": "apple"}}])
+        r.confirm()
+        pending = confirm._pending
+        if mode == "deny":
+            confirm.resolve(False, key=shown[-1][0])
+        else:
+            confirm._expire_pending(pending)
+            pending.timer.cancel()
+            confirm.resolve(True, key=shown[-1][0])
+        assert r.status == "cancelled" and log == []
+
+
+def test_strict_runner_rejects_mutated_step_and_stale_confirmation(monkeypatch):
+    import threading
+    from core import confirm
+
+    shown, log, finished = [], [], threading.Event()
+    monkeypatch.setattr(confirm, "_pending", None)
+    monkeypatch.setattr(confirm, "_show_cb", None)
+    monkeypatch.setattr(confirm, "_hide_cb", None)
+    monkeypatch.setattr(confirm, "_log_cb", None)
+    monkeypatch.setattr(confirm, "_keyed_bind", False)
+    confirm.bind(
+        lambda *args: shown.append(args), lambda *_: None,
+        lambda _message: finished.set(), keyed=True,
+    )
+    r = _strict_runner(log)
+    r.start("old", [{"tool": "generate_3d_model", "args": {"prompt": "apple"}}])
+    r.confirm()
+    old_key = shown[-1][0]
+    r.cancel()
+    r.start("new", [{"tool": "generate_3d_model", "args": {"prompt": "pear"}}])
+    finished.clear()
+    confirm.resolve(True, key=old_key)
+    assert finished.wait(2)
+    assert r.status == "awaiting_confirmation" and log == []
+    r.confirm()
+    r.steps[0]["args"]["prompt"] = "changed"
+    finished.clear()
+    confirm.resolve(True, key=shown[-1][0])
+    assert finished.wait(2)
+    assert r.status != "done" and log == []
+
+
+def test_strict_direct_write_and_fallback_cannot_bypass_hud(monkeypatch):
+    from core import confirm
+
+    monkeypatch.setattr(confirm, "_show_cb", None)
+    monkeypatch.setattr(confirm, "_hide_cb", None)
+    monkeypatch.setattr(confirm, "_keyed_bind", False)
+    log = []
+    r = _strict_runner(log)
+    result = r.run_direct("generate_3d_model", {"prompt": "apple"})
+    assert "awaiting_confirmation" in result and log == []
+    assert r.run_direct("generate_3d_model", {"prompt": "pear"}) is not None
+    r.cancel()
+    result = r.start("fallback", [{
+        "tool": "viewer_3d",
+        "fallback": {"tool": "generate_3d_model", "args": {"prompt": "apple"}},
+    }])
+    assert "fallback" in result.lower() and log == []
+
+
+def test_strict_checkpoint_excludes_task_arguments_and_results(monkeypatch, tmp_path):
+    import json
+    import threading
+    from core import confirm
+
+    shown, finished, log = [], threading.Event(), []
+    monkeypatch.setattr(confirm, "_pending", None)
+    monkeypatch.setattr(confirm, "_show_cb", None)
+    monkeypatch.setattr(confirm, "_hide_cb", None)
+    monkeypatch.setattr(confirm, "_log_cb", None)
+    monkeypatch.setattr(confirm, "_keyed_bind", False)
+    confirm.bind(
+        lambda *args: shown.append(args), lambda *_: None,
+        lambda _message: finished.set(), keyed=True,
+    )
+    checkpoint = tmp_path / "checkpoint.json"
+    r = _strict_runner(log, checkpoint)
+    r.start("private objective", [{"tool": "generate_3d_model", "args": {"prompt": "private argument"}}])
+    r.confirm()
+    finished.clear()
+    confirm.resolve(True, key=shown[-1][0])
+    assert finished.wait(2)
+    text = checkpoint.read_text(encoding="utf-8")
+    data = json.loads(text)
+    assert "private objective" not in text and "private argument" not in text
+    assert "generate_3d_model ok" not in text
+    assert data["details_redacted"] and data["status"] == "done"
+
+
+def test_strict_runner_rejects_sensitive_arguments_before_checkpoint(tmp_path):
+    log = []
+    checkpoint = tmp_path / "checkpoint.json"
+    r = _strict_runner(log, checkpoint)
+
+    result = r.start("example", [{
+        "tool": "generate_3d_model", "args": {"nested": {"password": "synthetic-secret"}},
+    }])
+
+    assert "sensitive" in result.lower()
+    assert not checkpoint.exists() and log == []
+
+
+def test_strict_approval_details_fit_the_actual_hud_boundary(monkeypatch, tmp_path):
+    import json
+    from types import SimpleNamespace
+    import ui
+    from core import confirm
+
+    shown, log = [], []
+    monkeypatch.setattr(confirm, "_pending", None)
+    monkeypatch.setattr(confirm, "_show_cb", None)
+    monkeypatch.setattr(confirm, "_hide_cb", None)
+    monkeypatch.setattr(confirm, "_log_cb", None)
+    monkeypatch.setattr(confirm, "_keyed_bind", False)
+    signal = SimpleNamespace(emit=lambda *args: shown.append(args))
+    fake_ui = SimpleNamespace(_win=SimpleNamespace(_confirm_sig=signal))
+    confirm.bind(
+        lambda *args: ui.JarvisUI.show_confirm(fake_ui, *args),
+        lambda *_: None, keyed=True,
+    )
+    base = json.dumps(
+        {"tool": "generate_3d_model", "risk": "write", "args": {"prompt": ""}},
+        ensure_ascii=False, sort_keys=True,
+    )
+    prompt = "x" * (confirm.HUD_DETAIL_LIMIT - len(base))
+    r = _strict_runner(log)
+    r.start("test", [{"tool": "generate_3d_model", "args": {"prompt": prompt}}])
+    assert "[CONFIRMATION_PENDING]" in r.confirm()
+    assert len(shown[0][2]) == confirm.HUD_DETAIL_LIMIT and prompt in shown[0][2]
+    confirm.resolve(False, key=shown[0][0])
+
+    checkpoint = tmp_path / "checkpoint.json"
+    r = _strict_runner(log, checkpoint)
+    result = r.start("test", [{"tool": "generate_3d_model", "args": {"prompt": prompt + "x"}}])
+    assert "hud limit" in result.lower()
+    assert log == [] and not checkpoint.exists()
+
+
+def test_strict_checkpoint_write_error_is_logged(monkeypatch, tmp_path, caplog):
+    from pathlib import Path
+
+    path = tmp_path / "checkpoint.json"
+    original = Path.write_text
+
+    def write_text(self, *args, **kwargs):
+        if self == path.with_name(path.name + ".tmp"):
+            raise PermissionError("synthetic checkpoint failure")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+    r = _strict_runner([], path)
+    r.start("example", [{"tool": "generate_3d_model", "args": {"prompt": "apple"}}])
+    assert "TaskRunner checkpoint write failed (PermissionError)" in caplog.text
+
+
+def test_strict_runner_rechecks_after_hud_before_execution(monkeypatch):
+    import threading
+    from core import confirm
+
+    shown, finished, log = [], threading.Event(), []
+    monkeypatch.setattr(confirm, "_pending", None)
+    monkeypatch.setattr(confirm, "_show_cb", None)
+    monkeypatch.setattr(confirm, "_hide_cb", None)
+    monkeypatch.setattr(confirm, "_log_cb", None)
+    monkeypatch.setattr(confirm, "_keyed_bind", False)
+    confirm.bind(
+        lambda *args: shown.append(args), lambda *_: None,
+        lambda _message: finished.set(), keyed=True,
+    )
+    r = _strict_runner(log)
+    r.start("example", [{"tool": "generate_3d_model", "args": {"prompt": "apple"}}])
+    r.confirm()
+    original_go = r._go
+
+    def mutate_then_go(run_id):
+        r.steps[0]["args"]["prompt"] = "changed after approval"
+        original_go(run_id)
+
+    monkeypatch.setattr(r, "_go", mutate_then_go)
+    finished.clear()
+    confirm.resolve(True, key=shown[-1][0])
+    assert finished.wait(2)
+    assert r.status == "failed" and log == []
+
+
+def test_feature_flag_gates_the_discoverable_confirmation_action(monkeypatch):
+    from actions.task_runner_confirm import task_runner_confirm
+    from core import confirm, task_runner
+
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "1")
+    monkeypatch.setattr(task_runner.TaskRunner, "_save", lambda _self: None)
+    monkeypatch.setattr(confirm, "_show_cb", None)
+    monkeypatch.setattr(confirm, "_hide_cb", None)
+    monkeypatch.setattr(confirm, "_keyed_bind", False)
+    monkeypatch.setattr(confirm, "active_context_hash", lambda: "test-active-window")
+    monkeypatch.setattr(task_runner, "_RUNNER", None)
+    log = []
+    r = task_runner.configure(make_registry(log))
+    r.start("example", [{"tool": "generate_3d_model", "args": {"prompt": "apple"}}])
+    r.wait(2)
+
+    assert "not available" in task_runner_confirm({}).lower()
+    assert r.status == "awaiting_confirmation" and log == []

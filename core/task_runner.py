@@ -1,22 +1,29 @@
 """TaskRunner: runs a planned sequence of tools on its own. No Qt imports.
 
 Steps are {"tool", "args"} (optionally "fallback": another step, used when the tool fails).
-`read` actions run back to back; the first `write` or `destructive` action pauses the task
-(status ``awaiting_confirmation``) until task_runner_confirm, so the user always approves
-changes. Narration stays with the model: the runner only drives tools.
+`read` actions run back to back; `write` and `destructive` steps pause for confirmation.
+An optional keyed HUD gate makes the user's approval independent of the model.
 """
 from __future__ import annotations
 
 import json
+import hashlib
+import logging
 import os
 import re
+import secrets
 import threading
 import uuid
 from pathlib import Path
 from typing import Callable
 
+from core.audit_log import AuditLog
+
 MAX_STEPS = 12
 _RISK_ORDER = {"read": 0, "write": 1, "destructive": 2}
+_LOG = logging.getLogger(__name__)
+_AUDIT_PATH = Path(__file__).resolve().parent.parent / "config" / "audit.jsonl"
+_AUDIT_SALT = secrets.token_bytes(32)
 
 
 def _risk_rank(risk: str) -> int:
@@ -28,10 +35,19 @@ _PART_WORDS = {"cpu": "cpu", "processore": "cpu", "ram": "ram", "memoria": "ram"
 
 class TaskRunner:
     def __init__(self, registry, ctx_factory: Callable[[], dict] | None = None, run_async: bool = True,
-                 checkpoint_path: str | Path | None = None):
+                 checkpoint_path: str | Path | None = None, *, require_hud_approval: bool = False,
+                 audit_log: AuditLog | None = None,
+                 context_provider: Callable[[], str | None] | None = None):
         self._registry = registry
         self._ctx = ctx_factory or (lambda: {})
         self._async = run_async
+        self._require_hud_approval = require_hud_approval
+        self._audit = audit_log or AuditLog(_AUDIT_PATH)
+        if context_provider is None:
+            from core.confirm import active_context_hash
+
+            context_provider = active_context_hash
+        self._context_provider = context_provider
         self._checkpoint = Path(checkpoint_path) if checkpoint_path else None
         self._lock = threading.RLock()
         self._reset()
@@ -43,6 +59,9 @@ class TaskRunner:
         self.status = "idle"
         self._run_id: str | None = None
         self._thread: threading.Thread | None = None
+        self._approved_details: str | None = None
+        self._approved_context_hash: str | None = None
+        self._approved_window_hash: str | None = None
 
     def _save(self) -> None:
         """Atomically serialise the task so it can be inspected/resumed after a crash."""
@@ -51,13 +70,21 @@ class TaskRunner:
         with self._lock:
             data = {"run_id": self._run_id, "objective": self.objective, "status": self.status,
                     "index": self.index, "steps": self.steps}
+            if self._require_hud_approval:
+                data = {
+                    "run_id": self._run_id, "status": self.status, "index": self.index,
+                    "steps": [{"tool": s["tool"], "risk": s["risk"], "state": s["state"]}
+                              for s in self.steps],
+                    "details_redacted": True,
+                }
             try:
                 self._checkpoint.parent.mkdir(parents=True, exist_ok=True)
                 tmp = self._checkpoint.with_name(self._checkpoint.name + ".tmp")
                 tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
                 os.replace(tmp, self._checkpoint)
-            except OSError:
-                pass
+            except OSError as exc:
+                if self._require_hud_approval:
+                    _LOG.error("TaskRunner checkpoint write failed (%s)", type(exc).__name__)
 
     # ---- public API -------------------------------------------------
     def start(self, objective: str, steps=None) -> str:
@@ -81,7 +108,11 @@ class TaskRunner:
         return self.status_text()
 
     def run_direct(self, tool: str, args: dict) -> str | None:
-        """Track an explicitly requested single write action without a second approval prompt."""
+        """Track a single explicit write, using the configured approval policy."""
+        if self._require_hud_approval:
+            if not self._registry.has(tool) or self._registry.risk_class(tool) != "write":
+                raise ValueError("direct task tracking only accepts write actions")
+            return self.start(f"Direct action: {tool}", [{"tool": tool, "args": args}])
         with self._lock:
             if self.status in ("running", "awaiting_confirmation"):
                 return None
@@ -102,6 +133,8 @@ class TaskRunner:
             return self.steps[0]["result"]
 
     def confirm(self) -> str:
+        if self._require_hud_approval:
+            return self._request_hud_approval()
         with self._lock:
             if self.status != "awaiting_confirmation":
                 return "No step is waiting for confirmation."
@@ -111,6 +144,117 @@ class TaskRunner:
             self._save()
         self._go(run_id)
         return self.status_text()
+
+    def _request_hud_approval(self) -> str:
+        from core import confirm
+
+        context_at_request = self._context_provider()
+        with self._lock:
+            if self.status != "awaiting_confirmation":
+                return "No step is waiting for confirmation."
+            run_id, index = self._run_id, self.index
+            if run_id is None:
+                return "Task identity is unavailable; no action was executed."
+            step = self.steps[index]
+            action = step["tool"]
+            title = f"Approve task step: {action}"
+            rejection_reason = None
+            try:
+                approved = self._approval_details(step)
+            except ValueError as exc:
+                approved = ""
+                rejection_reason = str(exc)
+            context_hash = hashlib.sha256(
+                _AUDIT_SALT
+                + (approved or action).encode("utf-8")
+                + (context_at_request or "unavailable").encode("utf-8")
+            ).hexdigest()
+
+        try:
+            self._audit.record_confirmation(
+                task_id=run_id, step_id=str(index), action=action,
+                decision="request", context_hash=context_hash,
+            )
+        except (OSError, ValueError) as exc:
+            _LOG.error("[F1] Confirmation audit failed: %s", type(exc).__name__)
+            return "Confirmation audit is unavailable; action refused."
+
+        if rejection_reason is not None:
+            self._audit.record_confirmation(
+                task_id=run_id, step_id=str(index), action=action,
+                decision="rejected", context_hash=context_hash,
+            )
+            return f"Cannot request confirmation: {rejection_reason}."
+
+        if context_at_request is None:
+            self._audit.record_confirmation(
+                task_id=run_id, step_id=str(index), action=action,
+                decision="unavailable", context_hash=context_hash,
+            )
+            return "Active window context is unavailable; action refused."
+
+        def audit_decision(decision: str) -> None:
+            self._audit.record_confirmation(
+                task_id=run_id, step_id=str(index), action=action,
+                decision=decision, context_hash=context_hash,
+            )
+            _LOG.info("[F1] Confirmation %s for %s", decision, action)
+
+        def approve() -> str:
+            if self._context_provider() != context_at_request:
+                self._audit.record_confirmation(
+                    task_id=run_id, step_id=str(index), action=action,
+                    decision="context_changed", context_hash=context_hash,
+                )
+                with self._lock:
+                    if (self._run_id == run_id and self.status == "awaiting_confirmation"
+                            and self.index == index):
+                        self.steps[index]["state"] = "cancelled"
+                        self.status = "cancelled"
+                        self._save()
+                return "Active window changed after approval; task cancelled."
+            with self._lock:
+                if (self._run_id != run_id or self.status != "awaiting_confirmation"
+                        or self.index != index):
+                    return "Task changed; no action was executed."
+                try:
+                    current = self._approval_details(self.steps[index])
+                except ValueError:
+                    return "Task changed; no action was executed."
+                if current != approved:
+                    return "Task changed; no action was executed."
+                self.steps[index]["confirmed"] = True
+                self._approved_details = approved
+                self._approved_context_hash = context_hash
+                self._approved_window_hash = context_at_request
+                self.status = "running"
+                self._save()
+            self._go(run_id)
+            return self.status_text()
+
+        def reject() -> None:
+            with self._lock:
+                if (self._run_id == run_id and self.status == "awaiting_confirmation"
+                        and self.index == index):
+                    self.cancel()
+
+        response = confirm.request_keyed(
+            hashlib.sha256(
+                _AUDIT_SALT + run_id.encode("ascii") + str(index).encode("ascii")
+                + approved.encode("utf-8")
+            ).hexdigest(),
+            title,
+            approved,
+            approve,
+            on_cancel=reject, on_decision=audit_decision,
+        )
+        if "[CONFIRMATION_PENDING]" not in response:
+            decision = "rejected" if "limit" in response.lower() else "unavailable"
+            self._audit.record_confirmation(
+                task_id=run_id, step_id=str(index), action=action,
+                decision=decision, context_hash=context_hash,
+            )
+        return response
 
     def cancel(self) -> str:
         with self._lock:
@@ -165,6 +309,8 @@ class TaskRunner:
         out = []
         for raw in plan:
             step = self._one(raw)
+            if self._require_hud_approval and isinstance(raw, dict) and "fallback" in raw:
+                raise ValueError("fallback is not supported with HUD approval")
             if isinstance(raw, dict) and isinstance(raw.get("fallback"), dict):
                 step["fallback"] = self._one(raw["fallback"])
                 # the fallback can run without a second prompt, so gate on the worst case
@@ -174,13 +320,54 @@ class TaskRunner:
 
     def _one(self, raw) -> dict:
         tool = raw.get("tool") if isinstance(raw, dict) else None
-        if not tool or not self._registry.has(tool) or tool.startswith("task_runner"):
+        if (not tool or not self._registry.has(tool) or tool.startswith("task_runner")
+                or tool == "fix_github_issue"):
             raise ValueError(f"unknown or not allowed tool: {tool!r}")
         args = raw.get("args") or {}
         if not isinstance(args, dict):
             raise ValueError("args must be an object")
-        return {"tool": tool, "args": dict(args), "risk": self._registry.risk_class(tool),
+        step = {"tool": tool, "args": dict(args), "risk": self._registry.risk_class(tool),
                 "state": "pending", "result": "", "confirmed": False}
+        if self._require_hud_approval:
+            details = self._approval_details(step)
+            step["args"] = json.loads(details)["args"]
+        return step
+
+    def _approval_details(self, step: dict) -> str:
+        from core.confirm import HUD_DETAIL_LIMIT
+        from core.guardrails import redact_sensitive
+
+        def has_sensitive_key(value) -> bool:
+            if isinstance(value, dict):
+                return any(
+                    not isinstance(key, str)
+                    or re.search(
+                        r"password|passwd|secret|token|authorization|api.?key|"
+                        r"(?:^|[_-])(?:pin|otp)(?:$|[_-])",
+                        key, re.I,
+                    )
+                    or has_sensitive_key(item)
+                    for key, item in value.items()
+                )
+            if isinstance(value, list):
+                return any(has_sensitive_key(item) for item in value)
+            return False
+
+        if self._registry.risk_class(step["tool"]) != step["risk"]:
+            raise ValueError("tool risk changed")
+        try:
+            payload = {"tool": step["tool"], "risk": step["risk"], "args": step["args"]}
+            details = json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False)
+            normalized = json.loads(details)
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise ValueError("approval arguments must be JSON values") from exc
+        if normalized["args"] != step["args"]:
+            raise ValueError("approval arguments must use JSON-compatible values")
+        if len(details) > HUD_DETAIL_LIMIT:
+            raise ValueError("approval details exceed the HUD limit")
+        if has_sensitive_key(normalized["args"]) or redact_sensitive(normalized) != normalized:
+            raise ValueError("sensitive values are not supported in HUD approval")
+        return details
 
     def _go(self, run_id: str) -> None:
         if self._async:
@@ -199,6 +386,19 @@ class TaskRunner:
                     self._save()
                     return
                 step = self.steps[self.index]
+                candidate = None
+                if self._require_hud_approval:
+                    try:
+                        details = self._approval_details(step)
+                    except ValueError as exc:
+                        step["state"], step["result"], self.status = "failed", str(exc), "failed"
+                        self._save()
+                        return
+                    if step["confirmed"] and details != self._approved_details:
+                        step["state"], step["result"], self.status = "failed", "Approved step changed.", "failed"
+                        self._save()
+                        return
+                    candidate = json.loads(details)
                 if step["risk"] != "read" and not step["confirmed"]:
                     step["state"] = "awaiting_confirmation"
                     self.status = "awaiting_confirmation"
@@ -206,7 +406,7 @@ class TaskRunner:
                     return
                 step["state"] = "running"
                 self._save()
-            self._run_step(step, run_id)
+            self._run_step(step, run_id, candidate)
             with self._lock:
                 if self._run_id != run_id:
                     return
@@ -215,22 +415,62 @@ class TaskRunner:
                     self._save()
                     return
                 self.index += 1
+                self._approved_details = None
+                self._approved_context_hash = None
+                self._approved_window_hash = None
                 self._save()
 
-    def _run_step(self, step: dict, run_id: str) -> None:
-        for candidate in (step, step.get("fallback")):
+    def _run_step(self, step: dict, run_id: str, approved_candidate: dict | None = None) -> None:
+        for candidate in ((approved_candidate, None) if approved_candidate is not None
+                          else (step, step.get("fallback"))):
             if not candidate:
                 continue
             with self._lock:
                 if self._run_id != run_id:
                     return
             args = dict(candidate["args"])
+            is_approved_write = (
+                self._require_hud_approval and candidate["risk"] in {"write", "destructive"}
+            )
             if candidate["risk"] == "destructive":
                 args["confirmed"] = True
+            if is_approved_write:
+                if self._context_provider() != self._approved_window_hash:
+                    self._audit.record_confirmation(
+                        task_id=run_id, step_id=str(self.index), action=candidate["tool"],
+                        decision="context_changed",
+                        context_hash=self._approved_context_hash or "",
+                    )
+                    step["result"] = "Active window changed after approval."
+                    step["state"] = "failed"
+                    return
+                self._audit.record_confirmation(
+                    task_id=run_id, step_id=str(self.index), action=candidate["tool"],
+                    decision="execution_started",
+                    context_hash=self._approved_context_hash or "",
+                )
             try:
-                result = str(self._registry.run(candidate["tool"], args, self._ctx()))
+                if is_approved_write:
+                    result = str(self._registry.run_after_approval(
+                        candidate["tool"], args, self._ctx(),
+                    ))
+                else:
+                    result = str(self._registry.run(candidate["tool"], args, self._ctx()))
             except Exception as exc:
+                if is_approved_write:
+                    self._audit.record_confirmation(
+                        task_id=run_id, step_id=str(self.index), action=candidate["tool"],
+                        decision="execution_failed",
+                        context_hash=self._approved_context_hash or "",
+                    )
                 result = f"Tool '{candidate['tool']}' failed: {exc}"
+            else:
+                if is_approved_write:
+                    self._audit.record_confirmation(
+                        task_id=run_id, step_id=str(self.index), action=candidate["tool"],
+                        decision="executed",
+                        context_hash=self._approved_context_hash or "",
+                    )
             step["result"] = result
             if not result.startswith(_FAIL_PREFIXES):
                 step["state"] = "done"
@@ -245,6 +485,7 @@ def configure(registry, ctx_factory: Callable[[], dict] | None = None) -> TaskRu
     """Called by main.py once the action registry exists."""
     global _RUNNER
     _RUNNER = TaskRunner(registry, ctx_factory,
+                         require_hud_approval=os.environ.get("JARVIS_TASK_HUD_APPROVAL") == "1",
                          checkpoint_path=Path(__file__).resolve().parent.parent / "config" / "task_checkpoint.json")
     return _RUNNER
 

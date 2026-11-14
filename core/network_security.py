@@ -17,6 +17,8 @@ import urllib.request
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field, replace
 
+from core.log_throttler import LogThrottler
+
 _LOG = logging.getLogger(__name__)
 POLL_INTERVAL_SECONDS = 30.0
 MAX_STOP_TIMEOUT_SECONDS = 2.0
@@ -28,7 +30,15 @@ _LISTENING = "LISTEN"
 _ESTABLISHED = "ESTABLISHED"
 _IPIFY_URL = "https://api.ipify.org"
 _admin_notice_lock = threading.Lock()
-_admin_notice_sent = False
+_admin_checked = False
+_admin_available: bool | None = None
+_permission_lock = threading.Lock()
+_denied_commands: set[tuple[str, ...]] = set()
+_netsh_lock = threading.Lock()
+_netsh_command_locks: dict[tuple[str, ...], threading.Lock] = {}
+_netsh_retry_after: dict[tuple[str, ...], float] = {}
+_NETSH_RETRY_SECONDS = 300.0
+_WIFI_COMMAND = ("netsh", "wlan", "show", "interfaces")
 NETWORK_MODULE_DISABLED = (
     "Errore: modulo simbiosi 'network' non selezionato o non attivo. "
     "Attivare il modulo nella selezione JARVIS_SYMBIOSIS_MODULES; "
@@ -74,45 +84,116 @@ class NetworkSnapshot:
         return snapshot
 
 
+def _elevated_commands_available() -> bool:
+    global _admin_checked, _admin_available
+    if os.name != "nt":
+        return True
+    with _admin_notice_lock:
+        if not _admin_checked:
+            try:
+                _admin_available = bool(ctypes.windll.shell32.IsUserAnAdmin())
+            except (AttributeError, OSError) as exc:
+                _LOG.warning("Verifica privilegi amministratore non disponibile (%s).", type(exc).__name__)
+                _admin_available = None
+            else:
+                if not _admin_available:
+                    _LOG.log(25, "Comandi di rete elevati disabilitati (non admin)",
+                             extra={"component": "symbiosis.network"})
+            _admin_checked = True
+        return _admin_available is True
+
+
+def _is_elevated_netsh(arguments: tuple[str, ...]) -> bool:
+    args = tuple(value.casefold() for value in arguments)
+    return bool(args and args[0] == "advfirewall") or (
+        len(args) >= 4 and args[0] == "interface" and args[1] in {"ip", "ipv4"}
+        and args[2:4] == ("show", "neighbors")
+    )
+
+
+def _permission_blocked(command: tuple[str, ...]) -> bool:
+    with _permission_lock:
+        return command in _denied_commands
+
+
+def _record_permission_denied(
+    command: tuple[str, ...], message: str, *, level: int = logging.WARNING,
+) -> None:
+    with _permission_lock:
+        if command in _denied_commands:
+            return
+        _denied_commands.add(command)
+    _LOG.log(level, message)
+
+
 def _run_netsh(
     *arguments: str,
     stop_event: threading.Event | None = None,
 ) -> str:
     if stop_event is not None and stop_event.is_set():
         return ""
-    try:
-        result = subprocess.run(
-            ["netsh", *arguments],
-            capture_output=True,
-            text=True,
-            encoding=_CONSOLE_ENCODING,
-            errors="replace",
-            timeout=LOCAL_COMMAND_TIMEOUT_SECONDS,
-            check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        global _admin_notice_sent
-        if (isinstance(exc, PermissionError) and os.name == "nt"
-                and os.environ.get("JARVIS_LOG_LEGACY") != "1"
-                and os.environ.get("JARVIS_LOG_DIAGNOSTIC", "1") == "1"):
-            with _admin_notice_lock:
-                if not _admin_notice_sent:
-                    try:
-                        is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
-                    except (AttributeError, OSError) as admin_error:
-                        _LOG.warning("Verifica privilegi amministratore non disponibile: %s", admin_error)
-                        is_admin = None
-                    _LOG.log(25, "Comando rete non autorizzato; privilegi amministratore: %s",
-                             "sconosciuti" if is_admin is None else "sì" if is_admin else "no",
-                             extra={"component": "symbiosis.network"})
-                    _admin_notice_sent = True
-        _LOG.warning("[SYMBIOSIS][NETWORK] Local network command failed (%s).", type(exc).__name__)
+    if _is_elevated_netsh(arguments) and not _elevated_commands_available():
         return ""
-    if result.returncode:
-        _LOG.warning("[SYMBIOSIS][NETWORK] Local network command returned status %d.", result.returncode)
+    command = ("netsh", *arguments)
+    if _permission_blocked(command):
         return ""
-    return result.stdout or ""
+    with _netsh_lock:
+        command_lock = _netsh_command_locks.setdefault(command, threading.Lock())
+    with command_lock:
+        if stop_event is not None and stop_event.is_set():
+            return ""
+        if _permission_blocked(command):
+            return ""
+        with _netsh_lock:
+            retry_after = _netsh_retry_after.get(command, 0.0)
+        if time.monotonic() < retry_after:
+            LogThrottler().record("network_cmd_fail")
+            return ""
+        try:
+            result = subprocess.run(
+                list(command),
+                capture_output=True,
+                text=True,
+                encoding=_CONSOLE_ENCODING,
+                errors="replace",
+                timeout=LOCAL_COMMAND_TIMEOUT_SECONDS,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except PermissionError:
+            _record_permission_denied(
+                command,
+                "[SYMBIOSIS][NETWORK] Comando netsh non autorizzato; disabilitato fino al riavvio.",
+                level=25,
+            )
+            return ""
+        except (OSError, subprocess.SubprocessError) as exc:
+            _LOG.warning("[SYMBIOSIS][NETWORK] Local network command failed (%s).", type(exc).__name__)
+            return ""
+        if result.returncode:
+            if result.returncode == 1:
+                with _netsh_lock:
+                    _netsh_retry_after[command] = time.monotonic() + _NETSH_RETRY_SECONDS
+            if LogThrottler().should_log("network_cmd_fail", "WARNING", ttl_seconds=300):
+                if result.returncode == 1:
+                    _LOG.warning(
+                        "[SYMBIOSIS][NETWORK] Comando netsh fallito (status 1); "
+                        "nuovo tentativo tra 5 min."
+                    )
+                else:
+                    _LOG.warning(
+                        "[SYMBIOSIS][NETWORK] Comando netsh fallito (status %d).",
+                        result.returncode,
+                    )
+            return ""
+        with _netsh_lock:
+            _netsh_retry_after.pop(command, None)
+        return result.stdout or ""
+
+
+def _wifi_command_unavailable() -> bool:
+    with _netsh_lock:
+        return time.monotonic() < _netsh_retry_after.get(_WIFI_COMMAND, 0.0)
 
 
 def parse_wifi_interfaces(output: str) -> dict[str, int | str]:
@@ -419,10 +500,13 @@ def parse_local_neighbor_details(output: str) -> list[dict[str, str]]:
 def local_wifi_details() -> dict:
     """Query SSID, authentication and signal locally, without logging details."""
     output = _run_netsh("wlan", "show", "interfaces")
-    return {
+    result = {
         "status": "available" if output.strip() else "unavailable",
         "interfaces": parse_local_wifi_details(output),
     }
+    if not output.strip() and _wifi_command_unavailable():
+        result["reason"] = "no_interface"
+    return result
 
 
 def local_interface_details() -> dict:
@@ -594,6 +678,8 @@ def _collect_network_snapshot(
     if stop_event is not None and stop_event.is_set():
         return NetworkSnapshot(status="stopping", message="Rilevamento interrotto.")
     wifi = parse_wifi_interfaces(wifi_output)
+    if not wifi_output.strip() and _wifi_command_unavailable():
+        wifi["reason"] = "no_interface"
     ip_details = parse_ipconfig(ipconfig_output)
     firewall = parse_firewall(firewall_output)
     neighbors = parse_neighbors(neighbors_output)
@@ -641,6 +727,9 @@ def _run_command(
     del label
     if stop_event is not None and stop_event.is_set():
         return ""
+    command = tuple(arguments)
+    if _permission_blocked(command):
+        return ""
     try:
         result = subprocess.run(
             arguments,
@@ -652,6 +741,9 @@ def _run_command(
             check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+    except PermissionError:
+        _record_permission_denied(command, "[SYMBIOSIS][NETWORK] Local command denied; disabled until restart.")
+        return ""
     except (OSError, subprocess.SubprocessError) as exc:
         _LOG.warning("[SYMBIOSIS][NETWORK] Local command failed (%s).", type(exc).__name__)
         return ""
@@ -851,6 +943,7 @@ class NetworkSecurityMonitor:
 
     def start(self) -> None:
         """Start the single periodic worker; safe to call more than once."""
+        _elevated_commands_available()
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return

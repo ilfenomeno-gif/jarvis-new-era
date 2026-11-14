@@ -65,6 +65,7 @@ def test_live_system_prompt_includes_policy_without_conflicting_duplicate(
     assert "discursive response" in final_prompt
     assert "raw URLs, titles, snippets, or result dumps" in final_prompt
     assert config.response_modalities == ["AUDIO"]
+    assert isinstance(config.output_audio_transcription, main.types.AudioTranscriptionConfig)
     assert (
         "Per la politica di delega dei task in background, segui le "
         "istruzioni del system prompt."

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import hashlib
 import math
 import ntpath
 import os
@@ -27,6 +28,8 @@ _MAX_LIST_LIMIT = 200
 _STOP_TIMEOUT = 5.0
 _DEFAULT_CPU_THRESHOLD = 80.0
 _DEFAULT_RAM_THRESHOLD = 80.0
+_AUDIT_PATH = Path(__file__).resolve().parent.parent / "config" / "audit.jsonl"
+_LOG = logging.getLogger(__name__)
 _REFERENCE_LOCK = threading.Lock()
 _sampling_state = threading.local()
 
@@ -621,13 +624,85 @@ def request_action(reference: str | int, operation: str) -> str:
         f"This will {operation} the selected process (PID {target.pid}). "
         "Process identity will be checked again before acting."
     )
-    result = confirm.request(
-        f"process-master-{uuid.uuid4().hex}",
-        title,
-        detail,
-        lambda: _execute(target, operation, launch),
-        process_voice=True,
-    )
+    if os.environ.get("JARVIS_TASK_HUD_APPROVAL") == "1":
+        from core.audit_log import AuditLog
+
+        task_id = uuid.uuid4().hex
+        step_id = "0"
+        action = "kill_process" if operation == "terminate" else "restart_process"
+        context_at_request = confirm.active_context_hash()
+        context_hash = hashlib.sha256(
+            secrets.token_bytes(32)
+            + f"{action}:{target.pid}:{context_at_request or 'unavailable'}".encode("utf-8")
+        ).hexdigest()
+        audit = AuditLog(_AUDIT_PATH)
+        try:
+            audit.record_confirmation(
+                task_id=task_id, step_id=step_id, action=action,
+                decision="request", context_hash=context_hash,
+            )
+        except (OSError, ValueError) as exc:
+            _LOG.error("[F1] Process confirmation audit failed: %s", type(exc).__name__)
+            return "Confirmation audit is unavailable; the process was not changed."
+        if context_at_request is None:
+            audit.record_confirmation(
+                task_id=task_id, step_id=step_id, action=action,
+                decision="unavailable", context_hash=context_hash,
+            )
+            return "Active window context is unavailable; the process was not changed."
+
+        def audit_decision(decision: str) -> None:
+            audit.record_confirmation(
+                task_id=task_id, step_id=step_id, action=action,
+                decision=decision, context_hash=context_hash,
+            )
+
+        def execute() -> str:
+            if confirm.active_context_hash() != context_at_request:
+                audit.record_confirmation(
+                    task_id=task_id, step_id=step_id, action=action,
+                    decision="context_changed", context_hash=context_hash,
+                )
+                return "Active window changed after approval; the process was not changed."
+            audit.record_confirmation(
+                task_id=task_id, step_id=step_id, action=action,
+                decision="execution_started", context_hash=context_hash,
+            )
+            try:
+                result = _execute(target, operation, launch)
+            except Exception:
+                audit.record_confirmation(
+                    task_id=task_id, step_id=step_id, action=action,
+                    decision="execution_failed", context_hash=context_hash,
+                )
+                raise
+            audit.record_confirmation(
+                task_id=task_id, step_id=step_id, action=action,
+                decision="executed", context_hash=context_hash,
+            )
+            return result
+
+        result = confirm.request_keyed(
+            f"process-master-{uuid.uuid4().hex}",
+            title,
+            detail,
+            execute,
+            on_decision=audit_decision,
+            process_voice=True,
+        )
+        if "[CONFIRMATION_PENDING]" not in result:
+            audit.record_confirmation(
+                task_id=task_id, step_id=step_id, action=action,
+                decision="unavailable", context_hash=context_hash,
+            )
+    else:
+        result = confirm.request(
+            f"process-master-{uuid.uuid4().hex}",
+            title,
+            detail,
+            lambda: _execute(target, operation, launch),
+            process_voice=True,
+        )
     if "[CONFIRMATION_PENDING]" not in result:
         return "Human confirmation is unavailable; the process was not changed."
     return result

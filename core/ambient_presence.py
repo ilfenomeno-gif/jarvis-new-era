@@ -9,6 +9,7 @@ from typing import Callable
 FOCUS = "FOCUS"
 AVAILABLE = "AVAILABLE"
 AWAY = "AWAY"
+BUSY = "BUSY"
 
 
 class AmbientPresence:
@@ -57,6 +58,8 @@ class AmbientPresence:
         if context is None:
             context = self._context.get_context() if self._context is not None else {}
         with self._lock:
+            if context.get("task_state") == BUSY:
+                return BUSY
             now = self._clock()
             category = context.get("window_category")
             if category != self._category:
@@ -82,7 +85,7 @@ class AmbientPresence:
         if context is None:
             context = self._context.get_context() if self._context is not None else {}
         state = self.get_presence_state(context)
-        if state == AWAY or self.is_away(context):
+        if state in (AWAY, BUSY) or self.is_away(context):
             return state, "SKIP"
         if state == FOCUS or self.is_silent() or confidence <= 0.9:
             return state, "UI_ONLY"

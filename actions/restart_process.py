@@ -22,6 +22,7 @@ TOOL = {
         "argument vector without a shell. No model parameter can bypass confirmation."
     ),
     "risk_class": "destructive",
+    "confirmation_managed": True,
     "parameters": {
         "type": "OBJECT",
         "properties": {

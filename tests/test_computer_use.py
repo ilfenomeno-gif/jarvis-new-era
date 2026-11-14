@@ -47,6 +47,21 @@ def test_terminal_foreground_is_eligible_for_confirmed_input(monkeypatch):
     assert computer_use.require_allowed_foreground() == (42, "cmd.exe")
 
 
+def test_gui_process_allowlist_is_scoped_not_added_to_global_input_policy(monkeypatch):
+    monkeypatch.delenv(computer_use.INPUT_ALLOWLIST_ENV, raising=False)
+    monkeypatch.setattr(computer_use, "_require_windows", lambda: None)
+    monkeypatch.setattr(
+        computer_use, "foreground_process", lambda: (42, "calculatorapp.exe")
+    )
+
+    assert "calculatorapp.exe" not in computer_use.allowed_processes()
+    with pytest.raises(PermissionError, match="calculatorapp.exe"):
+        computer_use.require_allowed_foreground()
+    assert computer_use.require_allowed_foreground(
+        frozenset({"calculatorapp.exe"})
+    ) == (42, "calculatorapp.exe")
+
+
 def test_perceptual_hash_is_stable_and_changes_with_screen_content():
     first = Image.new("RGB", (64, 64), "white")
     second = first.copy()
@@ -178,6 +193,190 @@ def test_uia_tree_is_limited_to_the_allowed_active_window(monkeypatch):
         "height": 300,
         "enabled": True,
     }]
+
+
+def test_uia_tree_uses_a_scoped_gui_process_allowlist(monkeypatch):
+    class Rectangle:
+        left, top = 0, 0
+
+        def width(self):
+            return 320
+
+        def height(self):
+            return 240
+
+    window = SimpleNamespace(
+        rectangle=lambda: Rectangle(),
+        descendants=lambda: [],
+        window_text=lambda: "Calculator",
+    )
+    desktop = SimpleNamespace(
+        window=lambda **_kwargs: SimpleNamespace(wrapper_object=lambda: window)
+    )
+    pywinauto = ModuleType("pywinauto")
+    pywinauto.Desktop = lambda backend: desktop
+    monkeypatch.setitem(sys.modules, "pywinauto", pywinauto)
+    monkeypatch.setattr(computer_use, "_require_windows", lambda: None)
+    monkeypatch.setattr(
+        computer_use,
+        "foreground_process",
+        lambda: (23, "calculatorapp.exe"),
+    )
+    monkeypatch.setattr(
+        computer_use,
+        "allowed_processes",
+        lambda: frozenset({"notepad.exe"}),
+    )
+
+    result = computer_use.active_window_tree(
+        process_allowlist=frozenset({"calculatorapp.exe"})
+    )
+
+    assert result["process"] == "calculatorapp.exe"
+    assert result["title"] == "Calculator"
+
+
+def test_uia_click_uses_scoped_allowlist_and_expected_process(monkeypatch):
+    clicks = []
+    control = SimpleNamespace(
+        is_visible=lambda: True,
+        is_enabled=lambda: True,
+        element_info=SimpleNamespace(name="Save"),
+        click_input=lambda: clicks.append("clicked"),
+    )
+    window = SimpleNamespace(descendants=lambda: [control])
+    desktop = SimpleNamespace(
+        window=lambda **_kwargs: SimpleNamespace(wrapper_object=lambda: window)
+    )
+    pywinauto = ModuleType("pywinauto")
+    pywinauto.Desktop = lambda backend: desktop
+    monkeypatch.setitem(sys.modules, "pywinauto", pywinauto)
+    monkeypatch.setattr(computer_use, "_check_emergency_stop", lambda: None)
+    monkeypatch.setattr(
+        computer_use,
+        "foreground_process",
+        lambda: (23, "calculatorapp.exe"),
+    )
+    monkeypatch.setattr(
+        computer_use,
+        "allowed_processes",
+        lambda: frozenset({"notepad.exe"}),
+    )
+
+    result = computer_use.click_uia_text(
+        "Save",
+        23,
+        process_name="calculatorapp.exe",
+        process_allowlist=frozenset({"calculatorapp.exe"}),
+    )
+
+    assert result == "Clicked the matching UI Automation control."
+    assert clicks == ["clicked"]
+
+
+def test_active_window_capture_is_in_memory_and_checks_foreground(monkeypatch):
+    class CaptureSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def grab(self, monitor):
+            assert monitor == {
+                "left": 10,
+                "top": 20,
+                "width": 2,
+                "height": 1,
+            }
+            return SimpleNamespace(size=(2, 1), rgb=b"\x00" * 6)
+
+    mss = ModuleType("mss")
+    mss.mss = CaptureSession
+    monkeypatch.setitem(sys.modules, "mss", mss)
+    tree = {
+        "hwnd": 17,
+        "process": "notepad.exe",
+        "bounds": {"x": 10, "y": 20, "width": 2, "height": 1},
+    }
+    checks = []
+    monkeypatch.setattr(computer_use, "active_window_tree", lambda _allowed: tree)
+    monkeypatch.setattr(
+        computer_use,
+        "_assert_same_foreground",
+        lambda hwnd, process, allowed: checks.append((hwnd, process, allowed)),
+    )
+
+    image, monitor, captured_tree = computer_use.capture_active_window(
+        frozenset({"notepad.exe"})
+    )
+
+    assert image.size == (2, 1)
+    assert monitor == {
+        "left": 10,
+        "top": 20,
+        "width": 2,
+        "height": 1,
+    }
+    assert captured_tree is tree
+    assert checks == [
+        (17, "notepad.exe", frozenset({"notepad.exe"})),
+        (17, "notepad.exe", frozenset({"notepad.exe"})),
+    ]
+
+
+def test_active_window_capture_rejects_invalid_bounds_before_capture(monkeypatch):
+    monkeypatch.setattr(
+        computer_use,
+        "active_window_tree",
+        lambda _allowed: {
+            "hwnd": 17,
+            "process": "notepad.exe",
+            "bounds": {"x": 0, "y": 0, "width": 0, "height": 20},
+        },
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "mss",
+        SimpleNamespace(mss=lambda: pytest.fail("invalid bounds must not capture")),
+    )
+
+    with pytest.raises(RuntimeError, match="capture size"):
+        computer_use.capture_active_window(frozenset({"notepad.exe"}))
+
+
+def test_active_window_capture_aborts_when_foreground_changes_after_grab(monkeypatch):
+    class CaptureSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def grab(self, _monitor):
+            return SimpleNamespace(size=(1, 1), rgb=b"\x00" * 3)
+
+    mss = ModuleType("mss")
+    mss.mss = CaptureSession
+    monkeypatch.setitem(sys.modules, "mss", mss)
+    tree = {
+        "hwnd": 17,
+        "process": "notepad.exe",
+        "bounds": {"x": 0, "y": 0, "width": 1, "height": 1},
+    }
+    checks = []
+
+    def assert_foreground(hwnd, process, allowed):
+        checks.append((hwnd, process, allowed))
+        if len(checks) == 2:
+            raise PermissionError("foreground changed")
+
+    monkeypatch.setattr(computer_use, "active_window_tree", lambda _allowed: tree)
+    monkeypatch.setattr(computer_use, "_assert_same_foreground", assert_foreground)
+
+    with pytest.raises(PermissionError, match="foreground changed"):
+        computer_use.capture_active_window(frozenset({"notepad.exe"}))
+    assert len(checks) == 2
 
 
 def test_unconfirmed_input_never_installs_hooks_or_calls_desktop(monkeypatch):

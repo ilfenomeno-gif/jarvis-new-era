@@ -71,7 +71,7 @@ def test_spawned_vision_result_and_error():
 
 
 def test_watchdog_recovers_fifo_and_terminates_stuck_vision(monkeypatch, caplog):
-    assert main._QUEUE_WATCHDOG_SECONDS == 60.0
+    assert main._QUEUE_WATCHDOG_SECONDS == 20.0
     assert main._VISION_QUEUE_WATCHDOG_SECONDS > (
         3 * vision.VISION_REQUEST_TIMEOUT_MS / 1000
         + 1 + 2 + 4

@@ -100,10 +100,13 @@ def foreground_process() -> tuple[int, str]:
     return int(hwnd), process_name.casefold()
 
 
-def require_allowed_foreground() -> tuple[int, str]:
+def require_allowed_foreground(
+    process_allowlist: frozenset[str] | None = None,
+) -> tuple[int, str]:
     hwnd, process_name = foreground_process()
-    if process_name not in allowed_processes():
-        allowed = ", ".join(sorted(allowed_processes())) or "(none)"
+    permitted = allowed_processes() if process_allowlist is None else process_allowlist
+    if process_name not in permitted:
+        allowed = ", ".join(sorted(permitted)) or "(none)"
         raise PermissionError(
             f"Input blocked for {process_name}; allowed processes: {allowed}."
         )
@@ -163,8 +166,15 @@ def _check_emergency_stop() -> None:
         )
 
 
-def _assert_same_foreground(hwnd: int, process_name: str | None = None) -> None:
-    current_hwnd, current_process = require_allowed_foreground()
+def _assert_same_foreground(
+    hwnd: int,
+    process_name: str | None = None,
+    process_allowlist: frozenset[str] | None = None,
+) -> None:
+    if process_allowlist is None:
+        current_hwnd, current_process = require_allowed_foreground()
+    else:
+        current_hwnd, current_process = require_allowed_foreground(process_allowlist)
     if current_hwnd != hwnd or (
         process_name is not None and current_process != process_name
     ):
@@ -174,11 +184,16 @@ def _assert_same_foreground(hwnd: int, process_name: str | None = None) -> None:
 
 
 def _assert_same_foreground_with_retry(
-    hwnd: int, process_name: str | None = None
+    hwnd: int,
+    process_name: str | None = None,
+    process_allowlist: frozenset[str] | None = None,
 ) -> None:
     for attempt in range(3):
         try:
-            _assert_same_foreground(hwnd, process_name)
+            if process_allowlist is None:
+                _assert_same_foreground(hwnd, process_name)
+            else:
+                _assert_same_foreground(hwnd, process_name, process_allowlist)
             return
         except PermissionError:
             if attempt == 2:
@@ -218,6 +233,48 @@ def capture_screen():
         shot = session.grab(monitor)
     image = Image.frombytes("RGB", shot.size, shot.rgb)
     return image, monitor
+
+
+def capture_active_window(
+    process_allowlist: frozenset[str] | None = None,
+) -> tuple[Any, dict[str, int], dict[str, Any]]:
+    """Capture only the current allowlisted window in memory."""
+    tree = active_window_tree(process_allowlist)
+    bounds = tree.get("bounds")
+    if not isinstance(bounds, dict):
+        raise RuntimeError("UI Automation did not return window bounds.")
+    coordinates = {key: bounds.get(key) for key in ("x", "y", "width", "height")}
+    if any(
+        isinstance(value, bool) or not isinstance(value, int)
+        for value in coordinates.values()
+    ):
+        raise RuntimeError("UI Automation returned invalid window bounds.")
+    x, y = coordinates["x"], coordinates["y"]
+    width, height = coordinates["width"], coordinates["height"]
+    if width <= 0 or height <= 0 or width * height > 20_000_000:
+        raise RuntimeError("The active window is outside the supported capture size.")
+
+    hwnd, process_name = tree.get("hwnd"), tree.get("process")
+    if (
+        isinstance(hwnd, bool)
+        or not isinstance(hwnd, int)
+        or not isinstance(process_name, str)
+    ):
+        raise RuntimeError("UI Automation did not identify the active window.")
+    monitor = {"left": x, "top": y, "width": width, "height": height}
+    _assert_same_foreground(hwnd, process_name, process_allowlist)
+    try:
+        import mss
+        from PIL import Image
+    except ImportError as exc:
+        raise RuntimeError(
+            "Active-window capture requires the existing mss and Pillow packages."
+        ) from exc
+    with mss.mss() as session:
+        shot = session.grab(monitor)
+    _assert_same_foreground(hwnd, process_name, process_allowlist)
+    image = Image.frombytes("RGB", shot.size, shot.rgb)
+    return image, monitor, tree
 
 
 def perceptual_hash(image) -> str:
@@ -311,12 +368,16 @@ def ocr_screen(
     return results
 
 
-def active_window_tree() -> dict[str, Any]:
+def active_window_tree(
+    process_allowlist: frozenset[str] | None = None,
+) -> dict[str, Any]:
     _require_windows()
     hwnd, process_name = foreground_process()
-    if process_name not in allowed_processes():
+    permitted = allowed_processes() if process_allowlist is None else process_allowlist
+    if process_name not in permitted:
         raise PermissionError(
-            f"UI Automation is limited to allowlisted processes; got {process_name}."
+            f"UI Automation is limited to allowlisted processes; "
+            f"got {process_name} (allowed: {', '.join(sorted(permitted)) or '(none)'})."
         )
     try:
         from pywinauto import Desktop
@@ -343,6 +404,7 @@ def active_window_tree() -> dict[str, Any]:
         if len(controls) >= MAX_UIA_CONTROLS:
             break
     return {
+        "hwnd": int(hwnd),
         "title": window.window_text()[:300],
         "process": process_name,
         "bounds": {
@@ -394,7 +456,13 @@ def wait_for_screen_change(
     }
 
 
-def click_uia_text(target: str, hwnd: int) -> str:
+def click_uia_text(
+    target: str,
+    hwnd: int,
+    *,
+    process_name: str | None = None,
+    process_allowlist: frozenset[str] | None = None,
+) -> str:
     try:
         from pywinauto import Desktop
     except ImportError as exc:
@@ -416,7 +484,7 @@ def click_uia_text(target: str, hwnd: int) -> str:
             f"Expected one enabled visible control named {target!r}; found {len(matches)}."
         )
     _check_emergency_stop()
-    _assert_same_foreground_with_retry(hwnd)
+    _assert_same_foreground_with_retry(hwnd, process_name, process_allowlist)
     matches[0].click_input()
     return "Clicked the matching UI Automation control."
 

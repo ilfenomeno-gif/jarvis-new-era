@@ -4,6 +4,12 @@ import json
 import re
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+from core.cancel_signal import CancelSignal, CommandCancelled
+
+if TYPE_CHECKING:
+    from core.coder_agent import ExecutionResult
 
 
 def get_base_dir():
@@ -16,6 +22,15 @@ API_CONFIG_PATH    = BASE_DIR / "config" / "api_keys.json"
 DESKTOP            = Path.home() / "Desktop"
 MAX_BUILD_ATTEMPTS = 3
 GEMINI_MODEL       = "gemini-flash-latest"
+GEMINI_TIMEOUT_MS  = 4000
+# Three bounded requests plus 1 s + 2 s backoff take at most about 15 s per generation phase.
+TRANSIENT_RETRIES  = 2
+
+_EXPLICIT_BUILD_REQUEST = re.compile(
+    r"\b(?:scriv\w*|crea\w*|genera\w*|write|create|generate)\b.{0,80}"
+    r"\b(?:e|ed|and)\s+(?:esegui\w*|lancia\w*|run|execute)\b",
+    re.IGNORECASE,
+)
 
 
 def _get_api_key() -> str:
@@ -25,13 +40,47 @@ def _get_api_key() -> str:
 
 def _get_gemini(model: str = GEMINI_MODEL):
     from google import genai
-    _c = genai.Client(api_key=_get_api_key())
+    from google.genai import types
+    # Without a timeout a stalled request keeps the whole tool call (and the queue) busy.
+    _c = genai.Client(
+        api_key=_get_api_key(),
+        http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
+    )
 
     class _W:
         def generate_content(self, contents):
             return _c.models.generate_content(model=model, contents=contents)
 
     return _W()
+
+
+def _call_with_cancel(function, *args, cancel_signal=None, **kwargs):
+    if cancel_signal is not None:
+        kwargs["cancel_signal"] = cancel_signal
+    return function(*args, **kwargs)
+
+
+class _ServiceOverloaded(RuntimeError):
+    """Gemini stayed overloaded after the bounded retries; str() is the user-facing message."""
+
+
+def _generate_text(
+    prompt: str, cancel_signal: CancelSignal | None = None
+) -> str:
+    # Lazy import: core.coder_agent pulls in heavy dependencies not needed at startup.
+    from core.coder_agent import CoderServiceOverloaded, generate_with_backoff
+
+    try:
+        options = {"retries": TRANSIENT_RETRIES}
+        if cancel_signal is not None:
+            options["cancel_signal"] = cancel_signal
+        return generate_with_backoff(
+            prompt,
+            lambda text: _get_gemini().generate_content(text).text,
+            **options,
+        )
+    except CoderServiceOverloaded as exc:
+        raise _ServiceOverloaded(str(exc)) from exc
 
 
 def _clean_code(text: str) -> str:
@@ -113,7 +162,12 @@ def _image_to_base64(path: Path) -> str:
 _VALID_INTENTS = {"write", "edit", "explain", "run", "build", "screen_debug", "optimize"}
 
 
-def _detect_intent(description: str, file_path: str, code: str) -> str:
+def _detect_intent(
+    description: str,
+    file_path: str,
+    code: str,
+    cancel_signal: CancelSignal | None = None,
+) -> str:
     """
     Dil bağımsız niyet tespiti — sabit anahtar kelime listesi YOK.
     Kullanıcı hangi dilde konuşursa konuşsun, açıklama Gemini'ye
@@ -122,6 +176,12 @@ def _detect_intent(description: str, file_path: str, code: str) -> str:
     """
     desc        = (description or "").strip()
     file_exists = bool(file_path) and Path(file_path).exists()
+    if cancel_signal is not None:
+        cancel_signal.raise_if_cancelled()
+
+    # Preserve a clear write-and-run request without relying on a model classifier.
+    if desc and _EXPLICIT_BUILD_REQUEST.search(desc):
+        return "build"
 
     if desc:
         try:
@@ -145,10 +205,17 @@ def _detect_intent(description: str, file_path: str, code: str) -> str:
                 "  optimize     = refactor / clean up / speed up existing code\n\n"
                 "Reply with ONLY the intent word, nothing else."
             )
-            ans = _get_gemini().generate_content(prompt).text.strip().lower()
+            ans = _call_with_cancel(
+                _generate_text, prompt, cancel_signal=cancel_signal
+            ).strip().lower()
             ans = ans.strip("`'\". \n")
             if ans in _VALID_INTENTS:
                 return ans
+        except _ServiceOverloaded:
+            # Every action needs the same model, so guessing "write" would only fail again.
+            raise
+        except CommandCancelled:
+            raise
         except Exception as e:
             print(f"[Code] Intent classification failed ({e}) — structural fallback")
 
@@ -159,9 +226,14 @@ def _detect_intent(description: str, file_path: str, code: str) -> str:
         return "explain"
     return "write"
 
-def _write(description: str, language: str, output_path: str, player=None) -> tuple[str, Path]:
+def _write(
+    description: str,
+    language: str,
+    output_path: str,
+    player=None,
+    cancel_signal: CancelSignal | None = None,
+) -> tuple[str, Path]:
     lang  = language or "python"
-    model = _get_gemini()
 
     prompt = f"""You are an expert {lang} developer.
 Write clean, working, well-commented {lang} code for the description below.
@@ -176,15 +248,24 @@ Description: {description}
 
 Code:"""
 
-    response = model.generate_content(prompt)
-    code     = _clean_code(response.text)
+    code     = _clean_code(
+        _call_with_cancel(_generate_text, prompt, cancel_signal=cancel_signal)
+    )
+    if cancel_signal is not None:
+        cancel_signal.raise_if_cancelled()
     path     = _resolve_save_path(output_path, lang)
-    _save_file(path, code)
+    status   = _save_file(path, code)
+    if status.startswith("Could not save:"):
+        raise OSError(status)
     return code, path
 
 
-def _fix_code(code: str, error_output: str, description: str) -> str:
-    model  = _get_gemini()
+def _fix_code(
+    code: str,
+    error_output: str,
+    description: str,
+    cancel_signal: CancelSignal | None = None,
+) -> str:
     prompt = f"""You are an expert debugger.
 The code below failed with the following error. Fix it.
 Return ONLY the corrected code — no explanation, no markdown, no backticks.
@@ -199,8 +280,9 @@ Broken code:
 
 Fixed code:"""
 
-    response = model.generate_content(prompt)
-    return _clean_code(response.text)
+    return _clean_code(
+        _call_with_cancel(_generate_text, prompt, cancel_signal=cancel_signal)
+    )
 
 
 def _run_file(path: Path, args: list, timeout: int) -> str:
@@ -229,6 +311,8 @@ def _run_file(path: Path, args: list, timeout: int) -> str:
         parts  = []
         if output: parts.append(f"Output:\n{output}")
         if error:  parts.append(f"Stderr:\n{error}")
+        if result.returncode != 0:
+            parts.append(f"Execution failed with exit code {result.returncode}.")
         return "\n\n".join(parts) if parts else "Executed with no output."
 
     except subprocess.TimeoutExpired:
@@ -239,9 +323,39 @@ def _run_file(path: Path, args: list, timeout: int) -> str:
         return f"Execution error: {e}"
 
 
-def _build(description, language, output_path, args, timeout, speak=None, player=None) -> str:
+def _run_in_sandbox(code: str, timeout: int) -> "ExecutionResult":
+    from core.coder_agent import (
+        DockerSandbox,
+        LocalMathSandbox,
+        SandboxUnavailable,
+    )
+
+    try:
+        return DockerSandbox(timeout=timeout).run(code)
+    except SandboxUnavailable:
+        return LocalMathSandbox().run(code)
+
+
+def _build(
+    description,
+    language,
+    output_path,
+    args,
+    timeout,
+    speak=None,
+    player=None,
+    *,
+    sandboxed: bool = True,
+    cancel_signal: CancelSignal | None = None,
+) -> str:
+    if cancel_signal is not None:
+        cancel_signal.raise_if_cancelled()
     if not description:
         return "Please describe what you want me to build, sir."
+    if sandboxed and args:
+        return "Sandboxed build does not support command-line arguments; no code was generated or executed."
+    if sandboxed and timeout <= 0:
+        return "Sandbox timeout must be positive; no code was generated or executed."
 
     if player:
         player.write_log("[Code] Build started...")
@@ -249,8 +363,21 @@ def _build(description, language, output_path, args, timeout, speak=None, player
     lang = language or "python"
 
     try:
-        code, path = _write(description, lang, output_path, player)
+        code, path = _call_with_cancel(
+            _write,
+            description,
+            lang,
+            output_path,
+            player,
+            cancel_signal=cancel_signal,
+        )
         print(f"[Code] ✅ Written: {path}")
+    except CommandCancelled:
+        return "Code helper operation cancelled."
+    except _ServiceOverloaded as e:
+        msg = str(e)
+        if speak: speak(msg)
+        return msg
     except Exception as e:
         msg = f"Could not write initial code: {e}"
         if speak: speak(msg)
@@ -258,28 +385,66 @@ def _build(description, language, output_path, args, timeout, speak=None, player
 
     last_output = ""
     for attempt in range(1, MAX_BUILD_ATTEMPTS + 1):
+        if cancel_signal is not None:
+            cancel_signal.raise_if_cancelled()
         print(f"[Code] 🔄 Attempt {attempt}/{MAX_BUILD_ATTEMPTS}")
         if player:
             player.write_log(f"[Code] Attempt {attempt}...")
 
-        last_output = _run_file(path, args, timeout)
+        if sandboxed:
+            if path.suffix.lower() != ".py":
+                return "Sandboxed build currently supports Python only; no code was executed."
+            try:
+                result = _run_in_sandbox(code, timeout)
+            except Exception as exc:
+                return f"Sandbox execution failed; no host execution was attempted: {exc}"
+            if cancel_signal is not None:
+                cancel_signal.raise_if_cancelled()
+            parts = []
+            if result.stdout.strip():
+                parts.append(f"Output:\n{result.stdout.strip()}")
+            if result.stderr.strip():
+                parts.append(f"Stderr:\n{result.stderr.strip()}")
+            if result.returncode != 0:
+                parts.append(f"Execution failed with exit code {result.returncode}.")
+            last_output = "\n\n".join(parts) if parts else "Executed with no output."
+            succeeded = result.returncode == 0
+        else:
+            last_output = _run_file(path, args, timeout)
+            succeeded = not _has_error(last_output)
 
-        if not _has_error(last_output):
+        if succeeded:
             msg = (
                 f"Build complete, sir. "
-                f"The code is working after {attempt} attempt{'s' if attempt > 1 else ''}. "
+                f"The script completed after {attempt} attempt{'s' if attempt > 1 else ''}. "
                 f"Saved to {path}."
             )
             if speak: speak(msg)
             return f"{msg}\n\nOutput:\n{last_output}"
 
+        if attempt == MAX_BUILD_ATTEMPTS:
+            break
         print(f"[Code] ⚠️ Error on attempt {attempt}, fixing...")
         if player:
             player.write_log(f"[Code] Fixing (attempt {attempt})...")
 
         try:
-            code = _fix_code(code, last_output, description)
-            _save_file(path, code)
+            code = _call_with_cancel(
+                _fix_code,
+                code,
+                last_output,
+                description,
+                cancel_signal=cancel_signal,
+            )
+            if cancel_signal is not None:
+                cancel_signal.raise_if_cancelled()
+            status = _save_file(path, code)
+            if status.startswith("Could not save:"):
+                raise OSError(status)
+        except _ServiceOverloaded as e:
+            msg = str(e)
+            if speak: speak(msg)
+            return msg
         except Exception as e:
             msg = f"Could not fix code on attempt {attempt}: {e}"
             if speak: speak(msg)
@@ -292,20 +457,36 @@ def _build(description, language, output_path, args, timeout, speak=None, player
     if speak: speak(msg)
     return f"{msg}\n\nLast code saved to: {path}"
 
-def _write_action(description, language, output_path, player) -> str:
+def _write_action(
+    description, language, output_path, player, cancel_signal=None
+) -> str:
     if not description:
         return "Please describe what you want me to write, sir."
     if player:
         player.write_log("[Code] Writing code...")
     try:
-        code, path = _write(description, language, output_path, player)
+        code, path = _call_with_cancel(
+            _write,
+            description,
+            language,
+            output_path,
+            player,
+            cancel_signal=cancel_signal,
+        )
         print(f"[Code] ✅ Written: {path}")
-        return f"Code written. Saved to: {path}\n\nPreview:\n{_preview(code)}"
+        return (
+            f"Code written. Not executed: this action only saves the file. "
+            f"Saved to: {path}\n\nPreview:\n{_preview(code)}"
+        )
+    except _ServiceOverloaded as e:
+        return str(e)
+    except CommandCancelled:
+        return "Code helper operation cancelled."
     except Exception as e:
         return f"Could not generate code: {e}"
 
 
-def _edit_action(file_path, instruction, player) -> str:
+def _edit_action(file_path, instruction, player, cancel_signal=None) -> str:
     if not file_path:
         return "Please provide a file path to edit, sir."
     if not instruction:
@@ -317,6 +498,8 @@ def _edit_action(file_path, instruction, player) -> str:
 
     if player:
         player.write_log("[Code] Editing file...")
+    if cancel_signal is not None:
+        cancel_signal.raise_if_cancelled()
 
     model  = _get_gemini()
     prompt = f"""You are an expert code editor.
@@ -333,6 +516,10 @@ Updated code:"""
     try:
         response = model.generate_content(prompt)
         edited   = _clean_code(response.text)
+        if cancel_signal is not None:
+            cancel_signal.raise_if_cancelled()
+    except CommandCancelled:
+        return "Code helper operation cancelled."
     except Exception as e:
         return f"Could not edit code: {e}"
 
@@ -341,7 +528,7 @@ Updated code:"""
     return f"File edited. {status}\n\nPreview:\n{_preview(edited)}"
 
 
-def _explain_action(file_path, code, player) -> str:
+def _explain_action(file_path, code, player, cancel_signal=None) -> str:
     if file_path and not code:
         code, err = _read_file(file_path)
         if err:
@@ -351,6 +538,8 @@ def _explain_action(file_path, code, player) -> str:
 
     if player:
         player.write_log("[Code] Analyzing code...")
+    if cancel_signal is not None:
+        cancel_signal.raise_if_cancelled()
 
     model  = _get_gemini()
     prompt = f"""Explain what this code does in simple, clear language.
@@ -364,12 +553,16 @@ Explanation:"""
 
     try:
         response = model.generate_content(prompt)
+        if cancel_signal is not None:
+            cancel_signal.raise_if_cancelled()
         return response.text.strip()
+    except CommandCancelled:
+        return "Code helper operation cancelled."
     except Exception as e:
         return f"Could not explain code: {e}"
 
 
-def _run_action(file_path, args, timeout, player) -> str:
+def _run_action(file_path, args, timeout, player, cancel_signal=None) -> str:
     if not file_path:
         return "Please provide a file path to run, sir."
     p = Path(file_path)
@@ -377,10 +570,13 @@ def _run_action(file_path, args, timeout, player) -> str:
         return f"File not found: {file_path}"
     if player:
         player.write_log(f"[Code] Running {p.name}...")
+    if cancel_signal is not None:
+        cancel_signal.raise_if_cancelled()
     return _run_file(p, args, timeout)
 
-
-def _optimize_action(file_path, code, language, output_path, player) -> str:
+def _optimize_action(
+    file_path, code, language, output_path, player, cancel_signal=None
+) -> str:
 
     if file_path and not code:
         code, err = _read_file(file_path)
@@ -391,6 +587,8 @@ def _optimize_action(file_path, code, language, output_path, player) -> str:
 
     if player:
         player.write_log("[Code] Optimizing code...")
+    if cancel_signal is not None:
+        cancel_signal.raise_if_cancelled()
 
     lang  = language or "python"
     model = _get_gemini()
@@ -412,6 +610,10 @@ Optimized code:"""
     try:
         response  = model.generate_content(prompt)
         optimized = _clean_code(response.text)
+        if cancel_signal is not None:
+            cancel_signal.raise_if_cancelled()
+    except CommandCancelled:
+        return "Code helper operation cancelled."
     except Exception as e:
         return f"Could not optimize code: {e}"
 
@@ -436,7 +638,9 @@ Optimized code:"""
     )
 
 
-def _screen_debug_action(description, file_path, player, speak=None) -> str:
+def _screen_debug_action(
+    description, file_path, player, speak=None, cancel_signal=None
+) -> str:
 
     if player:
         player.write_log("[Code] Taking screenshot for analysis...")
@@ -447,6 +651,9 @@ def _screen_debug_action(description, file_path, player, speak=None) -> str:
     screenshot_path = _take_screenshot()
     if not screenshot_path:
         return "Could not take screenshot, sir. Please make sure PyAutoGUI is installed."
+    if cancel_signal is not None and cancel_signal.is_set():
+        screenshot_path.unlink(missing_ok=True)
+        return "Code helper operation cancelled."
 
 
     file_content = ""
@@ -493,6 +700,9 @@ Be specific and actionable. If you see an error message, quote it exactly."""
         )
 
         analysis = response.text.strip()
+        if cancel_signal is not None and cancel_signal.is_set():
+            screenshot_path.unlink(missing_ok=True)
+            return "Code helper operation cancelled."
         print(f"[Code] ✅ Screen analysis complete")
 
         try:
@@ -526,7 +736,8 @@ def code_helper(
     response=None,
     player=None,
     session_memory=None,
-    speak=None
+    speak=None,
+    cancel_signal: CancelSignal | None = None,
 ) -> str:
     """
     Called from main.py.
@@ -550,35 +761,73 @@ def code_helper(
     code        = p.get("code", "").strip()
     args        = p.get("args", [])
     timeout     = int(p.get("timeout", 30))
+    if cancel_signal is not None and cancel_signal.is_set():
+        return "Code helper operation cancelled."
 
     if action == "auto":
-        action = _detect_intent(description, file_path, code)
+        try:
+            action = _detect_intent(
+                description, file_path, code, cancel_signal
+            )
+        except _ServiceOverloaded as exc:
+            return str(exc)
+        except CommandCancelled:
+            return "Code helper operation cancelled."
         print(f"[Code] 🤖 Auto-detected: {action}")
 
     if action == "write":
-        return _write_action(description, language, output_path, player)
+        return _write_action(
+            description, language, output_path, player, cancel_signal
+        )
 
     elif action == "edit":
         return _edit_action(
             file_path,
             description or p.get("instruction", ""),
-            player
+            player,
+            cancel_signal,
         )
 
     elif action == "explain":
-        return _explain_action(file_path, code, player)
+        return _explain_action(file_path, code, player, cancel_signal)
 
     elif action == "run":
-        return _run_action(file_path, args, timeout, player)
+        if code and not file_path:
+            # Inline code is never executed on the host; point the model to the right path.
+            return (
+                "Inline code cannot be run directly, sir. Use action=build with a description "
+                "to write and run a script, or save it first with action=write and a file path."
+            )
+        try:
+            return _run_action(file_path, args, timeout, player, cancel_signal)
+        except CommandCancelled:
+            return "Code helper operation cancelled."
 
     elif action == "build":
-        return _build(description, language, output_path, args, timeout, speak, player)
+        try:
+            return _build(
+                description,
+                language,
+                output_path,
+                args,
+                timeout,
+                speak,
+                player,
+                sandboxed=True,
+                cancel_signal=cancel_signal,
+            )
+        except CommandCancelled:
+            return "Code helper operation cancelled."
 
     elif action == "optimize":
-        return _optimize_action(file_path, code, language, output_path, player)
+        return _optimize_action(
+            file_path, code, language, output_path, player, cancel_signal
+        )
 
     elif action == "screen_debug":
-        return _screen_debug_action(description, file_path, player, speak)
+        return _screen_debug_action(
+            description, file_path, player, speak, cancel_signal
+        )
 
     else:
         return f"Unknown action: '{action}'. Use write, edit, explain, run, build, optimize, or screen_debug."

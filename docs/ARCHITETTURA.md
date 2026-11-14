@@ -73,3 +73,325 @@ Il filtro elimina anche la prima occorrenza: usarlo solo dopo aver verificato
 la causa. Per tornare alla configurazione precedente avviare con
 `JARVIS_LOG_LEGACY=1` (oppure `JARVIS_LOG_DIAGNOSTIC=0`); il flag legacy
 ha priorità. Esempio PowerShell: `$env:JARVIS_LOG_LEGACY='1'; python main.py`.
+
+## Connessione Live e monitor rete
+
+Per Gemini Live, un task dedicato trasmette un breve frame PCM silenzioso
+dopo 60 secondi senza audio; la pipeline locale non riceve questo keep-alive. Se
+la connessione si chiude, l'invio viene interrotto e il meccanismo di
+riconnessione ripristina la sessione, usando il resumption handle quando
+disponibile. Il flag di chiusura viene azzerato all'apertura della nuova
+sessione; gli errori raggruppati sono registrati, mentre le cancellazioni non
+vengono nascoste. Il keep-alive non garantisce che il server mantenga la
+sessione aperta. La FIFO libera un comando ordinario rimasto bloccato dopo
+20 secondi; il watchdog viene riarmato dopo l'attesa del comando precedente
+e interviene solo mentre il comando è in elaborazione. Le analisi visive
+mantengono il proprio timeout più lungo.
+
+Le conferme HUD sono gestite dai segnali Qt indipendentemente dal parlato.
+Una risposta valida arrivata durante l'apertura del banner viene conservata
+per quella sola richiesta; la conferma scade dopo 60 secondi. I log usano un
+identificativo derivato dal token, senza esporre il token di autorizzazione.
+
+Un comando `netsh` che restituisce codice 1 viene sospeso per
+cinque minuti, separatamente dagli altri comandi; il warning usa il contatore
+`network_cmd_fail`. Per la query delle interfacce Wi-Fi lo stato è
+`unavailable` con `reason: no_interface`: si tratta di una classificazione
+presuntiva, perché il solo codice 1 non distingue un'interfaccia assente
+da altri problemi del servizio WLAN. I `PermissionError` continuano a usare
+il blocco separato fino al riavvio.
+
+## Sistema multi-agente (sperimentale)
+
+Impostare `$env:JARVIS_MULTI_AGENT='1'` prima di avviare Jarvis; senza il
+flag le nuove azioni non sono registrate. L'`AgentBus` riusa l'EventBus del
+kernel, mantiene lo stato degli agenti e serializza i task di uno stesso
+agente. `OrchestratorAgent` usa un planner locale (o un planner asincrono
+iniettato) e assegna fino a quattro sotto-task ai ruoli registrati; il comando di delega al ricercatore usa
+direttamente il bus. Il bus è destinato a un singolo event loop.
+
+Comandi: «fai una ricerca approfondita su …», «delega al ricercatore …» e
+«scrivi ed esegui uno script per …» e «coordina gli agenti per …». L'ultimo
+può avviare ricerche web e script isolati in base al piano del modello; i
+sotto-task sono indipendenti e non condividono automaticamente i risultati.
+I progressi appaiono nel log della UI.
+La ricerca invia l'argomento al motore di ricerca e scarica fino a cinque
+fonti pubbliche: non includere informazioni riservate nella richiesta. I
+testi sono riepilogati da Ollama locale e il report Markdown è salvato in
+`data/research`. Le fonti raccolte sono sempre elencate; citazioni mancanti
+o non valide sono segnalate nel report e vanno verificate sulle fonti originali.
+
+Ricerca e coder richiedono Ollama attivo su un indirizzo IP loopback HTTP
+(`JARVIS_OLLAMA_URL`, default `http://127.0.0.1:11434`) e un modello locale
+(`JARVIS_OLLAMA_MODEL`, default `qwen2.5:7b`). Il coder richiede inoltre
+Docker con motore Linux e immagine `python:3.11-slim` già presente: non
+scarica immagini automaticamente. Se Docker non è disponibile, un processo
+locale interpreta soltanto un sottoinsieme numerico limitato (assegnazioni,
+`print`, aritmetica, condizioni, cicli `range` limitati e alcune funzioni
+`math` e `random`); non esegue il codice Python generato. Accesso a file o rete, import diversi
+e altre funzionalità sono rifiutati esplicitamente. Il container non ha rete o mount host, ma non costituisce
+una barriera assoluta contro vulnerabilità del kernel o del runtime Docker.
+I guardrail consentono Docker solo ai comandi interni con le opzioni fisse
+della sandbox; i comandi Docker generici rimangono bloccati.
+Codice e output sono mostrati nella UI locale, non restituiti al modello
+conversazionale. Le risorse del container e il tempo sono limitati; gli script
+che necessitano di rete, file host o librerie aggiuntive non sono supportati.
+In caso di errore 429/503 il coder ritenta quattro volte con pause di 1, 2,
+4 e 8 secondi. Il coder multi-agente locale non invia automaticamente il
+prompt al cloud: un fallback diverso deve essere configurato esplicitamente.
+Il coder Gemini già esistente prova invece `gemma-4-26b-a4b-it` dopo i
+quattro retry; entrambi i modelli sono servizi cloud.
+
+### [FASE 1 COMPLETATA] Conferma HUD per azioni write/destructive
+
+`JARVIS_TASK_HUD_APPROVAL` è **OFF per default**; quando vale `1`, le azioni
+`write` e `destructive` passano da conferma HUD keyed sia nel TaskRunner sia
+nei dispatch diretti di ActionRegistry. Il tool `computer_control`, dichiarato
+nel dispatcher principale, usa lo stesso gate. `kill_process` e
+`restart_process` conservano il loro gate keyed specifico, con audit e
+verifica della finestra attiva. `task_runner_confirm` mostra la richiesta ma
+non autorizza da sola il passo.
+
+Ogni richiesta lega la chiave all'azione e ai parametri; un'impronta
+temporanea, non reversibile e senza titolo finestra nei log, rileva il cambio
+di contesto. In assenza di HUD keyed, contesto verificabile o scrittura audit,
+l'azione fallisce chiusa. Il dettaglio HUD oltre 300 caratteri e gli argomenti
+con campi/valori sensibili vengono rifiutati. La conferma scade dopo 60
+secondi. Audit JSONL registra richiesta, decisione ed esecuzione con
+`{task_id, step_id, action, decision, timestamp, context_hash}`, senza
+argomenti o contenuti delle note. Nei checkpoint TaskRunner restano solo
+identità, stato e nomi dei passi, non obiettivi, argomenti o risultati; non è
+implementato il recupero del piano dopo un riavvio.
+
+Verifica mockata:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider tests\test_task_runner.py tests\test_confirm_keyed.py tests\test_action_loader.py tests\test_command_fifo.py
+```
+
+Esito: **85 passed**. Include negazione/scadenza senza side-effect, cambio
+finestra, rifiuto per dettaglio lungo, audit e prova HUD durante TTS simulato.
+Nessun servizio esterno è stato avviato. L'HUD reale non è stata validata;
+un'azione già avviata non può essere annullata da questo gate.
+
+### [FASE 1.5 COMPLETATA] Watchdog FIFO Coder
+
+Il FIFO aggiorna il timeout quando viene identificato il tool attivo:
+`coder_agent` e `multi_agent_coder` 60 s, `devops_agent`/`fix_github_issue`
+90 s, `code_helper` 45 s, `gui_workflow` 300 s (replay limitato a 25 passi)
+e default 20 s. Il watchdog segue la stessa durata specifica del tool;
+l'analisi schermo mantiene il proprio timeout. I log
+riportano tool, timeout ed elapsed. Se il limite scade, la coda viene rilasciata
+e il `CancelSignal` viene inviato ai coder; non si forza la terminazione dei
+thread. Coder, DevOps e code helper controllano cooperativamente la
+cancellazione prima di ulteriori tentativi o side effect.
+
+Verifica mockata:
+
+```powershell
+python -m pytest -q tests\test_fifo_timeouts.py tests\test_command_fifo.py tests\test_fifo_deadlock.py tests\test_coder_agent.py tests\test_code_helper.py tests\test_action_loader.py tests\test_live_action_wiring.py
+```
+
+Esito: **111 passed**. I test DevOps aggiuntivi hanno ottenuto **17 passed**
+con client GitHub stub in memoria; nessun servizio, rete o Docker reale è stato
+usato. Le durate lunghe sono simulate con timeout accelerati nei test.
+F2-F3 sono completate per il perimetro descritto sotto; F4-F6 restano da avviare.
+
+Durante un comando o tool attivo la valutazione dei trigger proattivi è sospesa,
+anche per il canale UI; riprende quando Jarvis torna inattivo. Gli eventi già
+inviati prima del task e gli avvisi del monitor di sistema vengono differiti
+fino al ritorno allo stato inattivo, nel rispetto delle impostazioni di presenza.
+Per i trigger proattivi restano attivi anche il
+cooldown globale e l'eventuale pausa proattiva.
+In caso di timeout durante la creazione, controllare e rimuovere manualmente
+l'eventuale container `jarvis-sandbox-…` indicato nell'errore.
+
+### [FASE 2 COMPLETATA] Osservazione GUI e click verificato
+
+`GUIObserver` limita osservazione e click alla allowlist in
+`config/gui_allowlist.json`, che associa il titolo della finestra ai processi
+consentiti: Notepad (`notepad.exe`) e Calculator (`calculatorapp.exe`/`calc.exe`).
+La allowlist dei processi è specifica alle operazioni UIA F2 e non amplia
+`JARVIS_INPUT_ALLOWLIST` né gli altri strumenti di input. Finestra o processo
+non autorizzato, controllo assente o risultato ambiguo bloccano il click.
+L'identità HWND/processo viene ricontrollata prima e dopo la cattura; i controlli
+devono essere visibili, abilitati e univoci. `dry_run` verifica il target senza
+inviare input.
+
+`JARVIS_GUI_AUTOMATION` è **OFF per default**. Va impostato a `1` prima
+dell'avvio perché l'azione venga registrata; l'handler ricontrolla il flag a
+ogni invocazione. `gui_click` è classificata `write` e usa il gate HUD esistente
+quando `JARVIS_TASK_HUD_APPROVAL=1`. L'audit registra richiesta, esito e
+verifica; se la scrittura audit iniziale fallisce il click non parte. Un errore
+nella verifica successiva viene segnalato come click inviato ma non verificato:
+non annulla l'input già eseguito.
+
+La verifica post-click cattura la finestra autorizzata e usa il modello Gemini
+configurato; contenuti visibili sullo schermo possono quindi essere inviati al
+servizio Gemini. I test sostituiscono Computer Use, input UIA, cattura e
+analizzatore con mock; non eseguono click reali né chiamate a servizi esterni.
+
+Verifica:
+
+```powershell
+python -m pytest -q -p no:cacheprovider tests\test_gui_observer.py tests\test_gui_click.py tests\test_computer_use.py
+```
+
+Esito: **47 passed**. Le regressioni dei chiamanti Computer Use e del loader
+hanno inoltre ottenuto **45 passed**.
+
+### [FASE 3 COMPLETATA] Recorder/replayer GUI limitato
+
+`gui_workflow` registra solo click UIA semantici già eseguiti tramite
+`gui_click`, mentre una sessione in memoria è attiva. L'avvio richiede
+`consent=true` e una finestra/processo già validati; la revisione esplicita
+precede il salvataggio atomico in `memory/gui_workflows.json`. I workflow sono
+limitati a 25 click, non eseguono testo digitato o coordinate e non usano la
+clipboard. Etichette sensibili riconosciute vengono omesse dai workflow e
+redatte anche nell'audit GUI.
+
+Il replay riusa `GUIObserver` per verificare lo stesso titolo e processo,
+l'univocità del controllo e lo stato post-click. Elementi assenti/ambigui,
+cambio finestra, cancellazione cooperativa o Ctrl+Alt+Esc fermano i passi
+successivi. `JARVIS_GUI_WORKFLOWS` è **OFF per default** e va attivato prima
+dell'avvio; è necessario anche `JARVIS_GUI_AUTOMATION=1`. Il timeout FIFO è
+300 s per il limite di 25 passi. La verifica post-click Gemini e il relativo
+trasferimento dell'immagine sono quelli descritti in F2.
+
+Il trasferimento tabellare cross-app A1.2 non è incluso in questa tranche: non
+viene simulato con clipboard o valori UIA non verificati e resta backlog.
+
+Verifica mockata:
+
+```powershell
+python -m pytest -q -p no:cacheprovider tests\test_gui_observer.py tests\test_gui_click.py tests\test_gui_workflows.py tests\test_gui_workflow_action.py tests\test_computer_use.py tests\test_fifo_timeouts.py
+```
+
+Esito: **66 passed**. Computer Use, input UIA, cattura, analisi visiva e
+replay sono mockati; non sono stati eseguiti click reali o chiamate esterne.
+
+### [FASE 4 COMPLETATA] Watchdog schermo e accessibilità GUI limitati
+
+`gui_screen_watchdog` monitora solo la finestra attiva identificata da titolo e
+processo nella allowlist GUI. Cattura in memoria i soli bounds UIA della
+finestra, ricontrolla HWND/processo prima e dopo ogni cattura e applica OCR
+locale con `pytesseract` e l'eseguibile Tesseract installato. Non salva né
+trasmette immagini o testo OCR, non invia input e non usa Gemini. Il watchdog
+si arresta al primo indicatore OCR potenzialmente relativo a pagamenti,
+cancellazione cooperativa o Ctrl+Alt+Esc; durata e intervallo sono limitati
+rispettivamente a 1–300 s e 0.5–10 s. L'audit registra l'esito e il nome
+generico della finestra autorizzata, non il testo OCR. Un errore di UIA, cattura
+o OCR viene segnalato e non viene trattato come scansione riuscita.
+
+`gui_accessibility_read` restituisce solo nomi di controlli UIA interattivi e
+visibili della finestra autorizzata; etichette sensibili riconosciute vengono
+redatte. Entrambe le azioni sono **OFF per default**:
+`JARVIS_SCREEN_WATCHDOG=1` abilita il watchdog e
+`JARVIS_ACCESSIBILITY_ASSISTANT=1` abilita la lettura accessibile. È richiesto
+anche `consent=true` a ogni invocazione. Il watchdog ha timeout FIFO di 330 s,
+poco oltre il limite massimo di monitoraggio, e supporta la cancellazione
+cooperativa.
+
+Verifica mockata:
+
+```powershell
+python -m pytest -q -p no:cacheprovider tests\test_screen_watchdog.py tests\test_gui_accessibility_read.py tests\test_gui_screen_watchdog_action.py tests\test_gui_observer.py tests\test_gui_click.py tests\test_gui_workflows.py tests\test_gui_workflow_action.py tests\test_computer_use.py tests\test_fifo_timeouts.py
+```
+
+Esito: **92 passed**. Cattura, UIA, OCR, clock e azioni sono mockati; non sono
+stati usati servizi esterni né interazioni desktop reali.
+
+### [FASE 5 PARZIALE] Ricerca documentale locale autorizzata
+
+`local_rag_index`, `local_rag_search` e `local_rag_remove` usano SQLite FTS5
+locale, senza embedding o richieste di rete. `config/rag_allowlist.json` parte
+con `roots` vuoto: l'utente deve aggiungere manualmente alias e percorsi
+assoluti delle sole cartelle autorizzate. Sono ammessi file TXT, Markdown,
+RST, CSV, TSV e LOG; symlink/junction, file/cartelle nascosti e nomi
+riconducibili a credenziali sono esclusi. L'indice è limitato a 300 file,
+250 KB per file, 20 MB complessivi e 6 livelli.
+
+Esempio di configurazione (con backslash JSON escaped):
+
+```json
+{
+  "roots": {
+    "manuali": "C:\\Users\\utente\\Documents\\Manuali"
+  }
+}
+```
+
+L'indicizzazione ricostruisce la radice autorizzata e rimuove i documenti non
+più presenti; la rimozione esplicita cancella un documento o un'intera radice
+dall'indice senza cancellare i file originali. La ricerca produce citazioni con
+alias, percorso relativo e intervallo di righe. Gli estratti sono mostrati
+soltanto nella HUD locale privata; la risposta dell'azione al modello contiene
+solo conteggio/esito, non testo o citazioni. Il testo della query segue invece
+il normale percorso della richiesta utente al modello orchestratore.
+`JARVIS_LOCAL_RAG=1` abilita le azioni, tutte con `consent=true` a ogni
+invocazione; senza radici configurate o display privato disponibile, l'azione
+fallisce esplicitamente. Questa tranche copre il RAG; Graph Memory e Idea
+Incubator restano backlog F5.
+
+### [FASE 6 PARZIALE] Briefing opt-in e Focus Mode reversibile
+
+`morning_briefing` è **OFF per default** (`JARVIS_DAILY_BRIEFING=1`). Ogni
+invocazione richiede `consent=true` e seleziona esplicitamente una o più fonti:
+`weather` e `news` usano il provider web esistente; `tasks` legge solo lo
+scheduler locale. Ogni fonte riporta timestamp con fuso orario e stato
+`available`, `unavailable` o `not_requested`; dati mancanti/timeout sono
+dichiarati, non sostituiti con eventi inventati. Un briefing pianificato salva
+le fonti e il consenso insieme al task. I vecchi task briefing privi di questi
+campi vengono dichiarati non consegnabili; vanno ricreati selezionando le fonti.
+Calendari esterni, riassunti di meeting, email e inviti non sono inclusi.
+
+`focus_mode` è **OFF per default** (`JARVIS_FOCUS_MODE=1`) e richiede
+`consent=true` per attivarsi. Pausa gli avvisi proattivi Jarvis e la relativa
+voce, quindi al disattivarsi ripristina la scadenza di pausa che era attiva
+prima del focus. Non cambia microfono, notifiche del sistema operativo o
+promemoria espliciti. Nessuna impostazione di focus viene salvata dopo la
+chiusura del processo.
+
+Verifica mockata F4–F6:
+
+```powershell
+python -m pytest -q -p no:cacheprovider tests\test_screen_watchdog.py tests\test_gui_accessibility_read.py tests\test_gui_screen_watchdog_action.py tests\test_gui_observer.py tests\test_gui_click.py tests\test_gui_workflows.py tests\test_gui_workflow_action.py tests\test_computer_use.py tests\test_fifo_timeouts.py tests\test_local_rag.py tests\test_local_rag_actions.py tests\test_focus_mode.py tests\test_focus_mode_action.py tests\test_scheduler_briefing.py tests\test_action_loader.py
+```
+
+Esito combinato: **151 passed**. Accesso file, UIA/OCR, fonti briefing,
+scheduler e output locale sono fixture/mock; non sono state fatte query di
+rete, interazioni desktop reali, email o inviti.
+
+### Code helper
+
+`code_helper` è distinto dal coder multi-agente: usa Gemini. `write` salva il
+codice senza eseguirlo; `build` verifica codice Python nella sandbox descritta
+sopra, senza eseguirlo sull'host. Il build rifiuta argomenti da riga di comando
+non supportati, segnala gli errori di salvataggio e considera riuscita
+l'esecuzione solo con codice d'uscita zero. Questo non prova che il programma
+soddisfi l'obiettivo richiesto. `run` su un percorso esistente esegue invece
+il file sull'host e segnala i codici d'uscita diversi da zero; il codice inline
+senza percorso è rifiutato.
+
+### Issue GitHub e pull request
+
+Con `JARVIS_MULTI_AGENT=1`, il comando «Jarvis, fixa la issue 1 del repository
+owner/repository» richiede una conferma esplicita prima di iniziare. Serve
+`GITHUB_TOKEN` con permessi per leggere le issue, scrivere sul repository e
+aprire pull request, oppure un access token del connettore GitHub già collegato.
+`JARVIS_GITHUB_CLIENT_SECRET` è il segreto dell'app OAuth, non un access token.
+Git usa il token senza inserirlo nell'URL o negli argomenti del comando.
+
+Il flusso clona `main` in una cartella temporanea, individua **un solo file
+Python tracciato**, genera una sostituzione con il modello locale e la verifica
+in Docker senza rete o mount dell'host. Se trova test Python, esegue `pytest`;
+l'immagine configurata con `JARVIS_DEVOPS_TEST_IMAGE` deve essere già presente
+e contenere pytest e le dipendenze del progetto (il valore predefinito è
+`python:3.11-slim`, che non include pytest). Senza test verifica la sintassi.
+Il repository deve contenere al massimo 16 MiB di file tracciati per la
+verifica isolata. Se la selezione del file, la sandbox o i test falliscono,
+non vengono effettuati commit o push. Il branch `fix/issue-N` viene pubblicato
+solo se non esiste già (controllo atomico anche durante il push) e la PR è
+diretta a `main`. Git richiede `user.name` e `user.email` globali oppure le
+variabili `GIT_AUTHOR_NAME` e `GIT_AUTHOR_EMAIL`. Se l'apertura della PR fallisce
+dopo il push, il branch remoto resta disponibile e viene segnalato.

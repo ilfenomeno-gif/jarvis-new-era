@@ -7875,7 +7875,11 @@ class JarvisUI:
     def show_confirm(self, key: str, title: str, detail: str) -> None:
         """Thread-safe: raise the irreversible-action gate. Called from action
         handlers running in executor threads, so it goes through a signal."""
-        self._win._confirm_sig.emit(key, str(title)[:120], str(detail)[:300])
+        from core.confirm import HUD_DETAIL_LIMIT, HUD_TITLE_LIMIT
+
+        self._win._confirm_sig.emit(
+            key, str(title)[:HUD_TITLE_LIMIT], str(detail)[:HUD_DETAIL_LIMIT]
+        )
 
     def hide_confirm(self, key: str) -> None:
         """Thread-safe: take the gate down."""

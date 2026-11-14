@@ -40,6 +40,7 @@ class ProactiveEngine:
         self, context, dispatch: Callable[[ProactiveEvent], bool], *,
         interval: float = 30, cooldown: float = 900,
         ambient=None,
+        is_busy: Callable[[], bool] | None = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
         now: Callable[[], datetime] = datetime.now,
@@ -48,6 +49,7 @@ class ProactiveEngine:
             raise ValueError("Intervallo o cooldown non validi.")
         self._context = context
         self._ambient = ambient
+        self._is_busy = is_busy if is_busy is not None else lambda: False
         self._dispatch = dispatch
         self._interval = interval
         self._cooldown = cooldown
@@ -60,6 +62,7 @@ class ProactiveEngine:
         self._last_sent: float | None = None
         self._paused_until = 0.0
         self._pending: ProactiveEvent | None = None
+        self._queued: dict[str, ProactiveEvent] = {}
         self._seen: set[str] = set()
         self._category: str | None = None
         self._category_since = 0.0
@@ -98,6 +101,21 @@ class ProactiveEngine:
     def resume(self) -> None:
         with self._lock:
             self._paused_until = 0.0
+
+    def pause_deadline(self) -> float:
+        with self._lock:
+            return self._paused_until
+
+    def restore_pause_deadline(self, deadline: float) -> None:
+        if (
+            isinstance(deadline, bool)
+            or not isinstance(deadline, (int, float))
+            or math.isnan(deadline)
+            or deadline < 0
+        ):
+            raise ValueError("Scadenza di pausa non valida.")
+        with self._lock:
+            self._paused_until = float(deadline)
 
     def is_paused(self) -> bool:
         with self._lock:
@@ -201,10 +219,16 @@ class ProactiveEngine:
         return candidates
 
     def tick(self) -> ProactiveEvent | None:
+        if self._is_busy():
+            return None
         context = self._context.get_context()
+        if context.get("task_state") == "BUSY" or self._is_busy():
+            return None
         now_mono = self._clock()
         now = self._now()
         with self._lock:
+            if self._is_busy():
+                return None
             category = context.get("window_category")
             if category not in _CATEGORIES:
                 category = None
@@ -221,16 +245,15 @@ class ProactiveEngine:
                 self._idle_number += 1
             self._idle_active = idle_trigger
             if self._ambient is not None:
-                from core.ambient_presence import AWAY
+                from core.ambient_presence import AWAY, BUSY
                 state = self._ambient.get_presence_state(context)
+                if state == BUSY:
+                    return None
                 if state == AWAY or self._ambient.is_away(context):
                     print(f"[AMBIENT] Stato: {state} | Trigger: nessuno | Canale: SKIP")
                     return None
             if self._stop.is_set() or self.is_paused() or self._pending is not None:
                 return None
-            if self._last_sent is not None and now_mono - self._last_sent < self._cooldown:
-                return None
-
             calendar = context.get("calendar")
             candidates = self._hardware_candidates(context, now_mono)
             if isinstance(calendar, dict) and calendar.get("status") == "upcoming":
@@ -244,7 +267,13 @@ class ProactiveEngine:
                 candidates.append(ProactiveEvent("idle", f"idle:{self._idle_number}", f"L'utente è inattivo da oltre {threshold} minuti.", 0.95))
             if category and active and now_mono - self._category_since > 7200:
                 candidates.append(ProactiveEvent("long_work", f"work:{self._session_number}", f"L'utente usa la categoria {category} da oltre due ore.", 0.8))
-            event = next((candidate for candidate in candidates if candidate.key not in self._seen), None)
+            if self._is_busy():
+                return None
+            if self._last_sent is not None and now_mono - self._last_sent < self._cooldown:
+                return None
+            event = next(iter(self._queued.values()), None)
+            if event is None:
+                event = next((candidate for candidate in candidates if candidate.key not in self._seen), None)
             if event is None:
                 return None
             self._pending = event
@@ -258,12 +287,15 @@ class ProactiveEngine:
             return None
         return event
 
-    def complete(self, event: ProactiveEvent, *, delivered: bool) -> None:
+    def complete(self, event: ProactiveEvent, *, delivered: bool, deferred: bool = False) -> None:
         with self._lock:
             if self._pending != event:
                 return
             self._pending = None
+            if deferred:
+                self._queued.setdefault(event.key, event)
             if delivered:
+                self._queued.pop(event.key, None)
                 self._last_sent = self._clock()
                 self._seen.add(event.key)
                 if len(self._seen) > 256:

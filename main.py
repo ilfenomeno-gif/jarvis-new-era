@@ -34,9 +34,11 @@ import re
 import threading
 import time
 import traceback
+from collections.abc import Coroutine
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from types import SimpleNamespace
+from typing import Any
 
 
 def _live_log(message: str, level: int = logging.INFO) -> None:
@@ -50,6 +52,8 @@ import numpy as np
 import sounddevice as sd
 from google import genai
 from google.genai import types
+from websockets.exceptions import ConnectionClosed
+from websockets.protocol import State as WebSocketState
 
 from actions.app_launcher import _canonical_app_name
 from actions.background_monitor import (
@@ -88,6 +92,7 @@ from core.accessibility import (
 )
 from core.action_loader import discover_actions
 from core.brain_router import get_router, ollama_tool_declarations
+from core.cancel_signal import CancelSignal
 from core.dependency_installer import (
     install_missing_module,
     run_with_missing_dependency_retry,
@@ -147,10 +152,46 @@ CHANNELS            = 1
 SEND_SAMPLE_RATE    = 16000
 RECEIVE_SAMPLE_RATE = 24000
 CHUNK_SIZE          = 1024
-_COMMAND_IDLE_TIMEOUT_SECONDS = 30.0
+_COMMAND_IDLE_TIMEOUT_SECONDS = 20.0
+_COMMAND_TIMEOUTS = {
+    "coder_agent": 60.0,
+    "devops_agent": 90.0,
+    "gui_workflow": 300.0,
+    "gui_screen_watchdog": 330.0,
+    "multi_agent_coder": 60.0,
+    "code_helper": 45.0,
+}
+_LIVE_KEEPALIVE_SECONDS = 60.0
 _VISION_COMMAND_TIMEOUT_SECONDS = 150.0
-_QUEUE_WATCHDOG_SECONDS = 60.0
+_QUEUE_WATCHDOG_SECONDS = 20.0
 _VISION_QUEUE_WATCHDOG_SECONDS = 150.0
+
+
+class _QueueCommandState:
+    def __init__(self, name: str, timeout: float, watchdog_timeout: float) -> None:
+        self._lock = threading.Lock()
+        self.name = name
+        self.timeout = timeout
+        self.watchdog_timeout = watchdog_timeout
+        self.started_at = time.monotonic()
+        self.cancel_signal = CancelSignal()
+
+    def set_tool(self, name: str, timeout: float, watchdog_timeout: float) -> None:
+        with self._lock:
+            self.name = name
+            self.timeout = timeout
+            self.watchdog_timeout = watchdog_timeout
+            self.started_at = time.monotonic()
+
+    def snapshot(self) -> tuple[str, float, float, float, float]:
+        with self._lock:
+            return (
+                self.name,
+                self.timeout,
+                self.watchdog_timeout,
+                self.started_at,
+                self.started_at + self.timeout,
+            )
 
 # RMS below which 16-bit PCM is treated as room silence; above _LEVEL_FULL it
 # reads as a full-height waveform. Tuned so ordinary speech lands mid-range and
@@ -729,7 +770,12 @@ TOOL_DECLARATIONS = [
     },
     {
         "name": "code_helper",
-        "description": "Writes, edits, explains, runs, or builds code files.",
+        "description": (
+            "Writes, edits, explains, runs, or builds code files. "
+            "action=write only saves a file and never executes it; action=run requires an existing "
+            "file_path and executes that file on the host. action=build writes and iteratively tests "
+            "Python code in an isolated sandbox; other languages are not executed by build."
+        ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -1176,6 +1222,7 @@ class JarvisLive:
         )
         self._reconnect_event: asyncio.Event | None = None
         self._reconnect_keep = True   # False → next rebuild drops the resumption handle
+        self._session_closed = True
         self._iris_voice_active = False
 
         # ── Session resumption ─────────────────────────────────────────
@@ -1199,6 +1246,9 @@ class JarvisLive:
         self._command_idle_event = threading.Event()
         self._command_idle_event.set()
         self._command_worker_active = threading.Event()
+        self._is_processing = False
+        self._active_tool_lock = threading.Lock()
+        self._active_tool_count = 0
         self._command_abort_event = threading.Event()
         self._vision_operation_lock = threading.RLock()
         self._vision_cancel_event = None
@@ -1215,15 +1265,23 @@ class JarvisLive:
         self._task_events_task: asyncio.Task | None = None
         self._dashboard     = None
         self._sys_monitor      = SystemMonitor()  # persistent cooldown state
+        self._system_monitor_pending = collections.deque()
         from core.ambient_presence import AmbientPresence
 
+        if self._context_engine is not None:
+            self._context_engine.set_busy_provider(lambda: JarvisLive._proactive_busy(self))
         self._ambient = AmbientPresence(self._context_engine)
         self._proactive = ProactiveEngine(
-            self._context_engine, self._queue_proactive_event, ambient=self._ambient
+            self._context_engine, self._queue_proactive_event, ambient=self._ambient,
+            is_busy=lambda: JarvisLive._proactive_busy(self),
         )
+        from core.focus_mode import FocusModeController
+
+        self._focus_mode_controller = FocusModeController(self._proactive)
         self._last_user_speech = time.monotonic()  # updated on every user utterance
         self._session_log: list[str] = []          # conversation turns for end-of-session summary
         self._last_user_text = ""                  # latest transcript for intent routing
+        self._user_turn_id = 0
         self._pattern_context = ""
         self._pattern_style = None
         self._prompt_router = PromptRouter()
@@ -1334,7 +1392,16 @@ class JarvisLive:
         from core import task_runner
         task_runner.configure(
             self._action_registry,
-            lambda: {"player": self.ui, "speak": self.speak, "response": None, "session_memory": None},
+            lambda: {
+                "player": self.ui,
+                "speak": self.speak,
+                "show_private_local": self.show_private_local,
+                "focus_mode_controller": getattr(
+                    self, "_focus_mode_controller", None
+                ),
+                "response": None,
+                "session_memory": None,
+            },
         )
         self._plugin_registry = discover_plugins(
             plugins_dir=Path(__file__).resolve().parent / "plugins",
@@ -1604,10 +1671,15 @@ class JarvisLive:
             return
         self._set_task_idle(False)
         try:
-            await session.send_client_content(
+            sent = await JarvisLive._send_live(
+                self, "send_client_content", session=session,
                 turns={"parts": [{"text": instruction}]},
                 turn_complete=True,
             )
+            if not sent:
+                if session is self.session:
+                    self._set_task_idle(True)
+                self._hud.say("Sessione Live chiusa; annuncio non inviato.", speak=False, role="assistant")
         except Exception as exc:
             logging.getLogger(__name__).exception(
                 "Could not inject task completion into the active assistant session"
@@ -1722,7 +1794,8 @@ class JarvisLive:
 
         async def _say():
             try:
-                await self.session.send_client_content(
+                await JarvisLive._send_live(
+                    self, "send_client_content",
                     turns={"parts": [{"text": instruction}]},
                     turn_complete=True,
                 )
@@ -2005,6 +2078,69 @@ class JarvisLive:
         gate.activate()
         self.ui.write_log(f"SYS: Wake word {wake_word.capitalize()} rilevata; microfono attivo.")
 
+    @staticmethod
+    def _live_connection_closed(live, session) -> None:
+        _live_log("[LIVE] Sessione chiusa, salto l'invio", logging.WARNING)
+        if session is not None and session is not getattr(live, "session", None):
+            return
+        live._session_closed = True
+        ready = getattr(live, "_session_ready_event", None)
+        if ready is not None:
+            ready.clear()
+        reconnect = getattr(live, "_reconnect_event", None)
+        if reconnect is not None and not reconnect.is_set():
+            live._reconnect_keep = True
+            live._reconnect_reason = "Live connection closed"
+            reconnect.set()
+
+    async def _safe_send(self, coro: Coroutine[Any, Any, Any], *, session=None) -> bool | None:
+        if session is None:
+            session = getattr(self, "session", None)
+        if (
+            session is None
+            or session is not getattr(self, "session", None)
+            or getattr(self, "_session_closed", False)
+        ):
+            coro.close()
+            JarvisLive._live_connection_closed(self, session)
+            return None
+        websocket = getattr(session, "_ws", None)
+        if websocket is not None and websocket.state != WebSocketState.OPEN:
+            coro.close()
+            JarvisLive._live_connection_closed(self, session)
+            return None
+        try:
+            await coro
+        except ConnectionClosed as exc:
+            _live_log(f"[LIVE] Connessione chiusa: {exc}", logging.WARNING)
+            JarvisLive._live_connection_closed(self, session)
+            return None
+        except BaseExceptionGroup as exc:
+            if exc.subgroup((asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+                raise
+            logging.getLogger(__name__).exception("[LIVE] Errore gruppo durante l'invio")
+            JarvisLive._live_connection_closed(self, session)
+            return None
+        return True
+
+    @staticmethod
+    async def _send_live(live, method: str, *, session=None, **payload) -> bool:
+        if session is None:
+            session = getattr(live, "session", None)
+        if session is None or session is not getattr(live, "session", None):
+            JarvisLive._live_connection_closed(live, session)
+            return False
+        sent = await JarvisLive._safe_send(
+            live, getattr(session, method)(**payload), session=session
+        )
+        if not sent:
+            return False
+        if session is getattr(live, "session", None):
+            live._last_live_send = time.monotonic()
+            if method == "send_realtime_input":
+                live._last_audio_sent = live._last_live_send
+        return True
+
     async def _send_live_text_content(self, turns: dict) -> None:
         while True:
             try:
@@ -2022,10 +2158,15 @@ class JarvisLive:
                 session = self.session
                 if session is None:
                     continue
-                await session.send_client_content(
+                sent = await JarvisLive._send_live(
+                    self, "send_client_content", session=session,
                     turns=turns,
                     turn_complete=True,
                 )
+                if not sent:
+                    if session is self.session:
+                        self._set_task_idle(True)
+                    self.ui.write_log("ERR: Sessione Live chiusa; comando non inviato. Riprovare.")
                 return
 
     def _run_command_queue(self) -> None:
@@ -2040,34 +2181,84 @@ class JarvisLive:
             watch_lock = threading.Lock()
             watch_finished = threading.Event()
             watch_generation = [0]
+            command_state: list[_QueueCommandState | None] = [None]
+            timer = None
 
-            def watchdog(generation, lock=watch_lock, finished=watch_finished,
-                         current_generation=watch_generation, abort_event=abort):
+            def watchdog(
+                generation,
+                scheduled_timeout,
+                lock=watch_lock,
+                finished=watch_finished,
+                current_generation=watch_generation,
+                abort_event=abort,
+                state_holder=command_state,
+            ):
+                nonlocal timer
                 with lock:
                     if finished.is_set() or generation != current_generation[0]:
                         return
-                    abort_event.set()
-                    self._cancel_screen_analysis()
-                    self._set_task_idle(True)
-                self._queue_log("Timeout scattato", "watchdog")
-                frames = sys._current_frames()
-                for thread in threading.enumerate():
-                    if thread.name not in {
-                        "jarvis-command-fifo", "jarvis-command-item",
-                        "jarvis-screen-analysis",
-                    }:
-                        continue
-                    frame = frames.get(thread.ident)
-                    if frame is not None:
-                        logging.getLogger(__name__).warning(
-                            "[QUEUE] Traceback thread %s id=%s:\n%s",
-                            thread.name, thread.ident,
-                            "".join(traceback.format_stack(frame)),
+                    if not getattr(self, "_is_processing", False):
+                        self._queue_log(
+                            "Watchdog: worker idle",
+                            f"da {scheduled_timeout:g}s (nessuna azione)",
                         )
+                        return
+                    state = state_holder[0]
+                    if state is None:
+                        return
+                    snapshot = state.snapshot()
+                    name, timeout, watchdog_timeout, started = snapshot[:4]
+                    elapsed = time.monotonic() - started
+                    if elapsed < watchdog_timeout:
+                        current_generation[0] += 1
+                        timer = threading.Timer(
+                            watchdog_timeout - elapsed,
+                            watchdog,
+                            args=(current_generation[0], watchdog_timeout),
+                        )
+                        timer.daemon = True
+                        timer.start()
+                        return
+                    abort_event.set()
+                    state.cancel_signal.cancel("watchdog timeout")
+                    stacks = []
+                    frames = sys._current_frames()
+                    for thread in threading.enumerate():
+                        if thread.name not in {
+                            "jarvis-command-fifo", "jarvis-command-item",
+                            "jarvis-screen-analysis",
+                        }:
+                            continue
+                        frame = frames.get(thread.ident)
+                        if frame is not None:
+                            stacks.append((thread.name, thread.ident, "".join(traceback.format_stack(frame))))
+                self._cancel_screen_analysis()
+                self._set_task_idle(True)
+                self._queue_log(
+                    f"Comando {name}:",
+                    f"timeout={timeout:g}s, elapsed={elapsed:g}s",
+                )
+                self._queue_log("Timeout scattato", "watchdog")
+                logging.getLogger(__name__).warning(
+                    "[QUEUE] Watchdog: comando %s appeso da %gs, rilascio la coda",
+                    name,
+                    elapsed,
+                )
+                for name, ident, stack in stacks:
+                    logging.getLogger(__name__).warning(
+                        "[QUEUE] Traceback thread %s id=%s:\n%s", name, ident, stack,
+                    )
                 self.ui.write_log("ERR: Watchdog: comando bloccato, riprendo la coda.")
                 self._hud.push_chat("system", "Watchdog: comando bloccato, riprendo la coda.")
 
-            timer = threading.Timer(_QUEUE_WATCHDOG_SECONDS, watchdog, args=(watch_generation[0],))
+            initial_watchdog_timeout = self._command_watchdog_timeout(
+                text, command_timeout
+            )
+            timer = threading.Timer(
+                initial_watchdog_timeout,
+                watchdog,
+                args=(watch_generation[0], initial_watchdog_timeout),
+            )
             timer.daemon = True
             worker_active = getattr(self, "_command_worker_active", None)
             if worker_active is not None:
@@ -2086,30 +2277,47 @@ class JarvisLive:
                     )
                     self._cancel_screen_analysis()
                     self._set_task_idle(True)
-                if classify_gev_command(text) == "screen_analysis":
-                    with watch_lock:
-                        if abort.is_set():
-                            continue
-                        watch_generation[0] += 1
-                        timer.cancel()
-                        timer = threading.Timer(
-                            _VISION_QUEUE_WATCHDOG_SECONDS, watchdog, args=(watch_generation[0],)
-                        )
-                        timer.daemon = True
-                        timer.start()
-                command_errors: list[Exception] = []
+                with watch_lock:
+                    if abort.is_set():
+                        continue
+                    watch_generation[0] += 1
+                    timer.cancel()
+                    watchdog_timeout = self._command_watchdog_timeout(
+                        text, command_timeout
+                    )
+                    initial_command_name = (
+                        "screen_analysis"
+                        if classify_gev_command(text) == "screen_analysis"
+                        else "default"
+                    )
+                    state = _QueueCommandState(
+                        initial_command_name, command_timeout, watchdog_timeout
+                    )
+                    command_state[0] = state
+                    self._active_queue_command = state
+                    self._is_processing = True
+                    timer = threading.Timer(
+                        watchdog_timeout, watchdog,
+                        args=(watch_generation[0], watchdog_timeout),
+                    )
+                    timer.daemon = True
+                    timer.start()
+                command_errors: list[BaseException] = []
 
                 def process_command(
                     command_text: str = text,
                     command_from_hud: bool = from_hud,
-                    errors: list[Exception] = command_errors,
+                    errors: list[BaseException] = command_errors,
                 ) -> None:
                     try:
                         self._process_text_command(
                             command_text,
                             from_hud=command_from_hud,
                         )
-                    except Exception as exc:
+                    except asyncio.CancelledError as exc:
+                        logging.getLogger(__name__).warning("[QUEUE] Task cancellato, rilascio la coda")
+                        errors.append(exc)
+                    except (Exception, BaseExceptionGroup) as exc:
                         errors.append(exc)
 
                 command_thread = threading.Thread(
@@ -2117,18 +2325,25 @@ class JarvisLive:
                     daemon=True,
                     name="jarvis-command-item",
                 )
-                deadline = time.monotonic() + command_timeout
                 self._queue_log("Esecuzione azione")
                 command_thread.start()
                 while command_thread.is_alive() and not abort.is_set():
-                    remaining = deadline - time.monotonic()
+                    remaining = state.snapshot()[4] - time.monotonic()
                     if remaining <= 0:
                         break
                     command_thread.join(timeout=min(remaining, 0.05))
                 if abort.is_set():
                     continue
                 if command_thread.is_alive():
-                    self._release_command_after_timeout(command_timeout)
+                    snapshot = state.snapshot()
+                    name, timeout = snapshot[:2]
+                    started = snapshot[3]
+                    self._release_command_after_timeout(
+                        timeout,
+                        command_name=name,
+                        elapsed_seconds=time.monotonic() - started,
+                        cancel_signal=state.cancel_signal,
+                    )
                 elif command_errors:
                     exc = command_errors[0]
                     logging.getLogger(__name__).exception(
@@ -2140,22 +2355,31 @@ class JarvisLive:
                     self._hud.push_chat("system", message)
                     self._set_task_idle(True)
                 else:
-                    remaining = max(0.0, deadline - time.monotonic())
-                    if not self._wait_for_command_idle(remaining, abort):
+                    if not self._wait_for_active_command_idle(state, abort):
                         if abort.is_set():
                             continue
-                        if classify_gev_command(text) == "screen_analysis":
-                            self._release_command_after_timeout(command_timeout)
-                            continue
-                        # The action itself finished; only the idle flag lagged.
-                        logging.getLogger(__name__).warning(
-                            "Command finished but the queue stayed busy for %gs; "
-                            "releasing silently",
-                            command_timeout,
-                        )
-                        self._cancel_screen_analysis()
-                        self._set_task_idle(True)
-            except Exception as exc:
+                        snapshot = state.snapshot()
+                        name, timeout = snapshot[:2]
+                        started = snapshot[3]
+                        if name == "default":
+                            logging.getLogger(__name__).warning(
+                                "Command finished but the queue stayed busy for %gs; "
+                                "releasing silently",
+                                timeout,
+                            )
+                            self._cancel_screen_analysis()
+                            self._set_task_idle(True)
+                        else:
+                            self._release_command_after_timeout(
+                                timeout,
+                                command_name=name,
+                                elapsed_seconds=time.monotonic() - started,
+                                cancel_signal=state.cancel_signal,
+                            )
+            except asyncio.CancelledError:
+                logging.getLogger(__name__).warning("[QUEUE] Task cancellato, rilascio la coda")
+                raise
+            except (Exception, BaseExceptionGroup) as exc:
                 logging.getLogger(__name__).exception("Queued command failed")
                 message = f"Comando non riuscito: {type(exc).__name__}: {exc}"
                 self.ui.write_log(f"ERR: {message}")
@@ -2163,8 +2387,15 @@ class JarvisLive:
                 self._set_task_idle(True)
             finally:
                 with watch_lock:
+                    self._is_processing = False
                     watch_finished.set()
                     timer.cancel()
+                if getattr(self, "_active_queue_command", None) is command_state[0]:
+                    self._active_queue_command = None
+                try:
+                    self._set_task_idle(True)
+                except Exception:
+                    logging.getLogger(__name__).exception("[QUEUE] Errore nel rilascio della coda")
                 if worker_active is not None:
                     worker_active.clear()
                 self._command_fifo.task_done()
@@ -2193,15 +2424,90 @@ class JarvisLive:
 
     @staticmethod
     def _command_timeout_for(text: str) -> float:
-        timeouts = {
-            "screen_analysis": _VISION_COMMAND_TIMEOUT_SECONDS,
-        }
-        return timeouts.get(
-            classify_gev_command(text), _COMMAND_IDLE_TIMEOUT_SECONDS
+        if classify_gev_command(text) == "screen_analysis":
+            return _VISION_COMMAND_TIMEOUT_SECONDS
+        return _COMMAND_TIMEOUTS.get(
+            text.strip().casefold(), _COMMAND_IDLE_TIMEOUT_SECONDS
         )
 
-    def _release_command_after_timeout(self, timeout_seconds: float) -> None:
+    @staticmethod
+    def _command_timeout_for_tool(tool_name: str) -> float:
+        if tool_name in {"capture_and_analyze_screen", "screen_process"}:
+            return _VISION_COMMAND_TIMEOUT_SECONDS
+        if tool_name == "fix_github_issue":
+            tool_name = "devops_agent"
+        return _COMMAND_TIMEOUTS.get(tool_name, _COMMAND_IDLE_TIMEOUT_SECONDS)
+
+    @staticmethod
+    def _command_watchdog_timeout(text: str, command_timeout: float) -> float:
+        if classify_gev_command(text) == "screen_analysis":
+            return _VISION_QUEUE_WATCHDOG_SECONDS
+        if command_timeout == _COMMAND_IDLE_TIMEOUT_SECONDS:
+            return _QUEUE_WATCHDOG_SECONDS
+        return max(_QUEUE_WATCHDOG_SECONDS, command_timeout)
+
+    def _set_active_queue_command_tool(self, tool_name: str) -> CancelSignal | None:
+        state = getattr(self, "_active_queue_command", None)
+        if state is None:
+            return None
+        timeout = self._command_timeout_for_tool(tool_name)
+        watchdog_timeout = (
+            _VISION_QUEUE_WATCHDOG_SECONDS
+            if tool_name in {"capture_and_analyze_screen", "screen_process"}
+            else max(_QUEUE_WATCHDOG_SECONDS, timeout)
+        )
+        state.set_tool(tool_name, timeout, watchdog_timeout)
+        self._queue_log(
+            f"Comando {tool_name}:",
+            f"timeout={timeout:g}s, elapsed=0.0s",
+        )
+        return state.cancel_signal
+
+    def _active_queue_cancel_signal(self) -> CancelSignal | None:
+        state = getattr(self, "_active_queue_command", None)
+        return state.cancel_signal if state is not None else None
+
+    def _wait_for_active_command_idle(
+        self, state: _QueueCommandState, abort: threading.Event
+    ) -> bool:
+        while not abort.is_set():
+            if self._command_idle_event.is_set():
+                return True
+            remaining = state.snapshot()[4] - time.monotonic()
+            if remaining <= 0:
+                return self._command_idle_event.is_set()
+            self._command_idle_event.wait(min(remaining, 0.05))
+        return False
+
+    def _release_command_after_timeout(
+        self,
+        timeout_seconds: float,
+        *,
+        command_name: str = "default",
+        elapsed_seconds: float | None = None,
+        cancel_signal: CancelSignal | None = None,
+    ) -> None:
+        if cancel_signal is None:
+            cancel_signal = self._active_queue_cancel_signal()
+        if cancel_signal is not None:
+            cancel_signal.cancel("command timeout")
+        elapsed = timeout_seconds if elapsed_seconds is None else elapsed_seconds
+        self._queue_log(
+            f"Comando {command_name}:",
+            f"timeout={timeout_seconds:g}s, elapsed={elapsed:g}s",
+        )
         self._queue_log("Timeout scattato", f"timeout={timeout_seconds:g}s")
+        if command_name == "default":
+            logging.getLogger(__name__).warning(
+                "[QUEUE] Watchdog: task appeso da %gs, forzo il rilascio della coda",
+                timeout_seconds,
+            )
+        else:
+            logging.getLogger(__name__).warning(
+                "[QUEUE] Timeout comando %s dopo %gs, rilascio la coda",
+                command_name,
+                timeout_seconds,
+            )
         message = (
             "Timeout: la richiesta ha superato "
             f"{timeout_seconds:g} secondi. Riprendo la coda."
@@ -2229,6 +2535,9 @@ class JarvisLive:
         abort = getattr(self, "_command_abort_event", None)
         if abort is not None:
             abort.set()
+        state = getattr(self, "_active_queue_command", None)
+        if state is not None:
+            state.cancel_signal.cancel("queue unlocked")
         self._cancel_screen_analysis()
         self._set_task_idle(True)
         message = "Coda sbloccata. La richiesta precedente potrebbe essere ancora in esecuzione."
@@ -3175,6 +3484,8 @@ class JarvisLive:
         )
 
     def _action_requires_confirmation(self, name: str, args: dict | None = None) -> bool:
+        if name == "fix_github_issue":
+            return True
         if JarvisLive._process_hud_confirmation_delegated(self, name):
             return False
         if name == "open_app_via_terminal":
@@ -3308,6 +3619,7 @@ class JarvisLive:
                     self._local_pending_confirmation = None
                     self._local_identity_dirty = False
                 self._last_user_text = text
+                self._user_turn_id = getattr(self, "_user_turn_id", 0) + 1
                 context_engine = getattr(self, "_context_engine", None)
                 pending = self._local_pending_confirmation
                 self._computer_input_confirmation_available = bool(
@@ -3578,7 +3890,7 @@ class JarvisLive:
                                         f"nella finestra attiva: {action_description}? "
                                         "Risponda «Sì, confermo» per procedere."
                                     )
-                                elif name == "agent_loop":
+                                elif name in {"agent_loop", "fix_github_issue"}:
                                     assistant_text = str(
                                         tool_result.get("prompt")
                                         or (
@@ -3596,6 +3908,10 @@ class JarvisLive:
                                         f"Signore, per completare {target} è necessaria la Sua "
                                         "conferma esplicita. Risponda «Sì, confermo» per procedere."
                                     )
+                                if name == "fix_github_issue" and self.session and self._loop:
+                                    self._local_reply_echo_pending = True
+                                    self.speak("Leggi ad alta voce solo questo messaggio: " + assistant_text)
+                                    speech_pending = True
                                 pending_confirmation = True
                         self._local_messages.append({
                             "role": "tool",
@@ -3701,6 +4017,9 @@ class JarvisLive:
         self._session_log.append(f"User: {text}")
         self._session_log.append(f"{self._asst_name}: {assistant_text}")
         self.ui.write_log(f"{self._asst_name}: {assistant_text}")
+        if pending["name"] == "fix_github_issue" and getattr(self, "session", None) and getattr(self, "_loop", None):
+            self._local_reply_echo_pending = True
+            self.speak("Leggi ad alta voce solo questo messaggio: " + assistant_text)
         return True
 
     async def _resolve_terminal_app_confirmation(self, text: str) -> None:
@@ -3874,14 +4193,22 @@ class JarvisLive:
     def speak(self, text: str):
         if not self._loop or not self.session:
             return
+        session = self.session
         from actions.capture_and_analyze_screen import plain_speech_text
         text = plain_speech_text(text)
         self._set_task_idle(False)
-        asyncio.run_coroutine_threadsafe(
-            self.session.send_client_content(
+
+        async def send_speech():
+            if not await JarvisLive._send_live(
+                self, "send_client_content", session=session,
                 turns={"parts": [{"text": text}]},
-                turn_complete=True
-            ),
+                turn_complete=True,
+            ):
+                if session is self.session:
+                    self._set_task_idle(True)
+
+        asyncio.run_coroutine_threadsafe(
+            send_speech(),
             self._loop
         )
 
@@ -4189,7 +4516,7 @@ class JarvisLive:
 
         cfg = dict(
             response_modalities=["AUDIO"],
-            output_audio_transcription={},
+            output_audio_transcription=types.AudioTranscriptionConfig(),
             input_audio_transcription={},
             system_instruction="\n".join(parts),
             tools=[{
@@ -4252,7 +4579,7 @@ class JarvisLive:
                 self.ui.write_log(f"ERR: {message}")
                 self._hud.push_chat("system", message)
 
-        threading.Thread(target=execute, daemon=True, name="jarvis-terminal-app").start()
+        self._start_tracked_tool_thread(execute, "jarvis-terminal-app")
         return {"result": f"Sto eseguendo {command}. Comunicherò il risultato appena pronto."}
 
     def _start_terminal_background(self, args: dict) -> dict:
@@ -4330,14 +4657,43 @@ class JarvisLive:
                 self.ui.write_log(f"ERR: {message}")
                 self._hud.push_chat("system", message)
 
-        threading.Thread(target=execute, daemon=True, name="jarvis-terminal-command").start()
+        self._start_tracked_tool_thread(execute, "jarvis-terminal-command")
         return {"result": "Sto eseguendo il comando. Il risultato arriverà appena pronto."}
+
+    def _start_tracked_tool_thread(self, target, name: str) -> None:
+        self._change_tool_activity(1)
+        def execute():
+            try:
+                target()
+            finally:
+                self._change_tool_activity(-1)
+        try:
+            threading.Thread(target=execute, daemon=True, name=name).start()
+        except (RuntimeError, OSError):
+            self._change_tool_activity(-1)
+            raise
+
+    def _change_tool_activity(self, delta: int) -> None:
+        lock = self.__dict__.setdefault("_active_tool_lock", threading.Lock())
+        with lock:
+            self._active_tool_count = getattr(self, "_active_tool_count", 0) + delta
 
     async def _execute_tool(
         self, fc, *, user_confirmed: bool = False
     ) -> types.FunctionResponse:
+        self._set_active_queue_command_tool(getattr(fc, "name", "default"))
+        self._change_tool_activity(1)
+        try:
+            return await self._execute_tool_impl(fc, user_confirmed=user_confirmed)
+        finally:
+            self._change_tool_activity(-1)
+
+    async def _execute_tool_impl(
+        self, fc, *, user_confirmed: bool = False
+    ) -> types.FunctionResponse:
         require_policy_file()
         name = fc.name
+        cancel_signal = self._active_queue_cancel_signal()
         if name in {"capture_and_analyze_screen", "screen_process"}:
             self._vision_tool_last_run = time.monotonic()
         args = dict(fc.args or {})
@@ -4693,6 +5049,16 @@ class JarvisLive:
                     id=fc.id, name=name, response={"result": str(exc)}
                 )
 
+        if name == "fix_github_issue":
+            from core.devops_agent import _issue_number, _repository
+            try:
+                _repository(args.get("repo_name"))
+                _issue_number(args.get("issue_number"))
+            except ValueError as exc:
+                return types.FunctionResponse(
+                    id=fc.id, name=name, response={"result": str(exc)},
+                )
+
         if self._action_requires_confirmation(name, args):
             requested_args = {
                 key: value
@@ -4712,7 +5078,10 @@ class JarvisLive:
                 args = {**requested_args, "confirmed": True}
                 if pending and pending.get("name") == name:
                     self._local_pending_confirmation = None
-            elif matches_pending and explicit_confirmation:
+            elif (matches_pending and explicit_confirmation and (
+                name != "fix_github_issue"
+                or getattr(self, "_user_turn_id", 0) > pending.get("turn_id", 0)
+            )):
                 args = {**requested_args, "confirmed": True}
                 self._local_pending_confirmation = None
             else:
@@ -4732,11 +5101,20 @@ class JarvisLive:
                     "id": fc.id,
                     "name": name,
                     "args": requested_args,
+                    **({"turn_id": getattr(self, "_user_turn_id", 0)}
+                       if name == "fix_github_issue" else {}),
                 }
                 if name == "open_app_via_terminal":
                     prompt = (
                         f"Signore, autorizza il comando `{requested_args['command']}`? "
                         "Risponda «sì» per procedere o «no» per annullare."
+                    )
+                    self.ui.write_log(f"SYS: {prompt}")
+                    self._hud.push_chat("system", prompt)
+                elif name == "fix_github_issue":
+                    prompt = (
+                        f"Signore, sto per aprire una Pull Request sul repository "
+                        f"{requested_args.get('repo_name', '')}. Confermi?"
                     )
                     self.ui.write_log(f"SYS: {prompt}")
                     self._hud.push_chat("system", prompt)
@@ -4747,7 +5125,7 @@ class JarvisLive:
                         "result": "Ask the user for explicit confirmation",
                         "action": name,
                         "parameters": requested_args,
-                        **({"prompt": prompt} if name == "open_app_via_terminal" else {}),
+                        **({"prompt": prompt} if name in {"open_app_via_terminal", "fix_github_issue"} else {}),
                     },
                 )
 
@@ -4794,6 +5172,10 @@ class JarvisLive:
                     ctx = {
                         "player": self.ui,
                         "speak": speak,
+                        "show_private_local": self.show_private_local,
+                        "focus_mode_controller": getattr(
+                            self, "_focus_mode_controller", None
+                        ),
                         "response": None,
                         "session_memory": None,
                         "terminal_agent": getattr(self, "_terminal_agent", None),
@@ -4806,6 +5188,7 @@ class JarvisLive:
                             self, "_chat_orchestrator", None
                         ),
                         "harness_runtime": getattr(self, "_harness_runtime", None),
+                        "cancel_signal": cancel_signal,
                     }
                     if name == "organize_chat":
                         ctx["conversation_history"] = list(getattr(self, "_session_log", [])[-40:])
@@ -4841,14 +5224,18 @@ class JarvisLive:
                         )
                     return confirm(package)
 
-                result = await loop.run_in_executor(
-                    None,
-                    lambda: run_with_missing_dependency_retry(
-                        run_action,
-                        confirm_missing_dependency,
-                        BASE_DIR / "requirements.txt",
-                    ),
-                )
+                def tracked_run_action():
+                    self._change_tool_activity(1)
+                    try:
+                        return run_with_missing_dependency_retry(
+                            run_action,
+                            confirm_missing_dependency,
+                            BASE_DIR / "requirements.txt",
+                        )
+                    finally:
+                        self._change_tool_activity(-1)
+
+                result = await loop.run_in_executor(None, tracked_run_action)
                 if name == "save_preference":
                     JarvisLive._notify_personality_changed(self)
 
@@ -4978,7 +5365,15 @@ class JarvisLive:
                 result = r or "Done."
 
             elif name == "code_helper":
-                r = await loop.run_in_executor(None, lambda: code_helper(parameters=args, player=self.ui, speak=speak))
+                r = await loop.run_in_executor(
+                    None,
+                    lambda: code_helper(
+                        parameters=args,
+                        player=self.ui,
+                        speak=speak,
+                        cancel_signal=cancel_signal,
+                    ),
+                )
                 result = r or "Done."
 
             elif name == "dev_agent":
@@ -4994,7 +5389,14 @@ class JarvisLive:
                 result = r or "Done."
 
             elif name == "coder_agent":
-                r = await loop.run_in_executor(None, lambda: coder_action(parameters=args, player=self.ui))
+                r = await loop.run_in_executor(
+                    None,
+                    lambda: coder_action(
+                        parameters=args,
+                        player=self.ui,
+                        cancel_signal=cancel_signal,
+                    ),
+                )
                 result = r or "Done."
 
             elif name == "debugger_agent":
@@ -5017,7 +5419,22 @@ class JarvisLive:
                 result = r or "Done."
 
             elif name == "computer_control":
-                r = await loop.run_in_executor(None, lambda: computer_control(parameters=args, player=self.ui))
+                if os.environ.get("JARVIS_TASK_HUD_APPROVAL") == "1":
+                    r = await loop.run_in_executor(
+                        None,
+                        lambda: self._action_registry.run_external_action(
+                            name,
+                            args,
+                            computer_control,
+                            risk_class="write",
+                            ctx={"player": self.ui},
+                        ),
+                    )
+                else:
+                    r = await loop.run_in_executor(
+                        None,
+                        lambda: computer_control(parameters=args, player=self.ui),
+                    )
                 result = r or "Done."
 
             elif name == "game_updater":
@@ -5047,7 +5464,8 @@ class JarvisLive:
                     await self._save_session_summary()
                     if self.session:
                         with suppress(Exception):
-                            await self.session.send_client_content(
+                            await JarvisLive._send_live(
+                                self, "send_client_content",
                                 turns={"parts": [{"text": "Say a brief natural goodbye to the user."}]},
                                 turn_complete=True,
                             )
@@ -5105,10 +5523,41 @@ class JarvisLive:
         )
         return types.FunctionResponse(id=fc.id, name=name, response=response)
 
+    @staticmethod
+    def _audio_send_lock(live):
+        lock = getattr(live, "_live_audio_lock", None)
+        if lock is None:
+            live._live_audio_lock = lock = asyncio.Lock()
+        return lock
+
     async def _send_realtime(self):
+        session = self.session
         while True:
             msg = await self.out_queue.get()
-            await self.session.send_realtime_input(media=msg)
+            async with JarvisLive._audio_send_lock(self):
+                if not await JarvisLive._send_live(self, "send_realtime_input", session=session, audio=msg):
+                    return
+
+    async def _keepalive_loop(self):
+        if getattr(self, "_engine_caps", None) is not None:
+            return
+        session = self.session
+        if session is None:
+            return
+        if not hasattr(self, "_last_audio_sent"):
+            self._last_audio_sent = time.monotonic()
+        while session is getattr(self, "session", None) and not getattr(self, "_session_closed", False):
+            elapsed = time.monotonic() - self._last_audio_sent
+            await asyncio.sleep(max(0.0, _LIVE_KEEPALIVE_SECONDS - elapsed))
+            async with JarvisLive._audio_send_lock(self):
+                if session is not self.session or getattr(self, "_session_closed", False):
+                    return
+                if time.monotonic() - self._last_audio_sent < _LIVE_KEEPALIVE_SECONDS:
+                    continue
+                msg = {"data": b"\x00" * 320, "mime_type": "audio/pcm;rate=16000"}
+                if not await JarvisLive._send_live(self, "send_realtime_input", session=session, audio=msg):
+                    return
+                _live_log("[LIVE] Keep-alive inviato")
 
     async def _listen_audio(self):
         _live_log("[JARVIS] 🎤 Mic started")
@@ -5352,10 +5801,11 @@ class JarvisLive:
         out_buf, in_buf = [], []
         output_started = False
         ambient_handled = False
+        session = self.session
 
         try:
             while True:
-                async for response in self.session.receive():
+                async for response in session.receive():
 
                     # ── Session resumption ───────────────────────────────────
                     # The server sends this periodically. `resumable` goes false
@@ -5380,7 +5830,11 @@ class JarvisLive:
                         txt = _clean_transcript(sc.input_transcription.text)
                         if txt:
                             self._set_task_idle(False)
+                            if not in_buf:
+                                self._user_turn_id = getattr(self, "_user_turn_id", 0) + 1
                             _append_transcript(in_buf, txt)
+                            if getattr(sc.input_transcription, "finished", False):
+                                self._last_user_text = " ".join(in_buf).strip()
                             self._last_user_speech = time.monotonic()
                             if not ambient_handled:
                                 ambient_handled = JarvisLive._handle_ambient_command(
@@ -5487,6 +5941,11 @@ class JarvisLive:
                                     ) != "local"
                                     and not self._is_explicit_confirmation(full_in)
                                     and not (
+                                        pending_name == "fix_github_issue"
+                                        and pending_confirmation.get("turn_id")
+                                        == getattr(self, "_user_turn_id", 0)
+                                    )
+                                    and not (
                                         pending_name == "open_app_via_terminal"
                                         and re.fullmatch(
                                             r"(?:no|annulla|cancella|non procedere)(?:\s+.+)?[.!]?",
@@ -5546,13 +6005,16 @@ class JarvisLive:
                                 self._pending_vision = None
                                 b64 = _b64.b64encode(img_b).decode("ascii")
                                 print(f"[Vision] 📤 {len(img_b):,} bytes (angle={angle}) → main session")
-                                await self.session.send_client_content(
+                                sent = await JarvisLive._send_live(
+                                    self, "send_client_content", session=session,
                                     turns={"parts": [
                                         {"inline_data": {"mime_type": mime_t, "data": b64}},
                                         {"text": question},
                                     ]},
                                     turn_complete=True,
                                 )
+                                if not sent:
+                                    return
                                 # Mark next turn_complete behaviour depending on angle
                                 if self._vision_cam_active:
                                     # Camera: keep busy until JARVIS finishes speaking the answer
@@ -5577,9 +6039,19 @@ class JarvisLive:
                             self._tools_used.add(fc.name)
                             fr = await self._execute_voice_tool_or_error(fc)
                             fn_responses.append(fr)
-                        await self.session.send_tool_response(
+                        if not await JarvisLive._send_live(
+                            self, "send_tool_response", session=session,
                             function_responses=fn_responses
-                        )
+                        ):
+                            return
+        except ConnectionClosed as e:
+            _live_log(f"[LIVE] Ricezione interrotta: {e}", logging.WARNING)
+            JarvisLive._live_connection_closed(self, session)
+        except BaseExceptionGroup as e:
+            if e.subgroup((asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+                raise
+            logging.getLogger(__name__).exception("[LIVE] TaskGroup error")
+            JarvisLive._live_connection_closed(self, session)
         except Exception as e:
             _live_log(f"[JARVIS] ❌ Recv: {e}", logging.ERROR)
             traceback.print_exc()
@@ -5588,6 +6060,9 @@ class JarvisLive:
                 f"{str(e)[:160]}. Reconnecting."
             )
             raise
+        finally:
+            if session is getattr(self, "session", None):
+                self._set_task_idle(True)
 
     async def _execute_voice_tool(self, fc):
         from opentelemetry import trace
@@ -5821,35 +6296,72 @@ class JarvisLive:
 
     async def _run_system_monitor(self) -> None:
         """Background task: voice alerts when metrics exceed thresholds."""
+        pending = self._system_monitor_pending
         while True:
             await asyncio.sleep(10)
             alert = await asyncio.to_thread(self._sys_monitor.check)
-            if not alert:
-                continue
-            channel = JarvisLive._ambient_channel(self)
-            emergency = "[SYSTEM_ALERT] CPU temperature" in alert
-            ambient = getattr(self, "_ambient", None)
-            if emergency and channel == "UI_ONLY" and ambient is not None and not ambient.is_silent():
-                channel = "VOICE"
-            if channel != "VOICE":
-                if channel == "UI_ONLY":
-                    self._hud.push_chat("system", alert)
-                    self.ui.write_log(f"SYS: {alert}")
-                continue
-            if not self.session:
-                continue
-            # Don't interrupt an active conversation
-            with self._speaking_lock:
-                speaking = self._is_speaking
-            if speaking or (time.monotonic() - self._last_user_speech) < 10:
-                continue
-            try:
-                await self.session.send_client_content(
-                    turns={"parts": [{"text": alert}]},
-                    turn_complete=True,
-                )
-            except Exception as e:
-                print(f"[Monitor] ⚠️ Could not send alert: {e}")
+            if alert:
+                pending.append(alert)
+            if pending and await JarvisLive._deliver_system_monitor_alert(self, pending[0]):
+                pending.popleft()
+
+    @staticmethod
+    def _proactive_busy(live) -> bool:
+        command_idle = getattr(live, "_command_idle_event", None)
+        task_idle = getattr(live, "_task_idle_event", None)
+        worker = getattr(live, "_command_worker_active", None)
+        commands = getattr(live, "_command_fifo", None)
+        lock = getattr(live, "_active_tool_lock", None)
+        if lock is not None:
+            with lock:
+                if getattr(live, "_active_tool_count", 0) > 0:
+                    return True
+        if command_idle is not None and not command_idle.is_set():
+            return True
+        if task_idle is not None and not task_idle.is_set():
+            return True
+        if worker is not None and worker.is_set():
+            return True
+        if commands is not None and not commands.empty():
+            return True
+        lock = getattr(live, "_speaking_lock", None)
+        if lock is not None:
+            with lock:
+                return bool(getattr(live, "_is_speaking", False))
+        return bool(getattr(live, "_is_speaking", False))
+
+    async def _deliver_system_monitor_alert(self, alert: str) -> bool:
+        if JarvisLive._proactive_busy(self):
+            return False
+        channel = JarvisLive._ambient_channel(self)
+        if JarvisLive._proactive_busy(self):
+            return False
+        emergency = "[SYSTEM_ALERT] CPU temperature" in alert
+        ambient = getattr(self, "_ambient", None)
+        if emergency and channel == "UI_ONLY" and ambient is not None and not ambient.is_silent():
+            channel = "VOICE"
+        if channel != "VOICE":
+            if channel == "UI_ONLY":
+                self._hud.push_chat("system", alert)
+                self.ui.write_log(f"SYS: {alert}")
+            return True
+        if not self.session or (time.monotonic() - self._last_user_speech) < 10:
+            return False
+        self._set_task_idle(False)
+        try:
+            sent = await JarvisLive._send_live(
+                self, "send_client_content",
+                turns={"parts": [{"text": alert}]},
+                turn_complete=True,
+            )
+            if not sent:
+                self._set_task_idle(True)
+                return False
+        except Exception:
+            self._set_task_idle(True)
+            logging.getLogger(__name__).exception("Could not send system monitor alert")
+            return False
+        return True
 
     # ── Background monitor ──────────────────────────────────────────────────────
 
@@ -5880,10 +6392,13 @@ class JarvisLive:
                                 f"Inform the user about this development naturally in {lang}. "
                                 "One brief sentence only."
                             )
-                            await self.session.send_client_content(
+                            sent = await JarvisLive._send_live(
+                                self, "send_client_content",
                                 turns={"parts": [{"text": msg}]},
                                 turn_complete=True,
                             )
+                            if not sent:
+                                break
                             self.ui.write_log("SYS: Monitor alert sent.")
                             await asyncio.sleep(6)   # gap between consecutive alerts
                     except Exception as e:
@@ -5990,11 +6505,18 @@ class JarvisLive:
 
     async def _deliver_proactive_event(self, event) -> None:
         delivered = False
+        deferred = False
         try:
             if self._proactive.is_paused():
                 return
+            if JarvisLive._proactive_busy(self):
+                deferred = True
+                return
             ambient = getattr(self, "_ambient", None)
             state, channel = ambient.channel(event.confidence) if ambient is not None else ("AVAILABLE", "VOICE")
+            if state == "BUSY" or JarvisLive._proactive_busy(self):
+                deferred = True
+                return
             print(f"[AMBIENT] Stato: {state} | Trigger: {event.kind} | Canale: {channel}")
             if channel == "SKIP":
                 return
@@ -6016,10 +6538,14 @@ class JarvisLive:
                 return
             self._set_task_idle(False)
             try:
-                await self.session.send_client_content(
+                sent = await JarvisLive._send_live(
+                    self, "send_client_content",
                     turns={"parts": [{"text": event.prompt()}]},
                     turn_complete=True,
                 )
+                if not sent:
+                    self._set_task_idle(True)
+                    return
             except Exception:
                 self._set_task_idle(True)
                 raise
@@ -6029,7 +6555,10 @@ class JarvisLive:
             logging.getLogger(__name__).exception("Proactive delivery failed")
             self.ui.write_log("ERR: Intervento proattivo non riuscito.")
         finally:
-            self._proactive.complete(event, delivered=delivered)
+            if deferred:
+                self._proactive.complete(event, delivered=False, deferred=True)
+            else:
+                self._proactive.complete(event, delivered=delivered)
 
     # ── Phone audio relay ────────────────────────────────────────────────────────
 
@@ -6087,11 +6616,16 @@ class JarvisLive:
                             parts.append({"text": personality})
                         parts.append({"text": context_engine.prompt_context()})
                     parts.append({"text": text})
-                    await self.session.send_client_content(
+                    sent = await JarvisLive._send_live(
+                        self, "send_client_content",
                         turns={"parts": parts},
                         turn_complete=True,
                     )
-                    self.ui.write_log(f"[Web]: {text}")
+                    if sent:
+                        self.ui.write_log(f"[Web]: {text}")
+                    else:
+                        self._set_task_idle(True)
+                        self.ui.write_log("ERR: Sessione Live chiusa; comando Web non inviato.")
                 else:
                     print(f"[Dashboard] Dropped command (no session): {text}")
             except TimeoutError:
@@ -6105,14 +6639,20 @@ class JarvisLive:
     def _deliver_scheduled_task(self, task: dict) -> None:
         def deliver():
             try:
-                from actions.morning_briefing import local_weather, morning_briefing
+                from actions.morning_briefing import local_weather
 
                 if task["kind"] == "reminder":
                     reply = f"Promemoria, Signore: {task['message']}"
                 elif task["kind"] == "weather":
                     reply = local_weather(task["message"])
                 else:
-                    reply = morning_briefing()
+                    from actions.morning_briefing import build_briefing, format_briefing
+
+                    reply = format_briefing(build_briefing({
+                        "consent": task.get("consented") is True,
+                        "sources": task.get("sources", []),
+                        "city": task.get("message", ""),
+                    }))
                 channel = JarvisLive._ambient_channel(self)
                 if channel == "SKIP":
                     return
@@ -6256,6 +6796,10 @@ class JarvisLive:
                         asyncio.TaskGroup() as tg,
                     ):
                         self.session          = session
+                        self._last_live_send = time.monotonic()
+                        self._last_audio_sent = self._last_live_send
+                        self._session_closed = False
+                        self._live_audio_lock = asyncio.Lock()
                         self._session_ready_event.set()
                         self._set_task_idle(True)
                         self.audio_in_queue   = asyncio.Queue()
@@ -6265,9 +6809,14 @@ class JarvisLive:
                         if self._engine_caps is None:
                             from core.live_personality import LivePersonality
 
+                            async def send_personality(**payload):
+                                return await JarvisLive._send_live(
+                                    self, "send_client_content", session=session, **payload
+                                )
+
                             self._live_personality = LivePersonality(
                                 self._context_engine, session, self._initial_live_personality,
-                                report=self.ui.write_log,
+                                report=self.ui.write_log, send=send_personality,
                             )
                             tg.create_task(self._live_personality.run())
 
@@ -6294,6 +6843,7 @@ class JarvisLive:
                         self._reconnect_event.clear()  # ignore requests from before this session
                         tg.create_task(self._watch_reconnect())
                         tg.create_task(self._send_realtime())
+                        tg.create_task(self._keepalive_loop())
                         tg.create_task(self._listen_audio())
                         tg.create_task(self._receive_audio())
                         tg.create_task(self._play_audio())
@@ -6407,8 +6957,9 @@ class JarvisLive:
                     except (OSError, ValueError, RuntimeError) as exc:
                         logging.getLogger(__name__).exception("Scheduler shutdown failed")
                         self.ui.write_log(f"ERR: Arresto scheduler non riuscito: {exc}")
-                    self._set_task_idle(False)
                     self._session_ready_event.clear()
+                    self._session_closed = True
+                    self._set_task_idle(True)
                     self.session = None
                     self._live_personality = None
                     # Only save if there was a real conversation (≥3 turns)

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from core.ambient_presence import AmbientPresence, AVAILABLE, AWAY, FOCUS
+from core.ambient_presence import AmbientPresence, AVAILABLE, AWAY, BUSY, FOCUS
 from core.proactive_engine import ProactiveEngine, ProactiveEvent
 
 
@@ -49,6 +49,17 @@ def test_presence_boundaries_and_precedence():
     assert ambient.channel(1.0) == (FOCUS, "SKIP")
     ambient.set_mode("normal")
     assert ambient.get_presence_state() == AWAY
+
+
+def test_busy_overrides_focus_and_prevents_all_channels():
+    context = Context()
+    ambient = AmbientPresence(context)
+    ambient.set_mode("focus")
+    context.value["task_state"] = "BUSY"
+    assert ambient.get_presence_state() == BUSY
+    assert ambient.channel(1.0) == (BUSY, "SKIP")
+    context.value["task_state"] = "IDLE"
+    assert ambient.get_presence_state() == FOCUS
 
 
 @pytest.mark.parametrize("category", ["editor di codice", "ufficio", "call"])
@@ -138,6 +149,7 @@ def test_focus_and_low_confidence_only_show_ui_without_voice():
             _session_ready_event=threading.Event(), _task_idle_event=threading.Event(),
             _last_user_speech=-100000, _set_task_idle=lambda _: None,
         )
+        live._task_idle_event.set()
         await JarvisLive._deliver_proactive_event(live, event)
         assert shown == [("assistant", event.detail)]
         assert not sent and completed == [True]

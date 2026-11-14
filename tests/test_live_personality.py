@@ -35,6 +35,26 @@ class Session:
         self.sent.set()
 
 
+def test_closed_session_does_not_apply_personality_update():
+    async def run():
+        reports = []
+        sent = []
+
+        async def send(**payload):
+            sent.append(payload)
+            return False
+
+        session = Session()
+        monitor = LivePersonality(Context(), session, "", report=reports.append, send=send)
+        assert not await monitor.refresh()
+        assert len(sent) == 1
+        assert session.messages == []
+        assert monitor._applied == ""
+        assert "Sessione Live chiusa" in reports[0]
+
+    asyncio.run(run())
+
+
 def test_heartbeat_updates_changed_hour_within_interval(monkeypatch):
     monkeypatch.delenv("JARVIS_PERSONALITY_ENGINE", raising=False)
 

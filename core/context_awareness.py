@@ -99,21 +99,41 @@ def format_app_name(name: str) -> str:
 def _window() -> tuple[str | None, str | None, str | None, str | None]:
     import psutil
     import pygetwindow
+    import pywintypes
     import win32process
 
-    window = pygetwindow.getActiveWindow()
-    if window is None:
+    window_errors = (
+        ctypes.ArgumentError, OSError, pywintypes.error,
+        getattr(pygetwindow, "PyGetWindowException", RuntimeError),
+    )
+    try:
+        window = pygetwindow.getActiveWindow()
+        hwnd = window._hWnd if window is not None else None
+        title = window.title if window is not None else None
+    except window_errors:
+        hwnd, title = None, None
+    if not hwnd:
+        try:
+            import win32gui
+
+            hwnd = win32gui.GetForegroundWindow()
+            title = win32gui.GetWindowText(hwnd) if hwnd else None
+        except (ImportError, ctypes.ArgumentError, OSError, pywintypes.error):
+            return None, None, None, None
+    if not hwnd:
         return None, None, None, None
-    _, pid = win32process.GetWindowThreadProcessId(window._hWnd)
+    try:
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+    except window_errors:
+        return title, "altra applicazione", None, None
     try:
         process = psutil.Process(pid).name()
-    except (psutil.NoSuchProcess, psutil.AccessDenied) as exc:
-        _LOG.warning("Active window process unavailable: %s", type(exc).__name__)
-        return window.title, "altra applicazione", None, None
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return title, "altra applicazione", None, None
     category = _CATEGORIES.get(process.casefold(), "altra applicazione")
-    if category == "browser" and re.search(r"(?:^|[-|–—])\s*YouTube\s*(?:[-|–—]|$)", window.title, re.I):
+    if category == "browser" and re.search(r"(?:^|[-|–—])\s*YouTube\s*(?:[-|–—]|$)", title or "", re.I):
         category = "relax"
-    return window.title, category, _app_name(process), process
+    return title, category, _app_name(process), process
 
 
 def _idle_minutes() -> float:
@@ -239,6 +259,7 @@ class ContextEngine:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._window_listeners: set[Callable[[], None]] = set()
+        self._busy_provider: Callable[[], bool] | None = None
         self._context = {
             "window_title": None, "window_category": None, "app_name": None,
             "app_process": None, "time_of_day": None,
@@ -360,11 +381,17 @@ class ContextEngine:
     def get_context(self) -> dict:
         with self._lock:
             result = deepcopy(self._context)
+            busy_provider = self._busy_provider
+        result["task_state"] = "BUSY" if busy_provider is not None and busy_provider() else "IDLE"
         from core.symbiosis_hub import get_symbiosis_hub
         hub = get_symbiosis_hub(start=False)
         if hub is not None:
             result["symbiosis"] = hub.get_context_summary()
         return result
+
+    def set_busy_provider(self, provider: Callable[[], bool] | None) -> None:
+        with self._lock:
+            self._busy_provider = provider
 
     def add_window_listener(self, listener: Callable[[], None]) -> None:
         with self._lock:

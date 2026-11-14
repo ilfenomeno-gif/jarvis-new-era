@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -72,6 +73,133 @@ def test_voice_and_hud_race_only_one_wins(keyed_gate):
     assert actions == ["executed"]
     assert hidden == [token]
     assert shown[0][0] == token
+
+
+def test_hud_answer_during_banner_setup_is_retained_while_tts_is_busy(monkeypatch):
+    shown = threading.Event()
+    release_banner = threading.Event()
+    speech_finished = threading.Event()
+    executed = threading.Event()
+    keys, replies = [], []
+    monkeypatch.setattr(confirm, "_pending", None)
+    monkeypatch.setattr(confirm, "_show_cb", None)
+    monkeypatch.setattr(confirm, "_hide_cb", None)
+    monkeypatch.setattr(confirm, "_log_cb", None)
+    monkeypatch.setattr(confirm, "_keyed_bind", False)
+
+    def show(key, _title, _detail):
+        keys.append(key)
+        shown.set()
+        assert release_banner.wait(2)
+
+    confirm.bind(show, lambda _key: None, keyed=True)
+    speech = threading.Thread(target=lambda: speech_finished.wait(2), daemon=True)
+    requester = threading.Thread(
+        target=lambda: replies.append(confirm.request("task", "Test", "", executed.set)),
+        daemon=True,
+    )
+    speech.start()
+    requester.start()
+    try:
+        assert shown.wait(1)
+        confirm.resolve(True, key=keys[0])
+        assert not executed.is_set()
+        release_banner.set()
+        requester.join(2)
+        assert executed.wait(1)
+        assert not speech_finished.is_set()
+        assert "[CONFIRMATION_PENDING]" in replies[0]
+    finally:
+        release_banner.set()
+        speech_finished.set()
+        speech.join(2)
+        requester.join(2)
+        confirm.resolve(False, key=keys[0] if keys else None)
+
+
+def test_hud_resolution_is_independent_of_active_speech_and_logs_safe_id(keyed_gate, caplog):
+    import ui
+
+    shown, _ = keyed_gate
+    done = threading.Event()
+    speech_finished = threading.Event()
+    speech = threading.Thread(target=lambda: speech_finished.wait(2), daemon=True)
+    speech.start()
+    try:
+        confirm.request("task", "Test", "", done.set)
+        token = shown[-1][0]
+        with caplog.at_level(logging.INFO, logger="core.confirm"):
+            ui.MainWindow._on_confirm_answered(
+                SimpleNamespace(_log=SimpleNamespace(append_log=pytest.fail)), token, True
+            )
+        assert done.wait(1)
+        assert not speech_finished.is_set()
+        assert "[CONFIRM] HUD authorize received" in caplog.text
+        assert "resolved: allow=True" in caplog.text
+        assert token not in caplog.text
+    finally:
+        speech_finished.set()
+        speech.join(2)
+
+
+def test_task_approval_is_audited_during_simulated_speech(keyed_gate, tmp_path):
+    import ui
+    from core.action_loader import ActionRecord, ActionRegistry
+    from core.audit_log import AuditLog
+    from core.task_runner import TaskRunner
+
+    shown, _ = keyed_gate
+    speech_finished, done = threading.Event(), threading.Event()
+    effects = []
+
+    def handler(parameters):
+        effects.append(parameters)
+        done.set()
+        return "done"
+
+    registry = ActionRegistry({
+        "test_write": ActionRecord(
+            name="test_write", handler=handler, valid=True, risk_class="write",
+        ),
+    }, lambda _message: None)
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    runner = TaskRunner(
+        registry, run_async=False, require_hud_approval=True, audit_log=audit,
+        context_provider=lambda: "test-active-window",
+    )
+    speech = threading.Thread(target=lambda: speech_finished.wait(2), daemon=True)
+    speech.start()
+    try:
+        runner.start("test", [{"tool": "test_write", "args": {"value": "example"}}])
+        assert "[CONFIRMATION_PENDING]" in runner.confirm()
+        ui.MainWindow._on_confirm_answered(
+            SimpleNamespace(_log=SimpleNamespace(append_log=pytest.fail)),
+            shown[-1][0], True,
+        )
+        assert done.wait(1)
+        assert not speech_finished.is_set()
+        assert effects == [{"value": "example"}]
+        assert [entry["decision"] for entry in audit.entries()] == [
+            "request", "approved", "execution_started", "executed",
+        ]
+    finally:
+        speech_finished.set()
+        speech.join(2)
+
+
+def test_pending_confirmation_expires_and_cannot_authorize_later(keyed_gate, monkeypatch):
+    shown, hidden = keyed_gate
+    cancelled, executed = threading.Event(), threading.Event()
+    monkeypatch.setattr(confirm, "TIMEOUT_SECONDS", 0.05)
+    confirm.request("task", "Test", "", executed.set, on_cancel=cancelled.set)
+    token = shown[-1][0]
+    assert cancelled.wait(1)
+    confirm.resolve(True, key=token)
+    assert not executed.is_set()
+    assert confirm.pending_title() == ""
+    assert hidden == [token]
+    assert "[CONFIRMATION_PENDING]" in confirm.request("next", "Next", "", lambda: None)
+    confirm.resolve(False, key=shown[-1][0])
 
 
 def test_stale_voice_and_non_process_request_fail_closed(keyed_gate):

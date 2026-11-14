@@ -10,7 +10,8 @@ TOOL = {
     "name": "task_runner_confirm",
     "description": (
         "Resumes a TaskRunner task paused on a write/destructive step. Call it only after the user "
-        "explicitly said yes; otherwise call task_runner_cancel."
+        "explicitly said yes; otherwise call task_runner_cancel. When HUD approval is enabled, "
+        "this requests a separate on-screen confirmation and does not approve the step itself."
     ),
     "risk_class": "read",
     "parameters": {"type": "OBJECT", "properties": {}, "required": []},

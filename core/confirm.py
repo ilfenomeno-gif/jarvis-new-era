@@ -38,6 +38,10 @@ from __future__ import annotations
 import threading
 import time
 import uuid
+import hashlib
+import json
+import logging
+import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Optional
@@ -45,7 +49,11 @@ from typing import Optional
 # A pending confirmation is abandoned after this long. Chosen to outlast a
 # normal "hang on, let me look at the screen" pause without leaving a live
 # shutdown button sitting on the HUD for the rest of the day.
-TIMEOUT_SECONDS = 90.0
+TIMEOUT_SECONDS = 60.0
+HUD_TITLE_LIMIT = 120
+HUD_DETAIL_LIMIT = 300
+_LOG = logging.getLogger(__name__)
+_CONTEXT_SALT = secrets.token_bytes(32)
 
 
 @dataclass
@@ -56,9 +64,13 @@ class _Pending:
     run:     Callable[[], str]
     at:      float
     on_cancel: Callable[[], None] | None = None
+    on_decision: Callable[[str], None] | None = None
     process_voice: bool = False
     ready: bool = False
     token: str = ""
+    early_answer: bool | None = None
+    timer: threading.Timer | None = None
+    expired: bool = False
 
 
 _pending: Optional[_Pending] = None
@@ -87,6 +99,23 @@ def keyed_interface_active() -> bool:
         return _keyed_bind and _show_cb is not None and _hide_cb is not None
 
 
+def active_context_hash() -> str | None:
+    """Return a process-local fingerprint of the active window, never its title."""
+    from core.context_awareness import current_context
+
+    context = current_context()
+    if not isinstance(context, dict):
+        return None
+    identity = {
+        key: context.get(key)
+        for key in ("window_title", "window_category", "app_name", "app_process")
+    }
+    if not any(value for value in identity.values()):
+        return None
+    encoded = json.dumps(identity, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(_CONTEXT_SALT + encoded).hexdigest()
+
+
 def is_current(token: str) -> bool:
     with _lock:
         return _keyed_bind and _pending is not None and _pending.token == token
@@ -107,7 +136,9 @@ def request(
     run: Callable[[], str],
     *,
     on_cancel: Callable[[], None] | None = None,
+    on_decision: Callable[[str], None] | None = None,
     process_voice: bool = False,
+    require_keyed: bool = False,
 ) -> str:
     """Park an irreversible action behind the on-screen gate.
 
@@ -116,19 +147,20 @@ def request(
     rather than reading an English string verbatim."""
     global _pending
 
-    if _show_cb is None:
-        # No interface bound (headless, or a very early call). Refuse rather
-        # than silently performing something irreversible.
-        return (f"I cannot confirm '{title}' right now because the interface is "
-                f"not available, so I have not done it.")
-
     with _lock:
+        if _show_cb is None or (require_keyed and not _keyed_bind):
+            return (f"I cannot confirm '{title}' right now because the interface is "
+                    f"not available, so I have not done it.")
         if _pending is not None:
             return "Another confirmation is already pending; nothing was done."
         _pending = _Pending(key=key, title=title, detail=detail,
                             run=run, at=time.monotonic(), on_cancel=on_cancel,
+                            on_decision=on_decision,
                             process_voice=process_voice, token=uuid.uuid4().hex)
         p = _pending
+        p.timer = threading.Timer(TIMEOUT_SECONDS, _expire_pending, args=(p,))
+        p.timer.daemon = True
+        p.timer.start()
 
     try:
         if _keyed_bind:
@@ -139,11 +171,28 @@ def request(
         with _lock:
             if _pending is p:
                 _pending = None
+                p.timer.cancel()
         return f"Could not ask for confirmation: {e}. Nothing was done."
 
+    early_answer = None
     with _lock:
         if _pending is p:
             p.ready = True
+            early_answer = p.early_answer
+            if early_answer is not None:
+                _hide_locked(p)
+                _pending = None
+                p.timer.cancel()
+    if p.expired:
+        return "Confirmation expired before the interface was ready; nothing was done."
+    if early_answer is not None:
+        _finish_resolution(p, early_answer)
+        if early_answer:
+            return (
+                "[CONFIRMATION_PENDING] The user already approved this request on the HUD; "
+                "the action is running. Do not claim it succeeded until the result is reported."
+            )
+        return "[CONFIRMATION_PENDING] The user cancelled this request on the HUD; nothing was done."
     _log(f"SYS: Awaiting confirmation — {title}")
     if process_voice and _keyed_bind:
         return (
@@ -200,6 +249,8 @@ def resolve_process_voice(key: str, accepted: bool, captured_at: float) -> bool:
             return False
         _hide_locked(p)
         _pending = None
+        if p.timer is not None:
+            p.timer.cancel()
     _finish_resolution(p, accepted)
     return True
 
@@ -212,16 +263,47 @@ def resolve(accepted: bool, key: str | None = None) -> None:
     freeze the interface on its way out."""
     global _pending
 
+    if not isinstance(accepted, bool):
+        return
     with _lock:
         p = _pending
-        if p is None or not p.ready or (
+        if p is None or (
             _keyed_bind and (not isinstance(key, str) or key != p.token)
         ):
             return
-        _hide_locked(p)
-        _pending = None
+        if not p.ready:
+            if p.early_answer is not None:
+                return
+            p.early_answer = accepted
+            deferred = True
+        else:
+            _hide_locked(p)
+            _pending = None
+            if p.timer is not None:
+                p.timer.cancel()
+            deferred = False
+    _LOG.info("[CONFIRM] HUD %s received (id=%s)",
+              "authorize" if accepted else "cancel", _request_id(p))
+    if not deferred:
+        _finish_resolution(p, accepted)
 
-    _finish_resolution(p, accepted)
+
+def _request_id(p: _Pending) -> str:
+    return hashlib.sha256(p.token.encode("ascii")).hexdigest()[:12]
+
+
+def _expire_pending(p: _Pending) -> None:
+    global _pending
+    with _lock:
+        if _pending is not p:
+            return
+        _pending = None
+        p.expired = True
+        _hide_locked(p)
+    _log(f"SYS: Confirmation expired — {p.title}")
+    _LOG.info("[CONFIRM] Request %s expired", _request_id(p))
+    _notify_decision(p, "expired")
+    _notify_cancel(p)
 
 
 def _hide_locked(p: _Pending) -> None:
@@ -241,11 +323,18 @@ def _finish_resolution(p: Optional[_Pending], accepted: bool) -> None:
 
     if time.monotonic() - p.at > TIMEOUT_SECONDS:
         _log(f"SYS: Confirmation expired — {p.title}")
+        _notify_decision(p, "expired")
         _notify_cancel(p)
         return
 
+    _LOG.info("[CONFIRM] Request %s resolved: allow=%s", _request_id(p), accepted)
     if not accepted:
         _log(f"SYS: Cancelled — {p.title}")
+        _notify_decision(p, "denied")
+        _notify_cancel(p)
+        return
+
+    if not _notify_decision(p, "approved"):
         _notify_cancel(p)
         return
 
@@ -260,6 +349,18 @@ def _finish_resolution(p: Optional[_Pending], accepted: bool) -> None:
                      name=f"confirm-{p.key}").start()
 
 
+def _notify_decision(pending: _Pending, decision: str) -> bool:
+    if pending.on_decision is None:
+        return True
+    try:
+        pending.on_decision(decision)
+    except (OSError, ValueError) as exc:
+        _LOG.error("[F1] Confirmation audit failed: %s", type(exc).__name__)
+        _log("ERR: Confirmation audit failed; action cancelled.")
+        return False
+    return True
+
+
 def _notify_cancel(pending: _Pending) -> None:
     if pending.on_cancel is None:
         return
@@ -267,6 +368,33 @@ def _notify_cancel(pending: _Pending) -> None:
         pending.on_cancel()
     except Exception as exc:
         _log(f"ERR: Confirmation cancellation callback failed — {exc}")
+
+
+def request_keyed(
+    key: str,
+    title: str,
+    detail: str,
+    run: Callable[[], str],
+    *,
+    on_cancel: Callable[[], None] | None = None,
+    on_decision: Callable[[str], None] | None = None,
+    process_voice: bool = False,
+) -> str:
+    """Request a keyed HUD approval, rejecting content the banner cannot show."""
+    if not isinstance(title, str) or len(title) > HUD_TITLE_LIMIT:
+        return "Confirmation title exceeds the HUD limit; nothing was done."
+    if not isinstance(detail, str) or len(detail) > HUD_DETAIL_LIMIT:
+        return "Confirmation detail exceeds the HUD limit; nothing was done."
+    return request(
+        key,
+        title,
+        detail,
+        run,
+        on_cancel=on_cancel,
+        on_decision=on_decision,
+        process_voice=process_voice,
+        require_keyed=True,
+    )
 
 
 def pending_title() -> str:

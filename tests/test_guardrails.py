@@ -123,6 +123,35 @@ def test_magnifier_is_allowed_only_for_internal_startup():
         validate_command(["magnify.exe"])
 
 
+def test_only_isolated_internal_docker_commands_are_allowed():
+    name = "jarvis-sandbox-" + "a" * 32
+    create = [
+        "docker", "create", "--name", name, "--pull=never", "--network=none",
+        "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "--pids-limit=32", "--memory=256m", "--cpus=0.5",
+        "--user=65534:65534", "--tmpfs=/tmp:rw,noexec,nosuid,size=16m",
+        "-i", "python:3.11-slim", "python", "-I", "-",
+    ]
+    for command in (create, ["docker", "start", "-a", "-i", name],
+                    ["docker", "rm", "-f", name]):
+        validate_command(command, internal=True)
+        with pytest.raises(PermissionError, match="restricted"):
+            validate_command(command)
+    unsafe = [
+        ["docker", "run", "--privileged", "-v", "C:\\:C:\\host", "image"],
+        ["docker", "rm", "-f", "other-container"],
+        ["docker", "start", "-a", "-i", "other-container"],
+        [*create[:5], "--network=host", *create[6:]],
+        [*create[:-4], "python:3.11-slim", "sh", "-c", "whoami"],
+        '"C:\\Program Files\\Docker\\docker.exe" run --privileged image',
+    ]
+    for command in unsafe:
+        with pytest.raises(PermissionError, match="restricted"):
+            validate_command(command, internal=True)
+    with pytest.raises(PermissionError, match="shell execution"):
+        validate_command(create, internal=True, shell=True)
+
+
 def test_guarded_popen_starts_internal_chrome(monkeypatch, tmp_path):
     import subprocess
 

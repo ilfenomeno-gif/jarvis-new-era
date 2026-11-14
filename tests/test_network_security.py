@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import builtins
 import importlib.util
+import logging
 import socket
 import subprocess
 import sys
@@ -44,6 +45,72 @@ def _connection(status: str, ip: str, port: int = 443, pid: int | None = 17):
         raddr=("203.0.113.7", 443),
         pid=pid,
     )
+
+
+def test_non_admin_skips_elevated_netsh_once_but_keeps_wifi(monkeypatch, caplog):
+    monkeypatch.setattr(network_security_core, "_admin_checked", False)
+    monkeypatch.setattr(network_security_core, "_admin_available", None)
+    monkeypatch.setattr(network_security_core.ctypes, "windll", SimpleNamespace(
+        shell32=SimpleNamespace(IsUserAnAdmin=lambda: 0),
+    ))
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda args, **kwargs: (
+        calls.append(args) or SimpleNamespace(stdout="ok", returncode=0)
+    ))
+    with caplog.at_level(25):
+        assert network_security_core._run_netsh("advfirewall", "show", "allprofiles") == ""
+        assert network_security_core._run_netsh("interface", "ipv4", "show", "neighbors") == ""
+        assert network_security_core._run_netsh("interface", "ip", "show", "neighbors") == ""
+        assert network_security_core._run_netsh("wlan", "show", "interfaces") == "ok"
+    assert calls == [["netsh", "wlan", "show", "interfaces"]]
+    assert sum("disabilitati (non admin)" in record.message for record in caplog.records) == 1
+
+
+def test_permission_denied_disables_only_the_affected_command(monkeypatch, caplog):
+    monkeypatch.setattr(network_security_core, "_denied_commands", set())
+    calls = []
+    def run(args, **kwargs):
+        calls.append(args)
+        if args[0] == "ipconfig":
+            raise PermissionError("private")
+        return SimpleNamespace(stdout="ok", returncode=0)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert network_security_core._run_command(["ipconfig", "/all"], "ipconfig") == ""
+    assert network_security_core._run_command(["ipconfig", "/all"], "ipconfig") == ""
+    assert network_security_core._run_command(["other"], "other") == "ok"
+    assert calls == [["ipconfig", "/all"], ["other"]]
+    assert len(caplog.records) == 1
+    assert "private" not in caplog.text
+
+
+@pytest.mark.parametrize(("admin", "expected"), [(1, "ok"), (0, "")])
+def test_elevated_command_checks_windows_privileges(monkeypatch, admin, expected):
+    monkeypatch.setattr(network_security_core, "_admin_checked", False)
+    monkeypatch.setattr(network_security_core, "_admin_available", None)
+    monkeypatch.setattr(network_security_core.ctypes, "windll", SimpleNamespace(
+        shell32=SimpleNamespace(IsUserAnAdmin=lambda: admin),
+    ))
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda args, **kwargs: (
+        calls.append(args) or SimpleNamespace(stdout="ok", returncode=0)
+    ))
+    assert network_security_core._run_netsh("advfirewall", "show", "allprofiles") == expected
+    assert len(calls) == admin
+
+
+def test_privilege_check_failure_is_reported_and_elevated_command_skipped(monkeypatch, caplog):
+    monkeypatch.setattr(network_security_core, "_admin_checked", False)
+    monkeypatch.setattr(network_security_core, "_admin_available", None)
+    def fail():
+        raise OSError("private")
+    monkeypatch.setattr(network_security_core.ctypes, "windll", SimpleNamespace(
+        shell32=SimpleNamespace(IsUserAnAdmin=fail),
+    ))
+    monkeypatch.setattr(subprocess, "run", lambda *_args, **_kwargs: pytest.fail("elevated command executed"))
+    assert network_security_core._run_netsh("advfirewall", "show", "allprofiles") == ""
+    assert network_security_core._run_netsh("advfirewall", "show", "allprofiles") == ""
+    assert len(caplog.records) == 1
+    assert "Verifica privilegi" in caplog.text and "private" not in caplog.text
 
 
 def test_wifi_parser_returns_metadata_but_discards_ssid():
@@ -499,8 +566,134 @@ def test_local_subprocess_helpers_cover_command_failure_paths(monkeypatch, caplo
         "run",
         lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stdout="safe output"),
     )
-    assert network_security_core._run_netsh("wlan") == "safe output"
+    assert network_security_core._run_netsh("wlan", "show") == "safe output"
     assert network_security_core._run_command(["ipconfig"], "query") == "safe output"
+
+
+def test_netsh_status_one_backs_off_per_command_and_recovers(monkeypatch, caplog):
+    module = network_security_core
+    clock = [1000.0]
+    calls = []
+    responses = [1, 0]
+    monkeypatch.setattr(module, "_netsh_retry_after", {})
+    monkeypatch.setattr(module, "_netsh_command_locks", {})
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module, "_elevated_commands_available", lambda: True)
+    throttler = module.LogThrottler()
+    monkeypatch.setattr(throttler, "_last", {})
+    monkeypatch.setattr(throttler, "_counts", {})
+
+    def run(command, **_kwargs):
+        calls.append(tuple(command))
+        code = responses.pop(0)
+        return SimpleNamespace(returncode=code, stdout="Name : Wi-Fi" if not code else "")
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+    with caplog.at_level(logging.WARNING):
+        first = module.local_wifi_details()
+        second = module.local_wifi_details()
+        assert first["status"] == second["status"] == "unavailable"
+        assert first["reason"] == second["reason"] == "no_interface"
+        assert len(calls) == 1
+        assert throttler.get_count("network_cmd_fail") == 1
+        assert caplog.text.count("fallito (status 1)") == 1
+        clock[0] += 300
+        recovered = module.local_wifi_details()
+    assert recovered["status"] == "available"
+    assert "reason" not in recovered
+    assert len(calls) == 2
+
+
+def test_netsh_failure_is_scoped_to_the_failing_command(monkeypatch):
+    module = network_security_core
+    monkeypatch.setattr(module, "_netsh_retry_after", {})
+    monkeypatch.setattr(module, "_netsh_command_locks", {})
+    monkeypatch.setattr(module, "_elevated_commands_available", lambda: True)
+    calls = []
+
+    def run(command, **_kwargs):
+        calls.append(tuple(command))
+        code = 1 if command[1] == "advfirewall" else 0
+        return SimpleNamespace(returncode=code, stdout="ok")
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+    assert module._run_netsh("advfirewall", "show", "allprofiles") == ""
+    assert module._run_netsh("advfirewall", "show", "allprofiles") == ""
+    assert module._run_netsh("wlan", "show", "interfaces") == "ok"
+    assert len(calls) == 2
+    assert not module._wifi_command_unavailable()
+
+
+def test_netsh_permission_denied_is_not_retried_and_noticed_once(monkeypatch, caplog):
+    module = network_security_core
+    monkeypatch.setattr(module, "_denied_commands", set())
+    calls = []
+
+    def run(command, **_kwargs):
+        calls.append(command)
+        raise PermissionError("private")
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+    with caplog.at_level(25):
+        assert module._run_netsh("wlan", "show", "interfaces") == ""
+        assert module._run_netsh("wlan", "show", "interfaces") == ""
+    assert len(calls) == 1
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == 25
+    assert "private" not in caplog.text
+
+
+def test_other_netsh_status_is_throttled_without_disabling_command(monkeypatch, caplog):
+    module = network_security_core
+    monkeypatch.setattr(module, "_netsh_retry_after", {})
+    throttler = module.LogThrottler()
+    monkeypatch.setattr(throttler, "_last", {})
+    monkeypatch.setattr(throttler, "_counts", {})
+    calls = []
+
+    def run(command, **_kwargs):
+        calls.append(command)
+        return SimpleNamespace(returncode=2, stdout="")
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+    with caplog.at_level(logging.WARNING):
+        assert module._run_netsh("wlan", "show", "interfaces") == ""
+        assert module._run_netsh("wlan", "show", "interfaces") == ""
+    assert len(calls) == 2
+    assert caplog.text.count("fallito (status 2)") == 1
+    assert throttler.get_count("network_cmd_fail") == 1
+    assert not module._wifi_command_unavailable()
+
+
+def test_concurrent_netsh_failures_issue_one_command(monkeypatch):
+    module = network_security_core
+    monkeypatch.setattr(module, "_netsh_retry_after", {})
+    monkeypatch.setattr(module, "_netsh_command_locks", {})
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def run(command, **_kwargs):
+        calls.append(command)
+        entered.set()
+        assert release.wait(2)
+        return SimpleNamespace(returncode=1, stdout="")
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+    workers = [
+        threading.Thread(target=module._run_netsh, args=("wlan", "show", "interfaces"))
+        for _ in range(4)
+    ]
+    try:
+        for worker in workers:
+            worker.start()
+        assert entered.wait(1)
+    finally:
+        release.set()
+        for worker in workers:
+            worker.join(timeout=3)
+    assert all(not worker.is_alive() for worker in workers)
+    assert len(calls) == 1
 
 
 def test_collect_network_snapshot_summarizes_psutil_and_netsh_without_data_leaks(

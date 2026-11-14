@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 from core.personality_engine import PersonalityEngine
 
@@ -12,12 +12,14 @@ _LOG = logging.getLogger(__name__)
 
 class LivePersonality:
     def __init__(self, context_engine, session, initial_prompt: str, *,
-                 report: Callable[[str], None], interval: float = 300.0):
+                 report: Callable[[str], None], interval: float = 300.0,
+                 send: Callable[..., Awaitable[bool]] | None = None):
         self._context_engine = context_engine
         self._session = session
         self._applied = initial_prompt
         self._report = report
         self._interval = interval
+        self._send = send
         self._wake = asyncio.Event()
         self._pending_nudge: str | None = None
 
@@ -41,10 +43,15 @@ class LivePersonality:
             self._pending_nudge = None
             return False
         try:
-            await self._session.send_client_content(
-                turns={"role": "user", "parts": [{"text": instruction}]},
-                turn_complete=False,
-            )
+            payload = {
+                "turns": {"role": "user", "parts": [{"text": instruction}]},
+                "turn_complete": False,
+            }
+            if self._send is None:
+                await self._session.send_client_content(**payload)
+            elif not await self._send(**payload):
+                self._report("ERR: Sessione Live chiusa; personalità non aggiornata.")
+                return False
         except Exception as exc:
             _LOG.warning("Live personality update failed: %s", exc, exc_info=True)
             self._report(f"ERR: Aggiornamento personalità Live non riuscito: {type(exc).__name__}: {exc}")

@@ -4,6 +4,8 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from agents.computer_agent import ComputerAgent
 from core.action_loader import discover_actions
 from core.browser_automation import BrowserAutomation, MockBrowser
@@ -20,6 +22,79 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def _registry():
     return discover_actions(ROOT / "actions", logger=lambda _message: None)
+
+
+def test_cancelled_tool_stays_busy_until_action_thread_finishes(monkeypatch):
+    import main
+
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    def run_action(*_args, **_kwargs):
+        started.set()
+        try:
+            assert release.wait(5)
+            return "done"
+        finally:
+            finished.set()
+
+    live = main.JarvisLive.__new__(main.JarvisLive)
+    live.ui = SimpleNamespace(muted=False, set_state=lambda _: None, write_log=lambda _: None)
+    live._asst_name = "JARVIS"
+    live._brain_router = SimpleNamespace(backend="local")
+    live._last_user_text = ""
+    live._action_registry = SimpleNamespace(has=lambda _: True, run=run_action)
+    live._harness_approval_decision = lambda *_: None
+    live._task_idle_event = threading.Event()
+    live._task_idle_event.set()
+    monkeypatch.setattr(main, "require_policy_file", lambda: None)
+    monkeypatch.setattr(main, "route_tool", lambda *_: None)
+
+    async def run():
+        task = asyncio.create_task(live._execute_tool(
+            SimpleNamespace(id="1", name="multi_agent_coder", args={})
+        ))
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert main.JarvisLive._proactive_busy(live)
+        finally:
+            release.set()
+            assert await asyncio.to_thread(finished.wait, 2)
+        for _ in range(100):
+            if not main.JarvisLive._proactive_busy(live):
+                break
+            await asyncio.sleep(0.01)
+        assert not main.JarvisLive._proactive_busy(live)
+    asyncio.run(run())
+
+
+def test_background_terminal_stays_busy_until_command_finishes():
+    import main
+
+    started, release = threading.Event(), threading.Event()
+    def run_action(*_args, **_kwargs):
+        started.set()
+        assert release.wait(5)
+        return {"stdout": "", "stderr": "", "returncode": 0}
+    live = main.JarvisLive.__new__(main.JarvisLive)
+    live.ui = SimpleNamespace(write_log=lambda _: None)
+    live._hud = SimpleNamespace(push_chat=lambda *_: None)
+    live._asst_name = "JARVIS"
+    live._action_registry = SimpleNamespace(run=run_action)
+    live._task_idle_event = threading.Event()
+    live._task_idle_event.set()
+    live._start_terminal_background({"command": "echo hello"})
+    try:
+        assert started.wait(2)
+        assert main.JarvisLive._proactive_busy(live)
+    finally:
+        release.set()
+    for _ in range(100):
+        if not main.JarvisLive._proactive_busy(live):
+            break
+        threading.Event().wait(0.01)
+    assert not main.JarvisLive._proactive_busy(live)
 
 
 def test_new_action_modules_are_registered_and_routed_for_requests():

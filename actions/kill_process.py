@@ -22,6 +22,7 @@ TOOL = {
         "cannot bypass it. Protected and stale process references are refused."
     ),
     "risk_class": "destructive",
+    "confirmation_managed": True,
     "parameters": {
         "type": "OBJECT",
         "properties": {

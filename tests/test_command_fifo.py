@@ -12,11 +12,198 @@ import numpy as np
 
 from core.echo import EchoGuard, FullDuplexAudioGate
 from main import JarvisLive
+import pytest
 
 
 def _tone(sample_count, sample_rate, frequency, amplitude):
     time_axis = np.arange(sample_count, dtype=np.float32) / sample_rate
     return (amplitude * np.sin(2 * np.pi * frequency * time_axis)).astype(np.int16)
+
+
+@pytest.mark.parametrize("failure", [
+    asyncio.CancelledError(),
+    BaseExceptionGroup("cancelled", [asyncio.CancelledError()]),
+])
+def test_fifo_releases_after_cancellation_or_base_exception_group(failure):
+    live = object.__new__(JarvisLive)
+    live._command_fifo = queue.Queue()
+    live._command_idle_event = threading.Event()
+    live._command_idle_event.set()
+    messages = []
+    completed = threading.Event()
+    live.ui = SimpleNamespace(write_log=messages.append)
+    live._hud = SimpleNamespace(push_chat=lambda _role, message: messages.append(message))
+
+    def process(text, **_kwargs):
+        if text == "broken":
+            live._command_idle_event.clear()
+            raise failure
+        completed.set()
+
+    live._process_text_command = process
+    worker = threading.Thread(target=live._run_command_queue, daemon=True)
+    worker.start()
+    live._command_fifo.put(("broken", True))
+    live._command_fifo.put(("next", True))
+    try:
+        assert completed.wait(2)
+        assert any("Comando non riuscito" in message for message in messages)
+    finally:
+        live._command_fifo.put(None)
+        worker.join(timeout=3)
+    assert not worker.is_alive()
+
+
+def test_fifo_propagates_worker_cancellation_after_releasing():
+    live = object.__new__(JarvisLive)
+    live._command_fifo = queue.Queue()
+    live._command_fifo.put(("cancelled", True))
+    idle = []
+    live._set_task_idle = idle.append
+
+    def cancelled(*_args):
+        raise asyncio.CancelledError()
+
+    live._wait_for_command_idle = cancelled
+    with pytest.raises(asyncio.CancelledError):
+        live._run_command_queue()
+    assert idle == [True]
+    assert live._command_fifo.unfinished_tasks == 0
+
+
+def test_fifo_reports_idle_release_failure_and_completes_bookkeeping(caplog):
+    live = object.__new__(JarvisLive)
+    live._command_fifo = queue.Queue()
+    live._command_fifo.put(("ok", True))
+    live._command_fifo.put(None)
+    live._command_idle_event = threading.Event()
+    live._command_idle_event.set()
+    live._command_worker_active = threading.Event()
+    live._process_text_command = lambda *_args, **_kwargs: None
+
+    def fail(_idle):
+        raise RuntimeError("idle release failed")
+
+    live._set_task_idle = fail
+    live._run_command_queue()
+    assert "[QUEUE] Errore nel rilascio della coda" in caplog.text
+    assert live._command_fifo.unfinished_tasks == 0
+    assert not live._command_worker_active.is_set()
+
+
+def test_queue_watchdog_restarts_after_waiting_for_previous_request(monkeypatch, caplog):
+    import main
+
+    monkeypatch.setattr(main, "_QUEUE_WATCHDOG_SECONDS", 0.5)
+    monkeypatch.setattr(main, "_COMMAND_IDLE_TIMEOUT_SECONDS", 1.0)
+    live = object.__new__(JarvisLive)
+    live._command_fifo = queue.Queue()
+    live._command_idle_event = threading.Event()
+    live._set_task_idle = lambda idle: (
+        live._command_idle_event.set() if idle else live._command_idle_event.clear()
+    )
+    live.ui = SimpleNamespace(write_log=lambda _message: None)
+    live._hud = SimpleNamespace(push_chat=lambda *_args: None)
+    started, completed = threading.Event(), threading.Event()
+
+    def process(*_args, **_kwargs):
+        started.set()
+        time.sleep(0.3)
+        if not live._command_abort_event.is_set():
+            completed.set()
+
+    live._process_text_command = process
+    worker = threading.Thread(target=live._run_command_queue, daemon=True)
+    worker.start()
+    live._command_fifo.put(("command", True))
+    try:
+        time.sleep(0.3)
+        live._command_idle_event.set()
+        assert started.wait(1)
+        assert completed.wait(1)
+        assert "[QUEUE] Watchdog: task appeso" not in caplog.text
+    finally:
+        live._command_fifo.put(None)
+        worker.join(timeout=2)
+    assert not worker.is_alive()
+
+
+def test_watchdog_does_not_release_while_waiting_for_previous_turn(monkeypatch):
+    import main
+
+    monkeypatch.setattr(main, "_QUEUE_WATCHDOG_SECONDS", 0.05)
+    monkeypatch.setattr(main, "_COMMAND_IDLE_TIMEOUT_SECONDS", 1.0)
+    live = object.__new__(JarvisLive)
+    live._command_fifo = queue.Queue()
+    live._command_idle_event = threading.Event()
+    events = []
+    skipped = threading.Event()
+    processed = threading.Event()
+    live._set_task_idle = lambda idle: events.append(("idle", idle))
+    live._cancel_screen_analysis = lambda: events.append(("cancel",))
+    live._process_text_command = lambda *_args, **_kwargs: processed.set()
+    live._queue_log = lambda phase, detail="": (
+        skipped.set() if phase == "Watchdog: worker idle" else None
+    )
+    live.ui = SimpleNamespace(write_log=lambda message: events.append(("ui", message)))
+    live._hud = SimpleNamespace(push_chat=lambda *_args: None)
+    worker = threading.Thread(target=live._run_command_queue, daemon=True)
+    worker.start()
+    live._command_fifo.put(("command", True))
+    try:
+        assert skipped.wait(1)
+        assert not getattr(live, "_is_processing", False)
+        assert events == []
+        live._command_idle_event.set()
+        assert processed.wait(1)
+    finally:
+        live._command_fifo.put(None)
+        worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert not live._is_processing
+
+
+def test_late_watchdog_callback_cannot_interrupt_idle_worker(monkeypatch, caplog):
+    import main
+
+    timers = []
+
+    class Timer:
+        def __init__(self, _delay, callback, args):
+            self.callback, self.args = callback, args
+            timers.append(self)
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            pass
+
+    monkeypatch.setattr(main.threading, "Timer", Timer)
+    live = object.__new__(JarvisLive)
+    live._command_fifo = queue.Queue()
+    live._command_idle_event = threading.Event()
+    live._command_idle_event.set()
+    done = threading.Event()
+    live._process_text_command = lambda *_args, **_kwargs: done.set()
+    live._set_task_idle = lambda _idle: None
+    live._cancel_screen_analysis = lambda: pytest.fail("idle worker must not be cancelled")
+    worker = threading.Thread(target=live._run_command_queue, daemon=True)
+    worker.start()
+    live._command_fifo.put(("command", True))
+    try:
+        assert done.wait(1)
+        live._command_fifo.join()
+        assert not live._is_processing
+        assert worker.is_alive()
+        for timer in timers:
+            timer.callback(*timer.args)
+        assert not live._command_abort_event.is_set()
+        assert "task appeso" not in caplog.text
+    finally:
+        live._command_fifo.put(None)
+        worker.join(timeout=2)
+    assert not worker.is_alive()
 
 
 def test_confirmed_terminal_runs_in_background_while_fifo_opens_notepad(monkeypatch, tmp_path):
@@ -241,7 +428,7 @@ def test_command_fifo_releases_idle_gate_after_timeout(monkeypatch):
     assert live._command_fifo.unfinished_tasks == 0
 
 
-def test_command_fifo_advances_when_handler_stalls(monkeypatch):
+def test_command_fifo_advances_when_handler_stalls(monkeypatch, caplog):
     import main
 
     live = object.__new__(JarvisLive)
@@ -294,6 +481,7 @@ def test_command_fifo_advances_when_handler_stalls(monkeypatch):
         "ERR: Timeout: la richiesta ha superato 0.05 secondi. "
         "Riprendo la coda."
     ]
+    assert "[QUEUE] Watchdog: task appeso da 0.05s, forzo il rilascio" in caplog.text
     assert live._command_fifo.unfinished_tasks == 0
     release_stalled_handler.set()
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 _SENSITIVE_MARKERS = ("token", "secret", "password", "authorization", "api_key", "apikey")
@@ -37,6 +38,30 @@ class AuditLog:
             "outcome": outcome,
             "arguments": _redact(arguments or {}),
             "detail": detail,
+        }
+        with self._lock:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            with self._path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        return entry
+
+    def record_confirmation(
+        self, *, task_id: str, step_id: str, action: str,
+        decision: str, context_hash: str,
+    ) -> dict:
+        if decision not in {
+            "request", "approved", "denied", "expired", "unavailable",
+            "rejected", "context_changed", "execution_started", "executed",
+            "execution_failed",
+        }:
+            raise ValueError("Invalid confirmation decision")
+        entry = {
+            "task_id": task_id,
+            "step_id": step_id,
+            "action": action,
+            "decision": decision,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "context_hash": context_hash,
         }
         with self._lock:
             self._path.parent.mkdir(parents=True, exist_ok=True)

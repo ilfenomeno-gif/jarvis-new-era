@@ -111,6 +111,176 @@ def test_rejected_dispatch_does_not_consume_cooldown():
     assert engine.tick().kind == "idle"
 
 
+def test_busy_does_not_read_context_or_evaluate_triggers(monkeypatch, capsys):
+    engine, context, _, emitted = build()
+    busy = [True]
+    engine._is_busy = lambda: busy[0]
+    original = context.get_context
+    monkeypatch.setattr(context, "get_context", lambda: pytest.fail("context read during task"))
+    monkeypatch.setattr(engine, "_hardware_candidates", lambda *_: pytest.fail("trigger evaluated during task"))
+    assert engine.tick() is None
+    assert not emitted and not engine._queued and not capsys.readouterr().out
+    monkeypatch.setattr(context, "get_context", original)
+    monkeypatch.undo()
+    busy[0] = False
+    assert engine.tick().kind == "idle"
+
+
+def test_busy_context_skips_trigger_even_without_busy_callback(monkeypatch):
+    engine, context, _, emitted = build()
+    context.value["task_state"] = "BUSY"
+    monkeypatch.setattr(engine, "_hardware_candidates", lambda *_: pytest.fail("trigger evaluated during task"))
+    assert engine.tick() is None
+    assert not emitted
+
+
+def test_busy_begins_during_context_read(monkeypatch):
+    engine, context, _, emitted = build()
+    busy = [False]
+    engine._is_busy = lambda: busy[0]
+    def read_context():
+        busy[0] = True
+        return context.value
+    monkeypatch.setattr(context, "get_context", read_context)
+    monkeypatch.setattr(engine, "_hardware_candidates", lambda *_: pytest.fail("trigger evaluated during task"))
+    assert engine.tick() is None
+    assert not emitted
+
+
+def test_active_tool_keeps_busy_after_task_event_is_set():
+    from main import JarvisLive
+
+    async def run():
+        live = object.__new__(JarvisLive)
+        live._task_idle_event = threading.Event()
+        live._task_idle_event.set()
+        started = asyncio.Event()
+        finish = asyncio.Event()
+        async def execute(_call, *, user_confirmed=False):
+            started.set()
+            await finish.wait()
+            return "done"
+        live._execute_tool_impl = execute
+        task = asyncio.create_task(live._execute_tool(None))
+        await started.wait()
+        assert JarvisLive._proactive_busy(live)
+        finish.set()
+        assert await task == "done"
+        assert not JarvisLive._proactive_busy(live)
+    asyncio.run(run())
+
+
+def test_event_that_becomes_busy_before_delivery_is_requeued():
+    from main import JarvisLive
+
+    engine, context, _, _ = build()
+    event = engine.tick()
+    sent = []
+
+    class Session:
+        async def send_client_content(self, **kwargs):
+            sent.append(kwargs)
+
+    live = SimpleNamespace(
+        _proactive=engine, _speaking_lock=threading.Lock(), _is_speaking=False,
+        session=Session(), _session_ready_event=threading.Event(),
+        _task_idle_event=threading.Event(), ui=SimpleNamespace(muted=False, write_log=lambda _: None),
+        _last_user_speech=-1000000, _set_task_idle=lambda _: None,
+    )
+    live._session_ready_event.set()
+    asyncio.run(JarvisLive._deliver_proactive_event(live, event))
+    assert not sent
+    context.value["idle_minutes"] = 0
+    live._task_idle_event.set()
+    queued = engine.tick()
+    assert queued == event
+    asyncio.run(JarvisLive._deliver_proactive_event(live, queued))
+    assert len(sent) == 1
+
+
+def test_ui_only_alert_is_also_deferred_while_busy():
+    from main import JarvisLive
+
+    engine, context, _, _ = build()
+    event = engine.tick()
+    shown = []
+    idle = threading.Event()
+    live = SimpleNamespace(
+        _proactive=engine, _task_idle_event=idle,
+        _ambient=SimpleNamespace(channel=lambda _: ("FOCUS", "UI_ONLY")),
+        _hud=SimpleNamespace(push_chat=lambda *args: shown.append(args)),
+        ui=SimpleNamespace(write_log=lambda _: None),
+    )
+    asyncio.run(JarvisLive._deliver_proactive_event(live, event))
+    assert not shown
+    context.value["idle_minutes"] = 0
+    idle.set()
+    queued = engine.tick()
+    asyncio.run(JarvisLive._deliver_proactive_event(live, queued))
+    assert shown == [("assistant", event.detail)]
+
+
+def test_busy_during_presence_classification_defers_without_logging(capsys):
+    from main import JarvisLive
+
+    engine, _, _, _ = build()
+    event = engine.tick()
+    idle = threading.Event()
+    idle.set()
+    def channel(_confidence):
+        idle.clear()
+        return "BUSY", "SKIP"
+    live = SimpleNamespace(
+        _proactive=engine, _task_idle_event=idle,
+        _ambient=SimpleNamespace(channel=channel),
+    )
+    asyncio.run(JarvisLive._deliver_proactive_event(live, event))
+    assert not capsys.readouterr().out
+    assert engine._queued[event.key] == event
+
+
+def test_system_monitor_queues_alert_until_command_finishes(monkeypatch):
+    import collections
+
+    from main import JarvisLive
+
+    async def run():
+        idle = threading.Event()
+        sent = []
+        readings = iter(["[SYSTEM_ALERT] GPU load is at 100%.", None])
+        live = SimpleNamespace(
+            _system_monitor_pending=collections.deque(),
+            _sys_monitor=SimpleNamespace(check=lambda: next(readings)),
+            _task_idle_event=idle, _speaking_lock=threading.Lock(), _is_speaking=False,
+            _last_user_speech=-1000000,
+            session=None,
+            _set_task_idle=lambda value: idle.set() if value else idle.clear(),
+        )
+        ticks = 0
+
+        async def sleep(_seconds):
+            nonlocal ticks
+            ticks += 1
+            if ticks == 2:
+                assert not sent and len(live._system_monitor_pending) == 1
+                idle.set()
+            elif ticks == 3:
+                raise asyncio.CancelledError
+
+        async def send(**kwargs):
+            sent.append(kwargs)
+
+        live.session = SimpleNamespace(send_client_content=send)
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        with pytest.raises(asyncio.CancelledError):
+            await JarvisLive._run_system_monitor(live)
+        assert len(sent) == 1
+        assert "GPU load" in sent[0]["turns"]["parts"][0]["text"]
+        assert not live._system_monitor_pending
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [

@@ -30,6 +30,10 @@ node_modules/
 memory/*.json
 !/memory/learned_patterns.json
 *.log
+/logs/
+/data/
+config/audit.jsonl
+config/harness_runs.jsonl
 /cache/3d/
 /n8n-data/
 

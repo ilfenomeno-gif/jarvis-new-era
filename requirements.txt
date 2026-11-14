@@ -6,8 +6,12 @@ google-generativeai
 pillow
 requests
 httpx
+urllib3>=2,<3
 beautifulsoup4
+trafilatura>=2.0,<3
+pypdf>=5,<7
 ddgs>=9.0.0
+PyGithub>=2.6,<3
 playwright
 pyautogui
 pyperclip

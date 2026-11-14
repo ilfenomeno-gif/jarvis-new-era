@@ -98,6 +98,24 @@ def test_provider_declarations_satisfy_discovery_contract():
         )
 
 
+def test_live_realtime_audio_uses_provider_audio_contract():
+    import main
+
+    async def run():
+        received = []
+        class Session:
+            async def send_realtime_input(self, *, audio):
+                received.append(audio)
+                raise asyncio.CancelledError
+        live = SimpleNamespace(session=Session(), out_queue=asyncio.Queue())
+        frame = {"data": b"\x00\x00", "mime_type": "audio/pcm"}
+        live.out_queue.put_nowait(frame)
+        with pytest.raises(asyncio.CancelledError):
+            await main.JarvisLive._send_realtime(live)
+        assert received == [frame]
+    asyncio.run(run())
+
+
 def test_mock_provider_matrix_retries_and_emits_contract_spans():
     stt, llm, tts = MockSTT(), MockLLM(), MockTTS()
     tracer, exporter, provider = _tracer()

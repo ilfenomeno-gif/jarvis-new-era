@@ -152,6 +152,36 @@ def test_termination_only_runs_after_confirmation_and_rechecks_identity(monkeypa
     assert process.stopped is True
 
 
+def test_task_hud_process_approval_is_audited_and_context_bound(monkeypatch, tmp_path):
+    from core.audit_log import AuditLog
+
+    process = FakeProcess()
+    _use_process(monkeypatch, process)
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "1")
+    monkeypatch.setattr(process_master, "_AUDIT_PATH", tmp_path / "audit.jsonl")
+    context = ["window-a"]
+    monkeypatch.setattr(process_master.confirm, "pending_title", lambda: "")
+    monkeypatch.setattr(process_master.confirm, "active_context_hash", lambda: context[0])
+    requested = {}
+
+    def request_keyed(key, title, detail, run, **kwargs):
+        requested.update(key=key, title=title, detail=detail, run=run, **kwargs)
+        return "[CONFIRMATION_PENDING] confirm on HUD"
+
+    monkeypatch.setattr(process_master.confirm, "request_keyed", request_keyed)
+    reference = process_master.list_processes()[0]["reference"]
+
+    assert "[CONFIRMATION_PENDING]" in process_master.kill_process(reference)
+    assert process.stopped is False
+    requested["on_decision"]("approved")
+    context[0] = "window-b"
+    assert "changed" in requested["run"]()
+    assert process.stopped is False
+    assert [
+        entry["decision"] for entry in AuditLog(tmp_path / "audit.jsonl").entries()
+    ] == ["request", "approved", "context_changed"]
+
+
 def test_pid_reuse_between_request_and_confirmation_does_not_stop_replacement(
     monkeypatch,
 ):

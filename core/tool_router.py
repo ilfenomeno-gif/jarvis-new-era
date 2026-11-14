@@ -12,6 +12,7 @@ Rules that keep it safe:
 """
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -109,6 +110,12 @@ def _group(name: str, keywords: str, tools: Iterable[str], prefixes: tuple = ())
 
 
 GROUPS: tuple[Group, ...] = (
+    _group("agent_devops", r"\b(?:fixa|fix|risolvi|correggi)\b.*\bissue\b", {"fix_github_issue"}),
+    _group("deep_research", r"\bricerca\s+approfondita\b", {"deep_research"}),
+    _group("agent_coder", r"\b(?:scrivi|crea)\b.*\b(?:esegui|eseguire)\b.*\bscript\b",
+           {"multi_agent_coder"}),
+    _group("agent_researcher", r"\bdelega\b.*\bricercatore\b", {"delegate_research"}),
+    _group("agent_orchestrator", r"\bcoordina\b.*\bagenti\b", {"orchestrate_agents"}),
     _group("chromium_errors", r"\b(?:errori|log)\b.*\bchromium\b|\bchromium\b.*\b(?:errori|log)\b",
            {"read_chromium_errors"}),
     _group("diagnostic_report", r"\breport\s+(?:del|di|dello)\s+sistema\b|\b(?:che|quali)\s+errori\b|\bcheck[ -]?up\b",
@@ -299,7 +306,15 @@ class ToolRouter:
         return [g.name for g in self._matched_groups(text or "")]
 
     def _matched_groups(self, text: str) -> list[Group]:
-        hits = [group for group in self._groups if group.pattern.search(text)]
+        agent_groups = {"deep_research", "agent_coder", "agent_researcher", "agent_orchestrator", "agent_devops"}
+        hits = [
+            group for group in self._groups
+            if group.pattern.search(text)
+            and (group.name not in agent_groups or os.environ.get("JARVIS_MULTI_AGENT") == "1")
+        ]
+        agent_hits = [group for group in hits if group.name in agent_groups]
+        if agent_hits:
+            return agent_hits
         if any(group.name == "terminal_app_launch" for group in hits):
             return [group for group in hits if group.name == "terminal_app_launch"]
         if any(group.name == "organize_chat" for group in hits):

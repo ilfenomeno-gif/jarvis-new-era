@@ -3,11 +3,41 @@
 from __future__ import annotations
 
 import sys
+import threading
+import time
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from core.action_loader import discover_actions
+from core.action_loader import (
+    ActionRecord,
+    ActionRegistry,
+    _call_handler,
+    discover_actions,
+)
+
+
+def test_local_private_and_focus_context_are_forwarded():
+    private_display = object()
+    focus_controller = object()
+
+    def handler(
+        parameters,
+        show_private_local=None,
+        focus_mode_controller=None,
+    ):
+        return show_private_local, focus_mode_controller
+
+    assert _call_handler(
+        handler,
+        {},
+        {
+            "show_private_local": private_display,
+            "focus_mode_controller": focus_controller,
+        },
+    ) == (private_display, focus_controller)
 
 
 def _write_action(directory: Path, filename: str, name: str, result: str) -> None:
@@ -87,7 +117,15 @@ def test_destructive_actions_require_confirmation(tmp_path, monkeypatch):
     assert registry.run("wipe", {"confirmed": True}) == "wiped"
 
 
-def test_bundled_actions_are_discovered():
+def test_bundled_actions_are_discovered(monkeypatch):
+    for flag in (
+        "JARVIS_LOCAL_RAG",
+        "JARVIS_DAILY_BRIEFING",
+        "JARVIS_FOCUS_MODE",
+        "JARVIS_SCREEN_WATCHDOG",
+        "JARVIS_ACCESSIBILITY_ASSISTANT",
+    ):
+        monkeypatch.delenv(flag, raising=False)
     registry = discover_actions(
         Path(__file__).resolve().parents[1] / "actions", logger=lambda _m: None
     )
@@ -98,6 +136,15 @@ def test_bundled_actions_are_discovered():
         "reminder",
         "capture_and_analyze_screen",
     } <= registry.names()
+    assert not {
+        "local_rag_index",
+        "local_rag_search",
+        "local_rag_remove",
+        "morning_briefing",
+        "focus_mode",
+        "gui_screen_watchdog",
+        "gui_accessibility_read",
+    } & registry.names()
     vision_tool = next(
         declaration
         for declaration in registry.get_tool_declarations()
@@ -142,3 +189,165 @@ def test_discovery_can_install_missing_declared_dependency_and_retry(
 
     assert requests == ["jarvis_test_dependency"]
     assert registry.run("deferred_action", {}) == "loaded"
+
+
+@pytest.fixture
+def keyed_hud(monkeypatch):
+    from core import confirm
+
+    monkeypatch.setattr(confirm, "_pending", None)
+    monkeypatch.setattr(confirm, "_show_cb", None)
+    monkeypatch.setattr(confirm, "_hide_cb", None)
+    monkeypatch.setattr(confirm, "_log_cb", None)
+    monkeypatch.setattr(confirm, "_keyed_bind", False)
+    shown = []
+    confirm.bind(lambda *args: shown.append(args), lambda *_: None, keyed=True)
+    yield confirm, shown
+    with confirm._lock:
+        pending = confirm._pending
+        confirm._pending = None
+    if pending and pending.timer:
+        pending.timer.cancel()
+
+
+@pytest.mark.parametrize(
+    ("name", "risk", "parameters"),
+    [
+        ("kill_process", "destructive", {"reference": "opaque-process"}),
+        ("restart_process", "destructive", {"reference": "opaque-process"}),
+        ("fix_github_issue", "destructive", {"repo_name": "owner/repo", "issue_number": 42}),
+        ("terminal_run", "write", {"command": "echo safe"}),
+        ("terminal_exec", "write", {"command": "echo safe"}),
+        ("computer_control", "write", {"action": "click", "x": 20, "y": 30}),
+        ("export_note_to_file", "write", {"note_id": "note-1"}),
+        ("delete_note", "destructive", {"note_id": "note-1"}),
+        ("save_preference", "write", {"preference": "private phrase"}),
+    ],
+)
+def test_task_hud_flag_gates_named_write_actions(
+    name, risk, parameters, keyed_hud, monkeypatch, tmp_path,
+):
+    from core.audit_log import AuditLog
+
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "1")
+    confirm, shown = keyed_hud
+    effects, finished = [], threading.Event()
+
+    def handler(parameters, **_context):
+        effects.append(dict(parameters))
+        finished.set()
+        return "done"
+
+    record = ActionRecord(
+        name=name, handler=handler, valid=True, risk_class=risk,
+    )
+    registry = ActionRegistry(
+        {name: record},
+        lambda _message: None,
+        audit_log=AuditLog(tmp_path / f"{name}.jsonl"),
+        context_provider=lambda: "active-window-a",
+    )
+    result = (
+        registry.run_external_action(name, parameters, handler)
+        if name == "computer_control"
+        else registry.run(name, parameters)
+    )
+
+    assert "[CONFIRMATION_PENDING]" in result
+    assert effects == []
+    assert shown[-1][1] == f"Approve action: {name}"
+    assert len(shown[-1][2]) <= 300
+    confirm.resolve(True, key=shown[-1][0])
+    assert finished.wait(2)
+    assert effects
+    if name in {"terminal_run", "delete_note", "kill_process", "restart_process", "fix_github_issue"}:
+        assert effects[0]["confirmed"] is True
+    assert [entry["decision"] for entry in registry._audit_log.entries()] == [
+        "request", "approved", "execution_started", "executed",
+    ]
+    assert "private phrase" not in (tmp_path / f"{name}.jsonl").read_text(encoding="utf-8")
+
+
+def test_task_hud_approval_is_revoked_when_active_window_changes(
+    keyed_hud, monkeypatch, tmp_path,
+):
+    from core.audit_log import AuditLog
+
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "1")
+    confirm, shown = keyed_hud
+    context = ["active-window-a"]
+    effects = []
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    registry = ActionRegistry(
+        {
+            "write_action": ActionRecord(
+                name="write_action",
+                handler=lambda parameters: effects.append(parameters),
+                valid=True,
+                risk_class="write",
+            ),
+        },
+        lambda _message: None,
+        audit_log=audit,
+        context_provider=lambda: context[0],
+    )
+
+    assert "[CONFIRMATION_PENDING]" in registry.run("write_action", {"value": "safe"})
+    context[0] = "active-window-b"
+    confirm.resolve(True, key=shown[-1][0])
+    deadline = time.monotonic() + 2
+    while not any(e["decision"] == "context_changed" for e in audit.entries()):
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+    assert effects == []
+    assert [entry["decision"] for entry in audit.entries()] == [
+        "request", "approved", "context_changed",
+    ]
+
+
+def test_task_hud_rejects_long_details_and_missing_context(
+    keyed_hud, monkeypatch, tmp_path,
+):
+    from core.audit_log import AuditLog
+
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "1")
+    confirm, shown = keyed_hud
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    effects = []
+    registry = ActionRegistry(
+        {
+            "save_preference": ActionRecord(
+                name="save_preference",
+                handler=lambda parameters: effects.append(parameters),
+                valid=True,
+                risk_class="write",
+            ),
+        },
+        lambda _message: None,
+        audit_log=audit,
+        context_provider=lambda: "active-window-a",
+    )
+
+    assert "HUD limit" in registry.run(
+        "save_preference", {"preference": "x" * 400},
+    )
+    assert shown == [] and effects == []
+    assert [entry["decision"] for entry in audit.entries()] == ["request", "rejected"]
+    assert "sensitive" in registry.run(
+        "save_preference", {"password": "synthetic-secret"},
+    ).lower()
+    assert shown == [] and effects == []
+    assert audit.entries()[-1]["decision"] == "rejected"
+
+    missing_context = ActionRegistry(
+        registry._actions,
+        lambda _message: None,
+        audit_log=audit,
+        context_provider=lambda: None,
+    )
+    assert "context is unavailable" in missing_context.run(
+        "save_preference", {"preference": "safe"},
+    )
+    assert shown == [] and effects == []
+    assert audit.entries()[-1]["decision"] == "unavailable"
