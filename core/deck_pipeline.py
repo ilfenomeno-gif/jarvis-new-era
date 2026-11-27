@@ -43,8 +43,9 @@ def history_root() -> Path:
 
 
 def _default_agent_call(role: str, prompt: str) -> str:
-    from core.api_keys import gemini_api_key
     from google import genai
+
+    from core.api_keys import gemini_api_key
 
     base_dir = Path(__file__).resolve().parents[1]
     key = gemini_api_key(base_dir / "config")
