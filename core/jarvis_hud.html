@@ -506,10 +506,12 @@ function renderChatMarkdown(node,text){
 }
 window.jarvisHudMessage=(title,text)=>say("j","<small>"+esc(String(title))+"</small><br>"+esc(String(text)));
 // ── Bridge al runtime Jarvis (SSE + POST), iniettato da JARVIS VII ──────────
-const API={chat:"/api/chat",plugin:"/api/plugin",iris:"/api/iris",events:"/events",tasks:"/api/tasks"};
+const HUD_TOKEN=/*__JARVIS_HUD_TOKEN__*/"";
+const API={chat:"/api/chat",plugin:"/api/plugin",iris:"/api/iris",events:HUD_TOKEN?"/events?token="+encodeURIComponent(HUD_TOKEN):"/events",tasks:"/api/tasks"};
 let bridgeConnected=false,bridgeRetrying=false,assistantState="starting",streamingChatNode=null;
 const taskState=new Map();
-async function post(path,payload){const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json","X-HUD":"1"},body:JSON.stringify(payload)});if(!r.ok)throw new Error("Bridge HTTP "+r.status)}
+function hudHeaders(extra={}){return HUD_TOKEN?{...extra,"X-HUD":"1","X-HUD-Token":HUD_TOKEN}:{...extra,"X-HUD":"1"}}
+async function post(path,payload){const r=await fetch(path,{method:"POST",headers:hudHeaders({"Content-Type":"application/json"}),body:JSON.stringify(payload)});if(!r.ok)throw new Error("Bridge HTTP "+r.status)}
 async function getWithRetry(path,options={},attempts=3){
  let lastError;
  for(let attempt=0;attempt<attempts;attempt++){
@@ -547,14 +549,14 @@ function handleTaskEvent(event){if(!event||typeof event.task_id!=="string")retur
  taskState.set(event.task_id,{...current,task_id:event.task_id,role:event.role||current.role||"worker",status:event.status||current.status||"pending",progress:Number.isFinite(event.progress)?event.progress:(current.progress||0),progress_message:event.message||current.progress_message||"",updated_at:event.timestamp||Date.now()/1000});renderTaskDots()}
 async function showTaskDetails(taskId){const task=taskState.get(taskId);if(!task)return;
  const pending=window.jarvisHudMessage(`Task ${task.role}`,"Caricamento dettagli...");
- try{const response=await getWithRetry(`${API.tasks}/${encodeURIComponent(taskId)}`,{headers:{"X-HUD":"1"}});
+ try{const response=await getWithRetry(`${API.tasks}/${encodeURIComponent(taskId)}`,{headers:hudHeaders()});
   if(!response.ok)throw new Error("Bridge HTTP "+response.status);const payload=await response.json(),detail=payload.task||task;
   const text=detail.result||detail.error||detail.progress_message||"Nessun dettaglio disponibile.";
   pending.replaceWith(window.jarvisHudMessage(`Task ${detail.role} · ${detail.status}`,text))
  }catch(error){pending.replaceWith(say("system",esc("Impossibile leggere il task: "+error.message)))}
 }
-$("symbiosis-clipboard-reveal").onclick=async()=>{const output=$("symbiosis-clipboard");if(output.textContent){output.textContent="";return}try{const response=await fetch("/api/symbiosis/clipboard",{headers:{"X-HUD":"1"},cache:"no-store"});if(!response.ok)throw new Error(`HTTP ${response.status}`);const data=await response.json();output.textContent=data.items.map(item=>`${item.timestamp} · ${item.type}\n${item.content}`).join("\n\n")||"Nessun appunto salvato."}catch(error){output.textContent="Appunti non disponibili: "+error.message}};
-document.querySelectorAll("#symbiosis-network-controls [data-network]").forEach(button=>button.onclick=async()=>{const output=$("symbiosis-network");try{const response=await fetch("/api/symbiosis/network/"+button.dataset.network,{headers:{"X-HUD":"1"},cache:"no-store"});if(!response.ok)throw new Error(`HTTP ${response.status}`);output.textContent=JSON.stringify(await response.json(),null,2)}catch(error){output.textContent="Rete non disponibile: "+error.message}});$("symbiosis-network-hide").onclick=()=>{$("symbiosis-network").textContent=""};
+$("symbiosis-clipboard-reveal").onclick=async()=>{const output=$("symbiosis-clipboard");if(output.textContent){output.textContent="";return}try{const response=await fetch("/api/symbiosis/clipboard",{headers:hudHeaders(),cache:"no-store"});if(!response.ok)throw new Error(`HTTP ${response.status}`);const data=await response.json();output.textContent=data.items.map(item=>`${item.timestamp} · ${item.type}\n${item.content}`).join("\n\n")||"Nessun appunto salvato."}catch(error){output.textContent="Appunti non disponibili: "+error.message}};
+document.querySelectorAll("#symbiosis-network-controls [data-network]").forEach(button=>button.onclick=async()=>{const output=$("symbiosis-network");try{const response=await fetch("/api/symbiosis/network/"+button.dataset.network,{headers:hudHeaders(),cache:"no-store"});if(!response.ok)throw new Error(`HTTP ${response.status}`);output.textContent=JSON.stringify(await response.json(),null,2)}catch(error){output.textContent="Rete non disponibile: "+error.message}});$("symbiosis-network-hide").onclick=()=>{$("symbiosis-network").textContent=""};
 function handleEvent(m){switch(m.type){case"hello":bridgeConnected=true;assistantState=m.state||"starting";showBridgeState();handleBootState(assistantState);renderStats(m.stats);renderPlugins(m.plugins);setTaskSnapshot(m.tasks);if(m.runtime){const t=m.runtime.task||{};setTR(t.progress,t.status)}if(m.speaking)amp=.8;break;case"stats":renderStats(m.stats);$("symbiosis-status").textContent=m.symbiosis?JSON.stringify(m.symbiosis,null,2):"Non disponibile";break;case"plugins":renderPlugins(m.items);break;case"state":assistantState=m.state||"unknown";showBridgeState();handleBootState(assistantState);break;case"speak":amp=m.on?(Number.isFinite(m.level)?Math.max(0,Math.min(1,m.level)):.8):0;break;case"chat":{const node=say(m.role==="user"?"u":(m.role==="system"?"system":"j"),"");renderChatMarkdown(node,String(m.text));break}case"chat_stream":if(m.phase==="start"){streamingChatNode=say("j","");streamingChatNode.dataset.raw=""}else if(m.phase==="append"&&streamingChatNode){streamingChatNode.dataset.raw+=String(m.text||"");renderChatMarkdown(streamingChatNode,streamingChatNode.dataset.raw);$("msgs").scrollTop=1e9}else if(m.phase==="end"){streamingChatNode=null}break;case"runtime":const t=m.runtime&&m.runtime.task||{};setTR(t.progress,t.status);break;case"task_snapshot":setTaskSnapshot(m.tasks);break;case"task_event":handleTaskEvent(m.event);break;case"command":handleCommand(m);break;case"shutdown":bridgeConnected=false;showBridgeState();break}}
 // Jarvis guida la mappa 3D: comandi dal runtime.
 function handleCommand(m){try{switch(m.action){

@@ -7,8 +7,9 @@ import json
 import os
 import sqlite3
 import threading
+import weakref
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,15 @@ class _PooledConnection:
         self.connection = connection
         self.lock = threading.RLock()
         self.closed = False
+
+
+def _close_pooled_entry(entry: _PooledConnection) -> None:
+    """Close a pooled SQLite connection deterministically when its owner thread exits."""
+    with entry.lock:
+        if not entry.closed:
+            entry.closed = True
+            with suppress(sqlite3.Error):
+                entry.connection.close()
 
 
 def _json_value(value: Any) -> str:
@@ -43,12 +53,14 @@ class MemoryStore:
         self.path = Path(path) if path is not None else default_database_path()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         pool_flag = os.environ.get(
-            "JARVIS_MEMORY_POOL", os.environ.get("JARVIS_SQLITE_POOLED", "0")
+            "JARVIS_MEMORY_POOL", os.environ.get("JARVIS_SQLITE_POOLED", "1")
         )
         self._pooled = pool_flag == "1"
         self._connection_lock = threading.RLock()
         self._thread_connections = threading.local()
-        self._pool_connections: dict[int, _PooledConnection] = {}
+        self._pool_connections: weakref.WeakKeyDictionary[
+            threading.Thread, _PooledConnection
+        ] = weakref.WeakKeyDictionary()
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
@@ -74,6 +86,7 @@ class MemoryStore:
             return
 
         while True:
+            current_thread = threading.current_thread()
             with self._connection_lock:
                 entry = getattr(self._thread_connections, "entry", None)
                 if entry is None or entry.closed:
@@ -82,7 +95,8 @@ class MemoryStore:
                     connection.execute("PRAGMA synchronous = NORMAL")
                     entry = _PooledConnection(connection)
                     self._thread_connections.entry = entry
-                    self._pool_connections[id(connection)] = entry
+                    self._pool_connections[current_thread] = entry
+                    weakref.finalize(current_thread, _close_pooled_entry, entry)
             with entry.lock:
                 if entry.closed:
                     continue
@@ -98,10 +112,7 @@ class MemoryStore:
             entries = tuple(self._pool_connections.values())
             self._pool_connections.clear()
         for entry in entries:
-            with entry.lock:
-                if not entry.closed:
-                    entry.closed = True
-                    entry.connection.close()
+            _close_pooled_entry(entry)
 
     def _initialize(self) -> None:
         with self._connection() as connection:

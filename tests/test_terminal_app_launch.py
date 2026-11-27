@@ -32,8 +32,8 @@ def test_only_canonical_allowed_command_is_launched_after_confirmation(monkeypat
     assert calls == []
     result = launch.open_app_via_terminal({"command": "START   Notepad", "confirmed": True})
     assert "non è verificata" in result
-    assert calls[0][0] == ("start notepad",)
-    assert calls[0][1]["shell"] is True
+    assert calls[0][0] == (["cmd.exe", "/c", "start", "", "notepad"],)
+    assert calls[0][1]["shell"] is False
 
 
 @pytest.mark.parametrize(("phrase", "expected"), [
@@ -47,6 +47,8 @@ def test_router_routes_explicit_terminal_launch_only(phrase, expected):
 
 
 def test_confirmation_is_bound_and_si_launches_once(monkeypatch):
+    # Isolated terminal launch test exercises legacy voice confirmation without keyed HUD.
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     calls = []
     launched = threading.Event()
     monkeypatch.setattr(launch.subprocess, "Popen", lambda *args, **kwargs: (
@@ -76,20 +78,20 @@ def test_confirmation_is_bound_and_si_launches_once(monkeypatch):
         assert calls == []
         await live._resolve_terminal_app_confirmation("sì")
         assert launched.wait(2)
-        assert calls == ["start notepad"]
+        assert calls == [["cmd.exe", "/c", "start", "", "notepad"]]
         await live._resolve_terminal_app_confirmation("sì")
-        assert calls == ["start notepad"]
+        assert calls == [["cmd.exe", "/c", "start", "", "notepad"]]
         live._last_user_text = "apri notepad tramite terminale"
         await live._execute_tool(call)
         await live._resolve_terminal_app_confirmation("no")
-        assert calls == ["start notepad"]
+        assert calls == [["cmd.exe", "/c", "start", "", "notepad"]]
         await live._execute_tool(call)
         live._last_user_text = "sì"
         changed = SimpleNamespace(id="2", name="open_app_via_terminal",
                                   args={"command": "start chrome"})
         response = await live._execute_tool(changed)
         assert "differs" in response.response["result"]
-        assert calls == ["start notepad"]
+        assert calls == [["cmd.exe", "/c", "start", "", "notepad"]]
     asyncio.run(run())
     assert any("start notepad" in text for _, text in chats)
 
@@ -108,6 +110,8 @@ def test_voice_confirmation_is_routed_to_queue(answer):
 
 
 def test_local_confirmation_uses_pending_command(monkeypatch):
+    # Isolated terminal launch test exercises legacy voice confirmation without keyed HUD.
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     launched = threading.Event()
     calls = []
     monkeypatch.setattr(launch.subprocess, "Popen", lambda *args, **kwargs: (
@@ -130,11 +134,13 @@ def test_local_confirmation_uses_pending_command(monkeypatch):
     live._loop = None
     assert asyncio.run(live._resolve_local_tool_confirmation("sì"))
     assert launched.wait(2)
-    assert calls == ["start notepad"]
+    assert calls == [["cmd.exe", "/c", "start", "", "notepad"]]
     assert live._local_pending_confirmation is None
 
 
 def test_fifo_moves_on_while_process_launch_is_blocked(monkeypatch):
+    # Isolated terminal launch test exercises user_confirmed=True dispatch without keyed HUD.
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     next_command = threading.Event()
     launch_called = threading.Event()
     release = threading.Event()
@@ -178,7 +184,7 @@ def test_fifo_moves_on_while_process_launch_is_blocked(monkeypatch):
     try:
         assert launch_called.wait(2)
         assert next_command.wait(2)
-        assert calls == ["start notepad"]
+        assert calls == [["cmd.exe", "/c", "start", "", "notepad"]]
     finally:
         release.set()
         live._command_fifo.put(None)

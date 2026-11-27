@@ -40,7 +40,8 @@ def test_pc_explanation_runs_all_read_steps_without_pausing():
     assert "done" in out
 
 
-def test_ferrari_task_pauses_on_write_then_continues_after_confirm():
+def test_ferrari_task_pauses_on_write_then_continues_after_confirm(monkeypatch):
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     log = []
     r = runner(log)
     r.start("Cerca una Ferrari, creala in 3D e passala in realistic")
@@ -53,7 +54,8 @@ def test_ferrari_task_pauses_on_write_then_continues_after_confirm():
     assert log[1][1] == {"mode": "set_material_style", "style": "realistic"}
 
 
-def test_failed_search_uses_the_generation_fallback():
+def test_failed_search_uses_the_generation_fallback(monkeypatch):
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     log = []
     r = runner(log, fail=("search_3d_model",))
     r.start("Cerca una Ferrari, creala in 3D e passala in realistic")
@@ -110,7 +112,8 @@ def test_snapshot_reports_real_progress_for_idle_waiting_and_done_tasks():
     }
 
 
-def test_direct_write_action_is_tracked_and_completes_without_confirmation():
+def test_direct_write_action_is_tracked_and_completes_without_confirmation(monkeypatch):
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     log = []
     r = runner(log)
 
@@ -133,6 +136,7 @@ def test_direct_write_action_does_not_replace_an_active_plan():
 
 
 def test_live_tool_dispatch_tracks_single_generation_without_confirmation(monkeypatch, tmp_path):
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     import asyncio
     from types import SimpleNamespace
 
@@ -204,7 +208,8 @@ def test_action_files_expose_the_four_tools():
             "task_runner_cancel", "task_runner_confirm"} <= names
 
 
-def test_read_step_with_write_fallback_requires_confirmation():
+def test_read_step_with_write_fallback_requires_confirmation(monkeypatch):
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     log = []
     r = runner(log, fail=("viewer_3d",))
     r.start("x", [{"tool": "viewer_3d", "args": {"mode": "load_model"},

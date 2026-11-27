@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import io
 import json
 import socket
-import base64
-import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError
@@ -237,6 +237,10 @@ def test_google_env_credentials_override_stale_vault(tmp_path, monkeypatch, vaul
     )
     registry.load_catalog(Path(__file__).resolve().parents[1] / "connectors" / "catalog")
     descriptor = registry.get("google-workspace")
+    assert registry._auth.oauth_credentials(descriptor) == (
+        "file-id.apps.googleusercontent.com", "stale-secret"
+    )
+    secrets.delete("connector:google-workspace:client_secret")
     assert registry._auth.oauth_credentials(descriptor) == (
         "file-id.apps.googleusercontent.com", "file-secret"
     )

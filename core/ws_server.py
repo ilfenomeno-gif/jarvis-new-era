@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import ipaddress
 import json
 import logging
+import os
 import secrets
+import tempfile
+import threading
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -21,13 +25,30 @@ _BASE_DIR = Path(__file__).resolve().parent.parent
 _CONFIG_PATH = _BASE_DIR / "config" / "api_keys.json"
 _LOG_PATH = _BASE_DIR / "logs" / "ws_server.log"
 _HOST = "127.0.0.1"
-_PORT = 8765
+_PORT = 8766
 _LOG_MAX_BYTES = 1_000_000
 _LOG_BACKUP_COUNT = 3
 
 _LOGGER = logging.getLogger("jarvis.ws_server")
 _LOGGER.setLevel(logging.INFO)
 _SERVER = None
+_TOKEN_LOCK = threading.RLock()
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, indent=4, ensure_ascii=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _configure_logging() -> None:
@@ -53,25 +74,22 @@ def _configure_logging() -> None:
 
 def _load_or_create_token() -> str:
     try:
-        if _CONFIG_PATH.is_file():
-            config = json.loads(_CONFIG_PATH.read_text(encoding="utf-8"))
-        else:
-            config = {}
-        if not isinstance(config, dict):
-            raise ValueError("config root must be a JSON object")
+        with _TOKEN_LOCK:
+            if _CONFIG_PATH.is_file():
+                config = json.loads(_CONFIG_PATH.read_text(encoding="utf-8"))
+            else:
+                config = {}
+            if not isinstance(config, dict):
+                raise ValueError("config root must be a JSON object")
 
-        token = config.get("ws_token")
-        if isinstance(token, str) and token:
+            token = config.get("ws_token")
+            if isinstance(token, str) and token:
+                return token
+
+            token = secrets.token_urlsafe(32)
+            config["ws_token"] = token
+            _atomic_write_json(_CONFIG_PATH, config)
             return token
-
-        token = secrets.token_urlsafe(32)
-        config["ws_token"] = token
-        _CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _CONFIG_PATH.write_text(
-            json.dumps(config, indent=4, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        return token
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise RuntimeError(f"Could not load or persist WebSocket token: {exc}") from exc
 

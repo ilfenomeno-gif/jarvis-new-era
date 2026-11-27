@@ -6,16 +6,16 @@ An optional keyed HUD gate makes the user's approval independent of the model.
 """
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import logging
 import os
 import re
 import secrets
 import threading
 import uuid
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from core.audit_log import AuditLog
 
@@ -485,7 +485,7 @@ def configure(registry, ctx_factory: Callable[[], dict] | None = None) -> TaskRu
     """Called by main.py once the action registry exists."""
     global _RUNNER
     _RUNNER = TaskRunner(registry, ctx_factory,
-                         require_hud_approval=os.environ.get("JARVIS_TASK_HUD_APPROVAL") == "1",
+                         require_hud_approval=os.environ.get("JARVIS_TASK_HUD_APPROVAL", "1") == "1",
                          checkpoint_path=Path(__file__).resolve().parent.parent / "config" / "task_checkpoint.json")
     return _RUNNER
 

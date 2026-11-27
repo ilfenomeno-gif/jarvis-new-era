@@ -5712,7 +5712,7 @@ class JarvisLive:
                 result = r or "Done."
 
             elif name == "computer_control":
-                if os.environ.get("JARVIS_TASK_HUD_APPROVAL") == "1":
+                if os.environ.get("JARVIS_TASK_HUD_APPROVAL", "1") == "1":
                     r = await loop.run_in_executor(
                         None,
                         lambda: self._action_registry.run_external_action(

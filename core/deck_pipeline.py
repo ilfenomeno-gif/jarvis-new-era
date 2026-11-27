@@ -10,9 +10,10 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 MAX_PARALLEL = 20
 MIN_SOURCES_PER_SLIDE = 3
@@ -42,8 +43,9 @@ def history_root() -> Path:
 
 
 def _default_agent_call(role: str, prompt: str) -> str:
-    from core.api_keys import gemini_api_key
     from google import genai
+
+    from core.api_keys import gemini_api_key
 
     base_dir = Path(__file__).resolve().parents[1]
     key = gemini_api_key(base_dir / "config")
@@ -61,9 +63,10 @@ def _default_agent_call(role: str, prompt: str) -> str:
 
 
 def _default_vision_call(role: str, prompt: str, image_path: Path) -> str:
-    from core.api_keys import gemini_api_key
     from google import genai
     from google.genai import types
+
+    from core.api_keys import gemini_api_key
 
     base_dir = Path(__file__).resolve().parents[1]
     key = gemini_api_key(base_dir / "config")
@@ -606,7 +609,7 @@ def _export_pptx(path: Path, state: dict[str, Any]) -> Path:
         background.solid()
         background.fore_color.rgb = RGBColor(6, 17, 27)
 
-        def textbox(x: float, y: float, w: float, h: float, text: str, size: int, color, bold=False):
+        def textbox(x: float, y: float, w: float, h: float, text: str, size: int, color, bold=False, slide=slide):
             shape = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
             frame = shape.text_frame
             frame.word_wrap = True

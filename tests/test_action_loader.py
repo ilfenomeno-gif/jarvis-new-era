@@ -58,6 +58,8 @@ def _write_action(directory: Path, filename: str, name: str, result: str) -> Non
 def test_discovery_registers_actions_and_rejects_reserved_or_duplicate_names(
     tmp_path, monkeypatch
 ):
+    # Isolated test exercises direct ActionRegistry dispatch without keyed HUD approval.
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     actions_dir = tmp_path / "actions"
     actions_dir.mkdir()
     _write_action(actions_dir, "a_reserved.py", "protected", "reserved")
@@ -91,6 +93,8 @@ def test_discovery_registers_actions_and_rejects_reserved_or_duplicate_names(
 
 
 def test_destructive_actions_require_confirmation(tmp_path, monkeypatch):
+    # Isolated test verifies inline destructive confirmation parameter when HUD gate is off.
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     actions_dir = tmp_path / "actions"
     actions_dir.mkdir()
     (actions_dir / "wipe.py").write_text(
@@ -161,6 +165,8 @@ def test_bundled_actions_are_discovered(monkeypatch):
 def test_discovery_can_install_missing_declared_dependency_and_retry(
     tmp_path, monkeypatch
 ):
+    # Isolated test exercises missing-dependency recovery without keyed HUD approval.
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     actions_dir = tmp_path / "actions"
     actions_dir.mkdir()
     (actions_dir / "deferred_action.py").write_text(

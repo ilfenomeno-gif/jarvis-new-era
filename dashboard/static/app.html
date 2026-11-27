@@ -416,11 +416,11 @@
       inp.value = '';
       append('user', txt);
       const enc  = await _encrypt(txt);
-      const body = enc ? { enc } : { text: txt };
+      if (!enc) { toast('Encrypted channel unavailable — command blocked.'); return; }
       _authFetch('/api/command', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
+        body: JSON.stringify({ enc })
       });
     }
 

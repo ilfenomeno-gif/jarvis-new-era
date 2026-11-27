@@ -8,18 +8,19 @@ toggling a plugin does not require restarting the app or re-importing anything.
 """
 from __future__ import annotations
 
+import ast
 import importlib.util
 import inspect
 import re
 import sys
 import traceback
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
 
-from memory.config_manager import get_plugin_enabled
 from core.guardrails import resolve_safe_path
+from memory.config_manager import get_plugin_enabled
 
 _NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
 _DEFAULT_PARAMS = {"type": "OBJECT", "properties": {}}
@@ -30,15 +31,16 @@ class PluginRecord:
     name: str
     description: str = ""
     parameters: dict = field(default_factory=lambda: dict(_DEFAULT_PARAMS))
-    run: Optional[Callable] = None
+    run: Callable | None = None
     file: str = ""
     valid: bool = False
     error: str = ""
-    start: Optional[Callable] = None
-    stop: Optional[Callable] = None
-    extra_tool_declarations: Optional[Callable] = None
-    run_extra_tool: Optional[Callable] = None
-    sandboxed: bool = False   # PLUGIN["sandboxed"]=True → run() in a subprocess
+    start: Callable | None = None
+    stop: Callable | None = None
+    extra_tool_declarations: Callable | None = None
+    run_extra_tool: Callable | None = None
+    sandboxed: bool = True    # Default safe sandbox; explicit PLUGIN["sandboxed"]=False runs in-process
+    _loaded: bool = False
 
 
 class PluginRegistry:
@@ -60,6 +62,8 @@ class PluginRegistry:
     def start_all(self) -> None:
         """Start plugin lifecycle hooks in discovery order."""
         for name, rec in self._plugins.items():
+            if not rec.sandboxed and not rec._loaded and rec.file and get_plugin_enabled(name):
+                self._ensure_loaded(rec)
             if not callable(rec.start):
                 continue
             try:
@@ -118,6 +122,40 @@ class PluginRegistry:
         self._load_all_extra_tool_declarations()
         return name in self._extra_tool_routes
 
+    def _ensure_loaded(self, rec: PluginRecord) -> None:
+        if rec._loaded or rec.sandboxed or not rec.file:
+            return
+        if rec.run is not None:
+            rec._loaded = True
+            return
+        path = Path(rec.file)
+        module_name = f"plugins.{path.stem}" if path.parent.name == "plugins" else f"jarvis_plugin_{path.stem}"
+        module = sys.modules.get(module_name)
+        if module is None:
+            spec = importlib.util.spec_from_file_location(module_name, path)
+            if spec is None or spec.loader is None:
+                raise ImportError("could not build import spec")
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[module_name] = module
+            try:
+                spec.loader.exec_module(module)
+            except Exception:
+                sys.modules.pop(module_name, None)
+                raise
+        run_fn = getattr(module, "run", None)
+        if not callable(run_fn):
+            raise RuntimeError("Missing callable run(parameters, ...) function.")
+        start_fn = getattr(module, "start", None)
+        stop_fn = getattr(module, "stop", None)
+        extra_tools_fn = getattr(module, "get_extra_tool_declarations", None)
+        run_extra_fn = getattr(module, "run_extra_tool", None)
+        rec.run = run_fn
+        rec.start = start_fn if callable(start_fn) else None
+        rec.stop = stop_fn if callable(stop_fn) else None
+        rec.extra_tool_declarations = extra_tools_fn if callable(extra_tools_fn) else None
+        rec.run_extra_tool = run_extra_fn if callable(run_extra_fn) else None
+        rec._loaded = True
+
     # -- called by main.py from _execute_tool's else branch --
     def run(self, name: str, parameters: dict, player=None, session_memory=None) -> str:
         rec = self._plugins.get(name)
@@ -133,6 +171,8 @@ class PluginRegistry:
             plugin_name = rec.name
             return f"The '{plugin_name}' plugin is currently disabled."
         try:
+            if not rec.sandboxed:
+                self._ensure_loaded(rec)
             if extra_tool_name is not None and callable(rec.run_extra_tool):
                 return rec.run_extra_tool(
                     extra_tool_name,
@@ -143,7 +183,7 @@ class PluginRegistry:
                 # Run in a separate process over declarative JSON IPC. The
                 # plugin module is never imported here; player/session_memory
                 # (live Qt objects) do not cross the process boundary.
-                from core.plugin_sandbox import run_sandboxed, SandboxError
+                from core.plugin_sandbox import SandboxError, run_sandboxed
                 try:
                     return run_sandboxed(rec.file, parameters) or "Done."
                 except SandboxError as exc:
@@ -166,6 +206,12 @@ class PluginRegistry:
                 declaration
                 for declaration in self._extra_declarations_cache.get(rec.name, [])
             ]
+        if not rec.sandboxed and not rec._loaded and rec.file and get_plugin_enabled(rec.name):
+            try:
+                self._ensure_loaded(rec)
+            except Exception as exc:
+                self._logger(f"Plugin '{rec.name}' failed to load extra tools: {exc}")
+                return []
         provider = rec.extra_tool_declarations
         if not callable(provider):
             self._extra_tools_loaded.add(rec.name)
@@ -248,50 +294,86 @@ def _call_run(run_fn, parameters, player, session_memory):
     return run_fn(parameters, **kwargs)
 
 
-def _validate(module, filename: str) -> PluginRecord:
-    """Returns a PluginRecord; .valid=False + .error set on any problem. Never raises."""
-    plugin_meta = getattr(module, "PLUGIN", None)
+def _extract_plugin_ast(path: Path) -> tuple[dict | None, bool, str | None]:
+    """Parse PLUGIN dict and presence of top-level run() without importing the module."""
+    source = path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(path))
+    plugin_node = None
+    has_run = False
+    for stmt in tree.body:
+        if isinstance(stmt, ast.FunctionDef) and stmt.name == "run":
+            has_run = True
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name) and target.id == "PLUGIN":
+                    plugin_node = stmt.value
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.target.id == "PLUGIN"
+            and stmt.value is not None
+        ):
+            plugin_node = stmt.value
+    if plugin_node is None:
+        return None, has_run, "Missing PLUGIN dict constant."
+    try:
+        plugin_meta = ast.literal_eval(plugin_node)
+    except (ValueError, SyntaxError) as exc:
+        return None, has_run, f"PLUGIN constant must be a static literal dict ({exc})."
+    return plugin_meta, has_run, None
+
+
+def _validate_ast(path: Path) -> PluginRecord:
+    """Validate plugin metadata statically via AST; never executes plugin code."""
+    filename = str(path)
+    plugin_meta, has_run, parse_error = _extract_plugin_ast(path)
+    if parse_error:
+        return PluginRecord(name=path.stem, file=filename, error=parse_error)
     if not isinstance(plugin_meta, dict):
-        return PluginRecord(name=Path(filename).stem, file=filename,
-                             error="Missing PLUGIN dict constant.")
+        return PluginRecord(name=path.stem, file=filename, error="Missing PLUGIN dict constant.")
 
     name = plugin_meta.get("name")
     if not isinstance(name, str) or not _NAME_RE.match(name):
-        return PluginRecord(name=str(name or Path(filename).stem), file=filename,
-                             error="PLUGIN['name'] missing or not a valid identifier "
-                                   "(letters/digits/underscore, must start with letter/underscore).")
+        return PluginRecord(
+            name=str(name or path.stem),
+            file=filename,
+            error="PLUGIN['name'] missing or not a valid identifier "
+                  "(letters/digits/underscore, must start with letter/underscore).",
+        )
 
     description = plugin_meta.get("description")
     if not isinstance(description, str) or not description.strip():
-        return PluginRecord(name=name, file=filename,
-                             error="PLUGIN['description'] missing or empty.")
+        return PluginRecord(
+            name=name,
+            file=filename,
+            error="PLUGIN['description'] missing or empty.",
+        )
 
     parameters = plugin_meta.get("parameters", _DEFAULT_PARAMS)
     if not isinstance(parameters, dict) or parameters.get("type") != "OBJECT":
-        return PluginRecord(name=name, file=filename,
-                             error="PLUGIN['parameters'] must be a dict with \"type\": \"OBJECT\".")
+        return PluginRecord(
+            name=name,
+            file=filename,
+            error="PLUGIN['parameters'] must be a dict with \"type\": \"OBJECT\".",
+        )
 
-    run_fn = getattr(module, "run", None)
-    if not callable(run_fn):
-        return PluginRecord(name=name, file=filename,
-                             error="Missing callable run(parameters, ...) function.")
+    if not has_run:
+        return PluginRecord(
+            name=name,
+            file=filename,
+            error="Missing callable run(parameters, ...) function.",
+        )
 
-    start_fn = getattr(module, "start", None)
-    stop_fn = getattr(module, "stop", None)
-    extra_tools_fn = getattr(module, "get_extra_tool_declarations", None)
-    run_extra_fn = getattr(module, "run_extra_tool", None)
-
-    return PluginRecord(name=name, description=description.strip(), parameters=parameters,
-                         run=run_fn, file=filename, valid=True, error="",
-                         start=start_fn if callable(start_fn) else None,
-                         stop=stop_fn if callable(stop_fn) else None,
-                         extra_tool_declarations=(
-                             extra_tools_fn if callable(extra_tools_fn) else None
-                         ),
-                         run_extra_tool=(
-                             run_extra_fn if callable(run_extra_fn) else None
-                         ),
-                         sandboxed=bool(plugin_meta.get("sandboxed", False)))
+    return PluginRecord(
+        name=name,
+        description=description.strip(),
+        parameters=parameters,
+        file=filename,
+        valid=True,
+        error="",
+        sandboxed=bool(plugin_meta.get("sandboxed", True)),
+        _loaded=False,
+    )
 
 
 def discover_plugins(plugins_dir: Path, core_tool_names: set[str],
@@ -299,9 +381,7 @@ def discover_plugins(plugins_dir: Path, core_tool_names: set[str],
     """
     Scans plugins_dir for *.py files (skips files starting with '_', e.g. __init__.py,
     _template.py, and any shared-helper modules an author prefixes with '_').
-    Import errors, validation errors, and name collisions are logged and the offending
-    file is skipped — they NEVER raise out of this function and never abort the scan
-    of remaining files.
+    Metadata is parsed statically via AST without importing plugin modules in-process.
     """
     try:
         resolve_safe_path(plugins_dir, allow_plugin_dir=True)
@@ -319,31 +399,28 @@ def discover_plugins(plugins_dir: Path, core_tool_names: set[str],
         try:
             if path.suffix.lower() != ".py":
                 continue
-            module_name = f"plugins.{path.stem}"
-            spec = importlib.util.spec_from_file_location(module_name, path)
-            if spec is None or spec.loader is None:
-                raise ImportError("could not build import spec")
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[module_name] = module
-            try:
-                spec.loader.exec_module(module)
-            except Exception:
-                sys.modules.pop(module_name, None)
-                raise
-
-            rec = _validate(module, str(path))
+            rec = _validate_ast(path)
 
             if rec.valid and rec.name in core_tool_names:
-                rec = PluginRecord(name=rec.name, file=path.name,
-                                    error=f"Name '{rec.name}' collides with a core tool — rejected.")
+                rec = PluginRecord(
+                    name=rec.name,
+                    file=path.name,
+                    error=f"Name '{rec.name}' collides with a core tool — rejected.",
+                )
             elif rec.valid and rec.name in valid:
-                other = valid[rec.name].file
-                rec = PluginRecord(name=rec.name, file=path.name,
-                                    error=f"Name '{rec.name}' already used by plugin '{other}' — rejected.")
+                other = Path(valid[rec.name].file).name
+                rec = PluginRecord(
+                    name=rec.name,
+                    file=path.name,
+                    error=f"Name '{rec.name}' already used by plugin '{other}' — rejected.",
+                )
 
         except Exception as e:
-            rec = PluginRecord(name=path.stem, file=path.name,
-                                error=f"Failed to load: {e}")
+            rec = PluginRecord(
+                name=path.stem,
+                file=path.name,
+                error=f"Failed to load: {e}",
+            )
             traceback.print_exc()
 
         all_records.append(rec)

@@ -9,8 +9,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable, IO
+from typing import IO
 
 from core.action_loader import ActionRegistry, discover_actions
 
@@ -37,7 +38,16 @@ class McpServer:
 
     def _exposed(self) -> set[str]:
         allowed = {"read", "write"} if self._allow_write else {"read"}
-        return {n for n in self._registry.names() if self._registry.risk_class(n) in allowed}
+        exposed: set[str] = set()
+        for name in self._registry.names():
+            risk = self._registry.risk_class(name)
+            if risk == "destructive" or risk not in allowed:
+                continue
+            caps = self._registry.capabilities(name)
+            if caps is not None and "destructive" in getattr(caps, "effects", ()):
+                continue
+            exposed.add(name)
+        return exposed
 
     def tools(self) -> list[dict]:
         exposed = self._exposed()

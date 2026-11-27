@@ -36,9 +36,9 @@ import re
 import sys
 import traceback
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
 
 from core.harness.capabilities import Capability, ToolCapabilities
 
@@ -108,7 +108,7 @@ def strip_meta(decls):
     return out
 
 
-def _opt_upper(value, allowed: tuple[str, ...]) -> Optional[str]:
+def _opt_upper(value, allowed: tuple[str, ...]) -> str | None:
     v = str(value or "").strip().upper()
     return v if v in allowed else None
 
@@ -118,12 +118,12 @@ class ActionRecord:
     name: str
     description: str = ""
     parameters: dict = field(default_factory=lambda: dict(_DEFAULT_PARAMS))
-    handler: Optional[Callable] = None
+    handler: Callable | None = None
     file: str = ""
     valid: bool = False
     error: str = ""
-    behavior: Optional[str] = None     # None = the API's default (blocking)
-    scheduling: Optional[str] = None   # None = the API's default (WHEN_IDLE)
+    behavior: str | None = None     # None = the API's default (blocking)
+    scheduling: str | None = None   # None = the API's default (WHEN_IDLE)
     risk_class: str = "write"
     risk_class_declared: bool = False
     capabilities: ToolCapabilities | None = None
@@ -171,7 +171,7 @@ class ActionRegistry:
     def has(self, name: str) -> bool:
         return name in self._actions
 
-    def scheduling(self, name: str) -> Optional[str]:
+    def scheduling(self, name: str) -> str | None:
         """How this action's result should re-enter the conversation, if it said."""
         rec = self._actions.get(name)
         return rec.scheduling if rec else None
@@ -214,7 +214,7 @@ class ActionRegistry:
             return f"Action '{name}' is not available."
         context = ctx or {}
         if (
-            os.environ.get("JARVIS_TASK_HUD_APPROVAL") == "1"
+            os.environ.get("JARVIS_TASK_HUD_APPROVAL", "1") == "1"
             and rec.risk_class in {"write", "destructive"}
             and not rec.confirmation_managed
         ):
@@ -250,7 +250,7 @@ class ActionRegistry:
         """Dispatch a built-in action declared outside actions/*.py."""
         context = ctx or {}
         if (
-            os.environ.get("JARVIS_TASK_HUD_APPROVAL") == "1"
+            os.environ.get("JARVIS_TASK_HUD_APPROVAL", "1") == "1"
             and risk_class in {"write", "destructive"}
         ):
             return self._request_hud_approval(
@@ -518,11 +518,18 @@ def _validate(module, filename: str) -> ActionRecord:
         except ValueError as exc:
             capabilities_error = str(exc)
 
+    if capabilities is not None and (
+        "destructive" in capabilities.effects or capabilities.requires_confirmation is True
+    ):
+        risk_class = "destructive"
+
     capability_contract = None
     capability_contract_error = ""
     try:
         capability_tool = dict(tool)
-        if "risk_class" not in capability_tool and "capabilities" not in capability_tool:
+        if risk_class == "destructive" or (
+            "risk_class" not in capability_tool and "capabilities" not in capability_tool
+        ):
             capability_tool["risk_class"] = risk_class
         capability_contract = Capability.from_tool_dict(capability_tool)
     except ValueError as exc:

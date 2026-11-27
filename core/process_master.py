@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import logging
 import hashlib
+import logging
 import math
 import ntpath
 import os
@@ -624,7 +624,7 @@ def request_action(reference: str | int, operation: str) -> str:
         f"This will {operation} the selected process (PID {target.pid}). "
         "Process identity will be checked again before acting."
     )
-    if os.environ.get("JARVIS_TASK_HUD_APPROVAL") == "1":
+    if os.environ.get("JARVIS_TASK_HUD_APPROVAL", "1") == "1":
         from core.audit_log import AuditLog
 
         task_id = uuid.uuid4().hex
@@ -633,7 +633,7 @@ def request_action(reference: str | int, operation: str) -> str:
         context_at_request = confirm.active_context_hash()
         context_hash = hashlib.sha256(
             secrets.token_bytes(32)
-            + f"{action}:{target.pid}:{context_at_request or 'unavailable'}".encode("utf-8")
+            + f"{action}:{target.pid}:{context_at_request or 'unavailable'}".encode()
         ).hexdigest()
         audit = AuditLog(_AUDIT_PATH)
         try:

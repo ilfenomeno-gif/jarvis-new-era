@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -10,9 +12,12 @@ from typing import Any
 
 import pytest
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 E2E_ROOT = Path(__file__).resolve().parent
+REPORTS_DIR = Path(
+    os.environ.get("JARVIS_E2E_REPORT_DIR")
+    or (Path(tempfile.gettempdir()) / "jarvis-e2e-reports")
+)
 
 
 def _version() -> str:
@@ -67,8 +72,8 @@ def write_report(
         "tests": results,
         "summary": summary,
     }
-    E2E_ROOT.mkdir(parents=True, exist_ok=True)
-    path = E2E_ROOT / f"report-{started_at.strftime('%Y%m%d-%H%M%S-%f')}.json"
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    path = REPORTS_DIR / f"report-{started_at.strftime('%Y%m%d-%H%M%S-%f')}.json"
     path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",

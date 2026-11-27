@@ -283,17 +283,17 @@ def begin_loopback_oauth(
     if not descriptor.oauth_scopes:
         raise OAuthFlowError(f"{descriptor.name} OAuth scopes are not configured.")
 
+    from core.connectors import resolve_oauth_client_secret
+
     key = f"connector:{descriptor.id}"
     client_id = (
         os.environ.get(descriptor.client_id_env, "").strip()
         if descriptor.client_id_env
         else ""
     ) or (secret_store.get(f"{key}:client_id") or "").strip()
-    client_secret = (
-        os.environ.get(descriptor.client_secret_env, "").strip()
-        if descriptor.client_secret_env
-        else ""
-    ) or (secret_store.get(f"{key}:client_secret") or "")
+    client_secret = resolve_oauth_client_secret(
+        secret_store, key, descriptor.client_secret_env
+    )
     if descriptor.registration_url and not client_id:
         registration = Request(
             descriptor.registration_url,

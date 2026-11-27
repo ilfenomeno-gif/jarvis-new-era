@@ -1,8 +1,8 @@
-import time
-import subprocess
+import os
 import platform
 import shutil
-import os
+import subprocess
+import time
 from urllib.parse import quote, unquote
 
 try:
@@ -47,8 +47,9 @@ def _steam_library_launch(game_name: str) -> bool:
     """Open Steam, search its Library, and click the visible Play action."""
     try:
         import pyautogui
+
+        from actions.game_updater import _find_steam_path, _is_steam_running, _steam_exe
         from actions.screen_processor import get_element_coordinates, wait_for_text
-        from actions.game_updater import _find_steam_path, _steam_exe, _is_steam_running
 
         if not _is_steam_running():
             steam_path = _find_steam_path()
@@ -98,7 +99,10 @@ def _steam_local_launch(game_name: str) -> bool:
     """Start Steam for license verification, then launch the local game exe."""
     try:
         from actions.game_updater import (
-            _find_game_executable, _find_steam_path, _is_steam_running, _steam_exe,
+            _find_game_executable,
+            _find_steam_path,
+            _is_steam_running,
+            _steam_exe,
         )
         steam_path = _find_steam_path()
         if not steam_path:
@@ -213,11 +217,12 @@ def _launch_windows(app_name: str) -> bool:
         except Exception as e:
             print(f"[open_app] URL launch failed: {e}")
 
-    if shutil.which(app_name) or shutil.which(app_name.split(".")[0]):
+    binary = shutil.which(app_name) or shutil.which(app_name.split(".")[0])
+    if binary:
         try:
             subprocess.Popen(
-                app_name,
-                shell=True,
+                [binary],
+                shell=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -231,19 +236,6 @@ def _launch_windows(app_name: str) -> bool:
             return True
         except Exception:
             pass
-
-    try:
-        import pyautogui
-        pyautogui.PAUSE = 0.1
-        pyautogui.press("win")
-        time.sleep(0.7)
-        pyautogui.write(app_name, interval=0.05)
-        time.sleep(0.9)
-        pyautogui.press("enter")
-        time.sleep(2.5)
-        return True
-    except Exception as e:
-        print(f"[open_app] Start Menu search failed: {e}")
 
     return False
 

@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import atexit
-from collections import deque
 import math
 import os
-from pathlib import Path
 import re
 import socket
 import subprocess
 import threading
 import time
+from collections import deque
+from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
 
@@ -67,6 +67,7 @@ def _resolve_gev_dir(plugin_file: Path) -> Path:
 
 PLUGIN = {
     "name": "gev",
+    "sandboxed": False,
     "description": (
         "Controlla God's Eye View, il globo 3D con aerei, navi e satelliti. "
         "Azioni disponibili: open (apri il globo), open_tab (mostra la scheda GEV "

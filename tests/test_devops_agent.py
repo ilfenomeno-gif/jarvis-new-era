@@ -181,6 +181,8 @@ def test_registered_devops_action_propagates_cooperative_cancellation(monkeypatc
 
 
 def test_registered_action_reports_pull_request_after_confirmation(monkeypatch):
+    # Isolated DevOps test exercises confirmed=True dispatch without keyed HUD approval.
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     from core import devops_agent
     from core.action_loader import discover_actions
 

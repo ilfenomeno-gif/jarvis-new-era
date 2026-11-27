@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 
 from core.guardrails import validate_command
-
 
 PLUGIN = {
     "name": "vscode_control",
@@ -148,7 +148,8 @@ def run(parameters: dict, player=None) -> str:
             "open_terminal o run_task."
         )
 
-    command = ["code"]
+    code_bin = shutil.which("code.cmd") or shutil.which("code") or "code"
+    command = [code_bin]
     if action != "open_app":
         path = str(parameters.get("path", "")).strip()
         if not path:
@@ -156,7 +157,7 @@ def run(parameters: dict, player=None) -> str:
         command.append(path)
 
     try:
-        subprocess.Popen(command, shell=(os.name == "nt"))
+        subprocess.Popen(command, shell=False)
     except FileNotFoundError:
         return (
             "Visual Studio Code non trovato: verificare che sia installato "

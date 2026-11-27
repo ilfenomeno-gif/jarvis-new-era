@@ -1,4 +1,6 @@
+import gc
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -42,7 +44,7 @@ def test_memory_store_preserves_behavior_with_and_without_persistent_connection(
             store.recall("session", "state")
             assert store._thread_connections.entry is entry
         else:
-            assert store._pool_connections == {}
+            assert len(store._pool_connections) == 0
     finally:
         store.close()
 
@@ -71,20 +73,39 @@ def test_memory_store_handles_concurrent_calls(tmp_path, monkeypatch, pooled):
         store.close()
 
 
-def test_memory_store_pool_uses_one_connection_per_thread(tmp_path, monkeypatch):
+def test_memory_store_pool_uses_one_connection_per_thread_and_releases_dead_threads(
+    tmp_path, monkeypatch
+):
     monkeypatch.setenv("JARVIS_MEMORY_POOL", "1")
     store = MemoryStore(tmp_path / "thread-local.sqlite3")
-    barrier = threading.Barrier(4)
+    active_ids = []
+    pool_lock = threading.Lock()
 
-    def connection_id(_index):
-        with store._connection() as connection:
-            barrier.wait(timeout=5)
-            return id(connection)
+    def worker():
+        with store._connection() as c1:
+            id1 = id(c1)
+        with store._connection() as c2:
+            id2 = id(c2)
+        with pool_lock:
+            active_ids.append((id1, id2))
+
+    def _run_workers():
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
 
     try:
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            connections = list(executor.map(connection_id, range(4)))
-        assert len(set(connections)) == 4
-        assert len(store._pool_connections) == 5
+        _run_workers()
+        assert len(active_ids) == 4
+        assert all(id1 == id2 for id1, id2 in active_ids)
+        assert len({id1 for id1, _ in active_ids}) == 4
+
+        deadline = time.monotonic() + 2.0
+        while len(store._pool_connections) > 1 and time.monotonic() < deadline:
+            gc.collect()
+            time.sleep(0.01)
+        assert len(store._pool_connections) <= 1
     finally:
         store.close()

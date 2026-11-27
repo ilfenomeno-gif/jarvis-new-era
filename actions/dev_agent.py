@@ -1,7 +1,10 @@
+import json
+import os
+import re
+import shlex
+import shutil
 import subprocess
 import sys
-import json
-import re
 import time
 from pathlib import Path
 
@@ -24,9 +27,45 @@ MAX_FIX_ATTEMPTS = 5
 MODEL_PLANNER    = "gemini-flash-latest"
 MODEL_WRITER     = "gemini-flash-latest"
 
+def _resolve_project_file(project_dir: Path, rel_path: str) -> Path:
+    """Resolve rel_path strictly inside project_dir; reject escapes and symlinks."""
+    if not isinstance(rel_path, str) or not rel_path.strip() or "\x00" in rel_path:
+        raise ValueError("Invalid project file path.")
+    candidate = Path(rel_path)
+    if candidate.is_absolute():
+        raise PermissionError(f"Absolute file path rejected: {rel_path}")
+    base = Path(project_dir).resolve(strict=False)
+    target = (base / candidate).resolve(strict=False)
+    if not target.is_relative_to(base):
+        raise PermissionError(f"Path traversal outside project_dir rejected: {rel_path}")
+    return target
+
+
+def _ensure_project_venv(project_dir: Path) -> str:
+    """Create or locate an isolated virtualenv inside project_dir/.venv."""
+    venv_dir = Path(project_dir).resolve(strict=False) / ".venv"
+    venv_python = (
+        venv_dir / "Scripts" / "python.exe"
+        if Path(_get_python_exe()).suffix.lower() == ".exe"
+        else venv_dir / "bin" / "python"
+    )
+    if not venv_python.exists():
+        result = subprocess.run(
+            [_get_python_exe(), "-m", "venv", str(venv_dir)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+        )
+        if result.returncode != 0 or not venv_python.exists():
+            raise RuntimeError(f"Could not create project venv: {result.stderr[:200]}")
+    return str(venv_python)
+
+
 def _get_api_key() -> str:
-    with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)["gemini_api_key"]
+    from core.api_keys import gemini_api_key
+
+    key = gemini_api_key(BASE_DIR / "config")
+    if not key:
+        raise RuntimeError("Gemini API key not configured.")
+    return key
 
 
 def _get_model(model_name: str):
@@ -149,10 +188,10 @@ JSON:"""
         raw = _strip_fences(response.text)
         return json.loads(raw)
     except json.JSONDecodeError as e:
-        raise ValueError(f"Planner returned invalid JSON: {e}\nRaw: {response.text[:300]}")
+        raise ValueError(f"Planner returned invalid JSON: {e}\nRaw: {response.text[:300]}") from e
     except Exception as e:
         if _is_rate_limit(e):
-            raise RateLimitError(str(e))
+            raise RateLimitError(str(e)) from e
         raise
 
 def _write_file(
@@ -227,7 +266,7 @@ Code for {file_path}:"""
         response = model.generate_content(prompt)
         code = _strip_fences(response.text)
 
-        full_path = project_dir / file_path
+        full_path = _resolve_project_file(project_dir, file_path)
         full_path.parent.mkdir(parents=True, exist_ok=True)
         full_path.write_text(code, encoding="utf-8")
 
@@ -236,18 +275,29 @@ Code for {file_path}:"""
 
     except Exception as e:
         if _is_rate_limit(e):
-            raise RateLimitError(str(e))
+            raise RateLimitError(str(e)) from e
         raise
 
-def _install_dependencies(dependencies: list[str], project_dir: Path) -> str:
+def _install_dependencies(
+    dependencies: list[str],
+    project_dir: Path,
+    *,
+    confirm_install: bool = False,
+) -> str:
     if not dependencies:
         return "No external dependencies."
+    if not confirm_install:
+        return (
+            "Dependency installation requires explicit confirmation "
+            "(pass confirm_install=True)."
+        )
 
+    venv_python = _ensure_project_venv(project_dir)
     to_install = []
     for dep in dependencies:
         pkg_name = re.split(r"[>=<!]", dep)[0].strip()
         result = subprocess.run(
-            [_get_python_exe(), "-m", "pip", "show", pkg_name],
+            [venv_python, "-m", "pip", "show", pkg_name],
             capture_output=True, text=True
         )
         if result.returncode != 0:
@@ -258,10 +308,10 @@ def _install_dependencies(dependencies: list[str], project_dir: Path) -> str:
     if not to_install:
         return f"All dependencies already installed: {', '.join(dependencies)}"
 
-    print(f"[DevAgent] 📦 Installing: {to_install}")
+    print(f"[DevAgent] 📦 Installing into project venv: {to_install}")
     try:
         result = subprocess.run(
-            [_get_python_exe(), "-m", "pip", "install"] + to_install,
+            [venv_python, "-m", "pip", "install"] + to_install,
             capture_output=True, text=True,
             encoding="utf-8", errors="replace",
             timeout=120, cwd=str(project_dir)
@@ -276,15 +326,19 @@ def _install_dependencies(dependencies: list[str], project_dir: Path) -> str:
 
 def _open_vscode(project_dir: Path) -> bool:
     vscode_candidates = [
-        "code",
+        shutil.which("code.cmd") or shutil.which("code"),
         rf"C:\Users\{Path.home().name}\AppData\Local\Programs\Microsoft VS Code\bin\code.cmd",
         r"C:\Program Files\Microsoft VS Code\bin\code.cmd",
     ]
     for cmd in vscode_candidates:
+        if not cmd:
+            continue
+        if ("\\" in cmd or "/" in cmd) and not Path(cmd).exists():
+            continue
         try:
             subprocess.Popen(
                 [cmd, str(project_dir)],
-                shell=True,
+                shell=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL
             )
@@ -298,15 +352,20 @@ def _open_vscode(project_dir: Path) -> bool:
 def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:
     print(f"[DevAgent] 🚀 Running: {run_command}")
     try:
-        parts = run_command.split()
-        if parts[0].lower() == "python":
-            parts[0] = _get_python_exe()
+        parts = shlex.split(run_command, posix=(os.name != "nt"))
+        if not parts:
+            return "Invalid empty run command."
+        if parts[0].lower() in {"python", "python3"}:
+            venv_dir = Path(project_dir).resolve(strict=False) / ".venv"
+            venv_py = venv_dir / ("Scripts" if os.name == "nt" else "bin") / ("python.exe" if os.name == "nt" else "python")
+            parts[0] = str(venv_py) if venv_py.exists() else _get_python_exe()
 
         result = subprocess.run(
             parts,
             capture_output=True, text=True,
             encoding="utf-8", errors="replace",
             timeout=timeout,
+            shell=False,
             cwd=str(project_dir)
         )
 
@@ -328,8 +387,12 @@ def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:
     except Exception as e:
         return f"Run error: {e}"
 
-def _try_auto_install(error_output: str, project_dir: Path) -> bool:
-    """ModuleNotFoundError varsa eksik paketi otomatik kurmaya çalışır."""
+def _try_auto_install(
+    error_output: str, project_dir: Path, *, confirm_install: bool = False
+) -> bool:
+    """Install missing package into the project's isolated venv only when confirmed."""
+    if not confirm_install:
+        return False
     pattern = re.compile(
         r"No module named ['\"]([a-zA-Z0-9_\-\.]+)['\"]", re.IGNORECASE
     )
@@ -338,10 +401,11 @@ def _try_auto_install(error_output: str, project_dir: Path) -> bool:
         return False
 
     pkg = match.group(1).replace("_", "-").split(".")[0]
-    print(f"[DevAgent] 🔧 Auto-installing missing package: {pkg}")
+    print(f"[DevAgent] 🔧 Auto-installing missing package into project venv: {pkg}")
     try:
+        venv_python = _ensure_project_venv(project_dir)
         result = subprocess.run(
-            [_get_python_exe(), "-m", "pip", "install", pkg],
+            [venv_python, "-m", "pip", "install", pkg],
             capture_output=True, text=True,
             encoding="utf-8", errors="replace",
             timeout=60, cwd=str(project_dir)
@@ -425,7 +489,7 @@ Fixed code for {fix_path}:"""
             response = model.generate_content(prompt)
             fixed = _strip_fences(response.text)
 
-            full_path = project_dir / fix_path
+            full_path = _resolve_project_file(project_dir, fix_path)
             full_path.parent.mkdir(parents=True, exist_ok=True)
             full_path.write_text(fixed, encoding="utf-8")
 
@@ -434,7 +498,7 @@ Fixed code for {fix_path}:"""
 
         except Exception as e:
             if _is_rate_limit(e):
-                raise RateLimitError(str(e))
+                raise RateLimitError(str(e)) from e
             print(f"[DevAgent] ⚠️ Could not fix {fix_path}: {e}")
 
     return updated_codes
@@ -446,6 +510,7 @@ def _build_project(
     timeout: int,
     speak=None,
     player=None,
+    confirm_install: bool = False,
 ) -> str:
 
     def log(msg: str):
@@ -519,7 +584,9 @@ def _build_project(
         return msg
 
     if dependencies:
-        install_result = _install_dependencies(dependencies, project_dir)
+        install_result = _install_dependencies(
+            dependencies, project_dir, confirm_install=confirm_install
+        )
         log(install_result)
 
     _open_vscode(project_dir)
@@ -546,7 +613,9 @@ def _build_project(
 
         error_type = _classify_error(last_output)
         if error_type == "dependency_error" and auto_installs < 3:
-            installed = _try_auto_install(last_output, project_dir)
+            installed = _try_auto_install(
+                last_output, project_dir, confirm_install=confirm_install
+            )
             if installed:
                 auto_installs += 1
                 log("Missing dependency installed, retrying...")
@@ -593,6 +662,7 @@ def dev_agent(
     language     = p.get("language", "python").strip()
     project_name = p.get("project_name", "").strip()
     timeout      = int(p.get("timeout", 30))
+    confirm_install = bool(p.get("confirm_install") or p.get("confirmed", False))
 
     if not description:
         return "Please describe the project you want me to build, sir."
@@ -604,4 +674,5 @@ def dev_agent(
         timeout      = timeout,
         speak        = speak,
         player       = player,
+        confirm_install = confirm_install,
     )

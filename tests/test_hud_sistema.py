@@ -32,7 +32,11 @@ def test_bridge_system_endpoint_fires_callback():
     hud.on_system = lambda a: received.append(a)
     body = json.dumps({"action": "fullscreen"}).encode()
     req = urllib.request.Request(url + "/api/system", data=body,
-                                 headers={"Content-Type": "application/json", "X-HUD": "1"},
+                                 headers={
+                                     "Content-Type": "application/json",
+                                     "X-HUD": "1",
+                                     "X-HUD-Token": hud.auth_token,
+                                 },
                                  method="POST")
     r = urllib.request.urlopen(req, timeout=5)
     time.sleep(0.5)
@@ -47,7 +51,11 @@ def test_bridge_system_endpoint_rejects_bad_body():
     time.sleep(0.5)
     body = json.dumps({"nope": 1}).encode()
     req = urllib.request.Request(url + "/api/system", data=body,
-                                 headers={"Content-Type": "application/json", "X-HUD": "1"},
+                                 headers={
+                                     "Content-Type": "application/json",
+                                     "X-HUD": "1",
+                                     "X-HUD-Token": hud.auth_token,
+                                 },
                                  method="POST")
     try:
         urllib.request.urlopen(req, timeout=5)

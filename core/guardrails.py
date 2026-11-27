@@ -24,30 +24,31 @@ _SHELL_METACHARACTERS = re.compile(r"(?:\||&&|[<>;`]|\$\()")
 _SECRET_PATTERNS = (
     re.compile(r"(?i)(api[_-]?key|password|passwd|secret|token|authorization)(\s*[:=]\s*)[^\s,;]+"),
     re.compile(r"\b(?:sk|ghp|xox[baprs])-?[A-Za-z0-9_-]{16,}\b"),
-    re.compile(r"\b(?:\d[ -]*?){13,19}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
     # Extended set (P4): JWT, AWS access keys, Bearer tokens, GitHub fine-grained PATs.
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b"),  # JWT
     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),                                       # AWS access key id
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b"),                            # Bearer token
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),                                    # GitHub fine-grained PAT
 )
+_CARD_CANDIDATE_RE = re.compile(r"\b(?:\d[ -]?){12,18}\d\b")
+_CARD_IIN_RE = re.compile(r"^(?:4|5[1-5]|2(?:2[2-9]|[3-6]\d|7[01]|720)|3[47]|6(?:011|5))")
 _ALLOWED_USER_EXECUTABLES = {
     "brightnessctl", "ffmpeg", "ffprobe", "ollama", "open", "osascript",
     "netsh", "pactl",
-    "python", "python.exe", "steam", "steam.exe", "tasklist", "wmctrl",
+    "steam", "steam.exe", "tasklist", "wmctrl",
     "which", "xrandr", "pgrep", "xdg-open", "gtk-launch", "notepad.exe",
-    "code", "systemctl", "schtasks", "launchctl", "crontab",
-    "ufw", "firewall-cmd", "iptables", "pkexec", "nmcli", "xset",
+    "code", "systemctl", "launchctl", "crontab",
+    "ufw", "firewall-cmd", "nmcli", "xset",
     "networksetup", "pmset", "msg",
-    # GEV: node.exe per avvio locale God's Eye View
-    "node", "node.exe", "git", "git.exe", "gh", "gh.exe",
-    "python3", "python3.exe", "pytest", "pytest.exe",
-    "pip", "pip.exe", "npm", "npm.cmd",
+    "git", "git.exe", "gh", "gh.exe", "pytest", "pytest.exe",
 }
 
-# Shells are available only to trusted internal actions, never to run_task.
+# Shells and language runtimes are available only to trusted internal actions.
 _INTERNAL_EXECUTABLES = {
     "chrome.exe", "magnify.exe", "cmd", "cmd.exe", "powershell", "powershell.exe",
+    "python", "python.exe", "python3", "python3.exe", "pip", "pip.exe",
+    "node", "node.exe", "npm", "npm.cmd",
 }
 
 
@@ -125,8 +126,14 @@ def validate_command(
     if isinstance(command, str):
         executable_match = re.match(r'^\s*(?:"([^"]+)"|(\S+))', command)
         executable = next((part for part in executable_match.groups() if part), "") if executable_match else ""
-    else:
-        executable = str(command[0]) if command else ""
+        if ntpath.basename(executable).casefold() in {"docker", "docker.exe"}:
+            if internal and _sandbox_docker_command(command):
+                return
+            raise PermissionError("Blocked: Docker is restricted to the internal sandbox")
+        raise PermissionError("Blocked: string commands are not allowed; pass an explicit argument list")
+    if not isinstance(command, (list, tuple)) or not command:
+        raise PermissionError("Blocked: command must be a non-empty argument sequence")
+    executable = str(command[0])
     if ntpath.basename(executable).casefold() in {"docker", "docker.exe"}:
         if internal and _sandbox_docker_command(command):
             return
@@ -135,13 +142,12 @@ def validate_command(
         raise PermissionError("Blocked: shell metacharacters are not allowed")
     if _BLOCKED_COMMAND.search(text):
         raise PermissionError("Blocked: dangerous command rejected by the security policy")
-    if isinstance(command, (list, tuple)) and command:
-        executable = Path(str(command[0])).name.lower()
-        allowed = _ALLOWED_USER_EXECUTABLES
-        if internal:
-            allowed = allowed | _INTERNAL_EXECUTABLES
-        if executable not in allowed and not _is_launcher_game_executable(command):
-            raise PermissionError(f"Blocked: executable '{executable}' is not whitelisted")
+    executable = Path(str(command[0])).name.lower()
+    allowed = _ALLOWED_USER_EXECUTABLES
+    if internal:
+        allowed = allowed | _INTERNAL_EXECUTABLES
+    if executable not in allowed and not _is_launcher_game_executable(command):
+        raise PermissionError(f"Blocked: executable '{executable}' is not whitelisted")
 
 
 def guarded_run(command, *args, **kwargs):
@@ -171,10 +177,63 @@ def install_subprocess_guards() -> None:
     subprocess.Popen = guarded_popen
 
 
-def resolve_safe_path(raw_path: str | Path, *, allow_policy_file: bool = False,
-                      allow_plugin_dir: bool = False) -> Path:
-    normalized = os.path.expandvars(os.fspath(raw_path)).strip().strip('"')
-    return Path(normalized).expanduser().resolve()
+def resolve_safe_path(
+    raw_path: str | Path,
+    *,
+    base_dir: str | Path | None = None,
+    allow_policy_file: bool = False,
+    allow_plugin_dir: bool = False,
+    allow_config_dir: bool = False,
+) -> Path:
+    raw = os.fspath(raw_path).strip().strip('"').strip("'")
+    if not raw or "\x00" in raw:
+        raise PermissionError("Blocked: invalid path")
+    resolved = Path(raw).expanduser().resolve(strict=False)
+
+    plugins_dir = (BASE_DIR / "plugins").resolve()
+    config_dir = (BASE_DIR / "config").resolve()
+    git_dir = (BASE_DIR / ".git").resolve()
+    policy_dir = (BASE_DIR / "regole e vincoli").resolve()
+
+    if resolved.is_relative_to(git_dir) or any(part.casefold() == ".git" for part in resolved.parts):
+        raise PermissionError("Blocked: access to .git metadata is forbidden")
+    name_lower = resolved.name.casefold()
+    if name_lower == ".env" or name_lower.startswith(".env."):
+        raise PermissionError("Blocked: access to .env files is forbidden")
+    if not allow_plugin_dir and resolved.is_relative_to(plugins_dir):
+        raise PermissionError("Blocked: access to plugins directory is forbidden")
+    if not allow_config_dir and resolved.is_relative_to(config_dir):
+        raise PermissionError("Blocked: access to config directory is forbidden")
+    if not allow_policy_file and (
+        resolved.is_relative_to(policy_dir)
+        or name_lower.startswith("regole e vincoli")
+    ):
+        raise PermissionError("Blocked: access to security policy files is forbidden")
+    if base_dir is not None:
+        allowed_base = Path(base_dir).expanduser().resolve(strict=False)
+        if not resolved.is_relative_to(allowed_base):
+            raise PermissionError("Blocked: path escapes allowed base directory")
+    return resolved
+
+
+def _is_luhn_valid(digits: str) -> bool:
+    total = 0
+    for idx, ch in enumerate(reversed(digits)):
+        d = int(ch)
+        if idx % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return total % 10 == 0
+
+
+def _redact_card_match(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    digits = re.sub(r"[ -]", "", raw)
+    if 13 <= len(digits) <= 19 and _CARD_IIN_RE.match(digits) and _is_luhn_valid(digits):
+        return "[REDACTED]"
+    return raw
 
 
 def redact_sensitive(value):
@@ -191,7 +250,7 @@ def redact_sensitive(value):
             if match.lastindex and match.lastindex >= 2
             else "[REDACTED]"
         ), redacted)
-    return redacted
+    return _CARD_CANDIDATE_RE.sub(_redact_card_match, redacted)
 
 
 def redact_memory_file(path: Path) -> None:

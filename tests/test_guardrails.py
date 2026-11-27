@@ -17,17 +17,49 @@ from core.guardrails import validate_command
     [
         ["git", "status"],
         ["gh", "copilot", "suggest", "Explain this code"],
-        ["python", "-V"],
-        ["python3", "-V"],
         ["pytest", "tests", "-q"],
-        ["pip", "--version"],
         ["code", "--version"],
-        ["node", "--version"],
-        ["npm", "--version"],
     ],
 )
 def test_development_commands_are_allowed(command):
     validate_command(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["python", "-V"],
+        ["python3", "-V"],
+        ["pip", "--version"],
+        ["node", "--version"],
+        ["npm", "--version"],
+        ["schtasks", "/query"],
+        ["pkexec", "id"],
+        ["iptables", "-L"],
+    ],
+)
+def test_interpreters_and_privileged_tools_rejected_for_user_commands(command):
+    with pytest.raises(PermissionError, match="not whitelisted"):
+        validate_command(command)
+
+
+def test_string_commands_are_rejected():
+    with pytest.raises(PermissionError, match="string commands are not allowed"):
+        validate_command("git status")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["python", "-V"],
+        ["python3", "-V"],
+        ["pip", "--version"],
+        ["node", "--version"],
+        ["npm", "--version"],
+    ],
+)
+def test_interpreters_remain_available_to_internal_actions(command):
+    validate_command(command, internal=True)
 
 
 @pytest.mark.parametrize(

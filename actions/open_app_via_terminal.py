@@ -32,8 +32,14 @@ def open_app_via_terminal(parameters: dict | None = None) -> str:
         return "Serve una conferma esplicita per avviare il comando."
     if os.name != "nt":
         raise RuntimeError("L'apertura tramite terminale è supportata solo su Windows.")
-    subprocess.Popen(command, shell=True, stdin=subprocess.DEVNULL,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    target = command.split()[1]
+    subprocess.Popen(
+        ["cmd.exe", "/c", "start", "", target],
+        shell=False,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
     return f"Ho richiesto l'avvio tramite terminale: {command}. L'apertura della finestra non è verificata."
 
 

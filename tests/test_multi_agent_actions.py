@@ -30,6 +30,8 @@ def test_voice_routing_is_opt_in(monkeypatch, phrase, expected):
 
 
 def test_discovery_and_dispatch_are_gated(monkeypatch, tmp_path):
+    # Isolated feature-flag test exercises direct dispatch without keyed HUD approval.
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     action = tmp_path / "test_action.py"
     action.write_text(
         'FEATURE_FLAG = "JARVIS_MULTI_AGENT"\n'
@@ -102,6 +104,8 @@ def test_coder_action_returns_clean_message_when_local_provider_overloaded(monke
 
 
 def test_bundled_actions_are_registered_only_when_enabled(monkeypatch):
+    # Isolated feature-flag test exercises direct dispatch without keyed HUD approval.
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     directory = Path(__file__).resolve().parents[1] / "actions"
     expected = {"deep_research", "multi_agent_coder", "delegate_research", "orchestrate_agents"}
     monkeypatch.delenv("JARVIS_MULTI_AGENT", raising=False)

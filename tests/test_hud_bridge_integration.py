@@ -11,9 +11,9 @@ from urllib.request import Request, urlopen
 from PyQt6.QtCore import QUrl
 from PyQt6.QtWebEngineCore import QWebEngineSettings
 
-import main
 import core.gev_chrome
 import core.hud_bridge
+import main
 from core.hud_bridge import HudBridge
 from ui import MainWindow, _configure_iris_page, _HudBrowserPage
 
@@ -486,6 +486,7 @@ def test_bridge_serves_hud_forwards_chat_and_releases_port():
             headers={
                 "Content-Type": "application/json",
                 "X-HUD": "1",
+                "X-HUD-Token": bridge.auth_token,
             },
             method="POST",
         )
@@ -501,6 +502,7 @@ def test_bridge_serves_hud_forwards_chat_and_releases_port():
             headers={
                 "Content-Type": "application/json",
                 "X-HUD": "1",
+                "X-HUD-Token": bridge.auth_token,
             },
             method="POST",
         )
@@ -588,7 +590,7 @@ def test_bridge_hud_receives_runtime_and_assistant_state():
 
     try:
         bridge.start(window="none")
-        with urlopen(bridge.url + "events", timeout=2) as response:
+        with urlopen(bridge.url + f"events?token={bridge.auth_token}", timeout=2) as response:
             event = json.loads(response.readline().decode("utf-8")[6:])
         assert event["type"] == "hello"
         assert event["state"] == "thinking"
@@ -692,7 +694,10 @@ def test_task_hud_snapshot_and_result_endpoints_are_local_and_redacted():
 
     try:
         bridge.start(window="none")
-        request = Request(bridge.url + "api/tasks", headers={"X-HUD": "1"})
+        request = Request(
+            bridge.url + "api/tasks",
+            headers={"X-HUD": "1", "X-HUD-Token": bridge.auth_token},
+        )
         with urlopen(request, timeout=2) as response:
             tasks = json.loads(response.read())["tasks"]
         assert tasks == [{
@@ -707,7 +712,7 @@ def test_task_hud_snapshot_and_result_endpoints_are_local_and_redacted():
 
         request = Request(
             bridge.url + f"api/tasks/{task_id}",
-            headers={"X-HUD": "1"},
+            headers={"X-HUD": "1", "X-HUD-Token": bridge.auth_token},
         )
         with urlopen(request, timeout=2) as response:
             task = json.loads(response.read())["task"]
@@ -719,7 +724,16 @@ def test_task_hud_snapshot_and_result_endpoints_are_local_and_redacted():
         except HTTPError as exc:
             assert exc.code == 403
         else:
-            raise AssertionError("Task API accepted a request without X-HUD")
+            raise AssertionError("Task API accepted a request without X-HUD-Token")
+        try:
+            urlopen(
+                Request(bridge.url + f"api/tasks/{task_id}", headers={"X-HUD": "1"}),
+                timeout=2,
+            )
+        except HTTPError as exc:
+            assert exc.code == 403
+        else:
+            raise AssertionError("Task API accepted X-HUD without X-HUD-Token")
     finally:
         bridge.stop()
 

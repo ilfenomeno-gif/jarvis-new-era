@@ -140,6 +140,7 @@ def test_new_action_modules_are_registered_and_routed_for_requests():
 
 
 def test_terminal_agent_output_flows_through_jarvis_live_tool_dispatch(monkeypatch, tmp_path):
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     import main
 
     class FakeUI:
@@ -291,7 +292,8 @@ def test_web_research_returns_narrative_without_displaying_raw_results(monkeypat
     assert all("https://" not in message for message in logs)
 
 
-def test_browser_action_uses_isolated_browser_with_confirmation_and_mock():
+def test_browser_action_uses_isolated_browser_with_confirmation_and_mock(monkeypatch):
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     registry = _registry()
     mock = MockBrowser(elements={"button.world"})
     browser = BrowserAutomation(mock)
@@ -330,7 +332,8 @@ def test_browser_action_uses_isolated_browser_with_confirmation_and_mock():
     browser.close()
 
 
-def test_browser_action_reads_bounded_page_text_after_confirmation():
+def test_browser_action_reads_bounded_page_text_after_confirmation(monkeypatch):
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     registry = _registry()
     mock = MockBrowser(elements={"body"})
     mock.text_by_selector["body"] = "The page says hello."
@@ -350,7 +353,8 @@ def test_browser_action_reads_bounded_page_text_after_confirmation():
     browser.close()
 
 
-def test_browser_action_can_click_exact_accessible_text_after_confirmation():
+def test_browser_action_can_click_exact_accessible_text_after_confirmation(monkeypatch):
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     registry = _registry()
     mock = MockBrowser(elements={"Rifiuta tutto"})
     browser = BrowserAutomation(mock)
@@ -371,6 +375,7 @@ def test_browser_action_can_click_exact_accessible_text_after_confirmation():
 def test_jarvis_live_requires_matching_confirmation_before_browser_action(
     monkeypatch,
 ):
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     import main
 
     class FakeUI:
@@ -429,6 +434,7 @@ def test_jarvis_live_requires_matching_confirmation_before_browser_action(
 
 
 def test_computer_agent_and_chatbot_plan_are_injected_into_action_registry(tmp_path, monkeypatch):
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     import core.computer_use as computer_use
     import core.confirm as confirm
 

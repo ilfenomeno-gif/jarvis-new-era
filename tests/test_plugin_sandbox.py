@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from core.plugin_sandbox import SandboxError, run_sandboxed
 from core.plugin_loader import discover_plugins
+from core.plugin_sandbox import SandboxError, run_sandboxed
 
 
 def _write_plugin(tmp_path: Path, name: str, body: str, sandboxed=True) -> Path:
@@ -100,7 +100,7 @@ def test_missing_file_and_missing_worker(tmp_path):
         run_sandboxed(tmp_path / "ghost.py", {})
 
 
-# ── loader integration: sandboxed flag is read and routed ────────────────────
+# ── loader integration: sandboxed flag defaults True and routes safely ─────────
 def test_loader_marks_and_routes_sandboxed_plugin(tmp_path):
     _write_plugin(tmp_path, "sand", '''
         PLUGIN = {"name": "sand", "description": "d",
@@ -109,17 +109,27 @@ def test_loader_marks_and_routes_sandboxed_plugin(tmp_path):
         def run(parameters):
             return "sandboxed result"
     ''')
+    _write_plugin(tmp_path, "default_sand", '''
+        PLUGIN = {"name": "default_sand", "description": "d",
+                  "parameters": {"type": "OBJECT", "properties": {}}}
+        def run(parameters):
+            return "default sandboxed result"
+    ''')
     _write_plugin(tmp_path, "inline", '''
         PLUGIN = {"name": "inline", "description": "d",
-                  "parameters": {"type": "OBJECT", "properties": {}}}
+                  "parameters": {"type": "OBJECT", "properties": {}},
+                  "sandboxed": False}
         def run(parameters):
             return "inline result"
     ''')
     registry = discover_plugins(tmp_path, core_tool_names=set(), logger=lambda m: None)
     sand = registry._plugins["sand"]
+    default_sand = registry._plugins["default_sand"]
     inline = registry._plugins["inline"]
     assert sand.sandboxed is True
+    assert default_sand.sandboxed is True
     assert inline.sandboxed is False
-    # sandboxed runs via subprocess; inline runs in-process
+    # sandboxed runs via subprocess; explicit sandboxed=False runs in-process
     assert registry.run("sand", {}) == "sandboxed result"
+    assert registry.run("default_sand", {}) == "default sandboxed result"
     assert registry.run("inline", {}) == "inline result"

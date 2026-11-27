@@ -45,3 +45,4 @@ desktop.ini
 *.bak
 
 third_party/stable-fast-3d/
+/tests/e2e/reports/
