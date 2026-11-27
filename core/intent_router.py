@@ -4,8 +4,23 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from actions.game_updater import _KNOWN_APPIDS
-from memory.memory_manager import load_memory, update_memory
+
+def _known_appids():
+    from actions.game_updater import _KNOWN_APPIDS
+
+    return _KNOWN_APPIDS
+
+
+def _load_memory():
+    from memory.memory_manager import load_memory
+
+    return load_memory()
+
+
+def _update_memory(patch: dict):
+    from memory.memory_manager import update_memory
+
+    return update_memory(patch)
 
 _GAME_WORDS = re.compile(r"\b(gioco|giochi|game|games|steam|epic|launcher|videogioco|videogame)\b", re.I)
 _FILE_WORDS = re.compile(r"\b(file|cartella|directory|documento|document|pdf|immagine|foto|testo|txt|csv|excel|word)\b", re.I)
@@ -47,7 +62,7 @@ class IntentDecision:
 
 def _remembered_category(target: str) -> tuple[str, str]:
     key = _memory_key(target)
-    memory = load_memory()
+    memory = _load_memory()
     entry = memory.get("notes", {}).get(f"target_intent_{key}", {})
     value = entry.get("value", "") if isinstance(entry, dict) else str(entry)
     if value.startswith("game:"):
@@ -64,7 +79,7 @@ def _memory_key(target: str) -> str:
 
 def _save_association(target: str, category: str, launcher: str = "") -> None:
     value = f"{category}:{launcher}" if launcher else category
-    update_memory({"notes": {f"target_intent_{_memory_key(target)}": {"value": value}}})
+    _update_memory({"notes": {f"target_intent_{_memory_key(target)}": {"value": value}}})
 
 
 def remember_explicit_intent(request: str, target: str) -> None:
@@ -87,9 +102,10 @@ def classify_target(target: str, request: str = "") -> IntentDecision:
     explicit_game = bool(_GAME_WORDS.search(request))
     explicit_file = bool(_FILE_WORDS.search(request))
     target_key = target.casefold()
-    exact_game = target_key in _KNOWN_APPIDS
+    known_appids = _known_appids()
+    exact_game = target_key in known_appids
     partial_game = (
-        any(target_key in name or name in target_key for name in _KNOWN_APPIDS)
+        any(target_key in name or name in target_key for name in known_appids)
         or target_key in _GAME_ALIASES
     )
     path_like = bool(Path(target).suffix) or any(token in target for token in ("\\", "/", ":"))
@@ -119,8 +135,9 @@ def route_tool(name: str, args: dict, request: str = "") -> IntentDecision | Non
               or args.get("file_path") or args.get("query")
               or args.get("instruction") or "").strip()
     request_key = request.casefold()
+    known_appids = _known_appids()
     request_game = next(
-        (name for name in (*_KNOWN_APPIDS.keys(), *_GAME_ALIASES) if name in request_key),
+        (name for name in (*known_appids.keys(), *_GAME_ALIASES) if name in request_key),
         "",
     )
     if request_game and name in {"file_processor", "file_controller", "web_search"}:

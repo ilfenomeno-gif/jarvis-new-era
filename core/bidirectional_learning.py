@@ -1,9 +1,20 @@
 """Recognize explicit user feedback without guessing arbitrary personal facts."""
 from __future__ import annotations
 
-import re
 import hashlib
-from memory.memory_manager import load_user_profile, update_user_profile
+import re
+
+
+def load_user_profile():
+    from memory.memory_manager import load_user_profile as _load_user_profile
+
+    return _load_user_profile()
+
+
+def update_user_profile(group: str, key: str, value: str) -> None:
+    from memory.memory_manager import update_user_profile as _update_user_profile
+
+    _update_user_profile(group, key, value)
 
 _SHORT = re.compile(r"\b(?:sii|sia|rispondi|parla|risposte?)\s+(?:più|piu)\s+(?:breve|brevi|conciso|concisa|concise|concisi)\b|\b(?:odio|non mi piacciono)\s+le\s+risposte\s+lunghe\b", re.I)
 _FORMAL = re.compile(r"\b(?:parla|sii|sia|rispondi)\s+(?:più|piu)\s+formal(?:mente|e)\b", re.I)

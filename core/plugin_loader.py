@@ -20,7 +20,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from core.guardrails import resolve_safe_path
-from memory.config_manager import get_plugin_enabled
+
+
+def get_plugin_enabled(name: str) -> bool:
+    """Lazy wrapper avoiding a top-level core -> memory import cycle."""
+    from memory.config_manager import get_plugin_enabled as _get_plugin_enabled
+
+    return _get_plugin_enabled(name)
 
 _NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
 _DEFAULT_PARAMS = {"type": "OBJECT", "properties": {}}
