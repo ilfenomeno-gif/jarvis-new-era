@@ -1,9 +1,9 @@
 import os
+import platform
 import re
 import shutil
-import platform
-from pathlib import Path
 from datetime import datetime
+from pathlib import Path
 
 try:
     import send2trash
@@ -135,8 +135,45 @@ def _restore_from_trash(original: Path) -> str:
             f"automatically, but it is there and can be restored by hand.")
 
 
-def _is_safe_path(target: Path) -> bool:
-    """Verilen path _SAFE_ROOTS içinde mi? Değilse işlemi reddet."""
+def _is_safe_path(target: Path, *, base_dir: Path | None = None) -> bool:
+    """Validate canonical path against sensitive app/system roots via resolve_safe_path."""
+    from core.guardrails import resolve_safe_path
+
+    raw_text = os.fspath(target)
+    if not raw_text or "\x00" in raw_text:
+        return False
+    if re.search(r"%[^%\s]+%|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?", raw_text):
+        return False
+    try:
+        resolved = resolve_safe_path(
+            target,
+            base_dir=base_dir,
+            allow_policy_file=False,
+            allow_plugin_dir=False,
+            allow_config_dir=False,
+        )
+    except (PermissionError, OSError, ValueError):
+        return False
+
+    if _OS == "Windows":
+        system_roots = [
+            Path(os.environ.get("SystemRoot", r"C:\Windows")),
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")),
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")),
+            Path(os.environ.get("ProgramData", r"C:\ProgramData")),
+        ]
+    elif _OS == "Darwin":
+        system_roots = [Path("/System"), Path("/Library"), Path("/etc"), Path("/usr"), Path("/bin"), Path("/sbin")]
+    else:
+        system_roots = [Path("/etc"), Path("/usr"), Path("/bin"), Path("/sbin"), Path("/boot"), Path("/sys"), Path("/proc")]
+
+    for sys_root in system_roots:
+        try:
+            sys_resolved = sys_root.resolve(strict=False)
+        except OSError:
+            continue
+        if resolved.is_relative_to(sys_resolved):
+            return False
     return True
 
 def _get_desktop() -> Path:

@@ -47,6 +47,8 @@ def test_router_routes_explicit_terminal_launch_only(phrase, expected):
 
 
 def test_confirmation_is_bound_and_si_launches_once(monkeypatch):
+    # Isolated terminal launch test exercises legacy voice confirmation without keyed HUD.
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     calls = []
     launched = threading.Event()
     monkeypatch.setattr(launch.subprocess, "Popen", lambda *args, **kwargs: (
@@ -108,6 +110,8 @@ def test_voice_confirmation_is_routed_to_queue(answer):
 
 
 def test_local_confirmation_uses_pending_command(monkeypatch):
+    # Isolated terminal launch test exercises legacy voice confirmation without keyed HUD.
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     launched = threading.Event()
     calls = []
     monkeypatch.setattr(launch.subprocess, "Popen", lambda *args, **kwargs: (
@@ -135,6 +139,8 @@ def test_local_confirmation_uses_pending_command(monkeypatch):
 
 
 def test_fifo_moves_on_while_process_launch_is_blocked(monkeypatch):
+    # Isolated terminal launch test exercises user_confirmed=True dispatch without keyed HUD.
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     next_command = threading.Event()
     launch_called = threading.Event()
     release = threading.Event()

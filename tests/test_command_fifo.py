@@ -207,6 +207,8 @@ def test_late_watchdog_callback_cannot_interrupt_idle_worker(monkeypatch, caplog
 
 
 def test_confirmed_terminal_runs_in_background_while_fifo_opens_notepad(monkeypatch, tmp_path):
+    # Isolated FIFO test exercises confirmed=True dispatch without keyed HUD approval.
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     import main
     from actions import app_launcher
     from core.action_loader import discover_actions

@@ -111,6 +111,8 @@ def test_router_selects_notes_actions(phrase, expected):
 
 
 def test_discovery_and_destructive_confirmation(monkeypatch):
+    # Isolated voice-confirmation test exercises legacy JarvisLive confirmation without keyed HUD.
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
     import main
 
     registry = discover_actions(Path(main.BASE_DIR) / "actions", logger=lambda _message: None)

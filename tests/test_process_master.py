@@ -20,6 +20,12 @@ from core import process_master, symbiosis_hub
 from core.action_loader import discover_actions
 
 
+@pytest.fixture(autouse=True)
+def _default_legacy_process_confirm(monkeypatch):
+    # Legacy process_master tests exercise confirm.request/voice confirmation unless overridden.
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
+
+
 class FakeProcess:
     def __init__(
         self,

@@ -171,10 +171,43 @@ def install_subprocess_guards() -> None:
     subprocess.Popen = guarded_popen
 
 
-def resolve_safe_path(raw_path: str | Path, *, allow_policy_file: bool = False,
-                      allow_plugin_dir: bool = False) -> Path:
-    normalized = os.path.expandvars(os.fspath(raw_path)).strip().strip('"')
-    return Path(normalized).expanduser().resolve()
+def resolve_safe_path(
+    raw_path: str | Path,
+    *,
+    base_dir: str | Path | None = None,
+    allow_policy_file: bool = False,
+    allow_plugin_dir: bool = False,
+    allow_config_dir: bool = False,
+) -> Path:
+    raw = os.fspath(raw_path).strip().strip('"').strip("'")
+    if not raw or "\x00" in raw:
+        raise PermissionError("Blocked: invalid path")
+    resolved = Path(raw).expanduser().resolve(strict=False)
+
+    plugins_dir = (BASE_DIR / "plugins").resolve()
+    config_dir = (BASE_DIR / "config").resolve()
+    git_dir = (BASE_DIR / ".git").resolve()
+    policy_dir = (BASE_DIR / "regole e vincoli").resolve()
+
+    if resolved.is_relative_to(git_dir) or any(part.casefold() == ".git" for part in resolved.parts):
+        raise PermissionError("Blocked: access to .git metadata is forbidden")
+    name_lower = resolved.name.casefold()
+    if name_lower == ".env" or name_lower.startswith(".env."):
+        raise PermissionError("Blocked: access to .env files is forbidden")
+    if not allow_plugin_dir and resolved.is_relative_to(plugins_dir):
+        raise PermissionError("Blocked: access to plugins directory is forbidden")
+    if not allow_config_dir and resolved.is_relative_to(config_dir):
+        raise PermissionError("Blocked: access to config directory is forbidden")
+    if not allow_policy_file and (
+        resolved.is_relative_to(policy_dir)
+        or name_lower.startswith("regole e vincoli")
+    ):
+        raise PermissionError("Blocked: access to security policy files is forbidden")
+    if base_dir is not None:
+        allowed_base = Path(base_dir).expanduser().resolve(strict=False)
+        if not resolved.is_relative_to(allowed_base):
+            raise PermissionError("Blocked: path escapes allowed base directory")
+    return resolved
 
 
 def redact_sensitive(value):
