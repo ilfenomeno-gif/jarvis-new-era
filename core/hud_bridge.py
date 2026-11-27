@@ -13,12 +13,12 @@ Uso minimo:
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import platform
 import queue
-import shutil
 import subprocess
 import sys
 import threading
@@ -83,7 +83,7 @@ class HudBridge:
         self._speak_timer: threading.Timer | None = None
         self._server: ThreadingHTTPServer | None = None
         self._stop = threading.Event()
-        self._gpu_ok = shutil.which("nvidia-smi") is not None
+        self._gpu_ok = os.name == "nt"
 
     # ------------------------------------------------------------------ API pubblica
     @property
@@ -381,24 +381,19 @@ class HudBridge:
         msg = json.dumps(payload)
         with self._lock:
             for q in list(self._clients):
-                try:
+                with contextlib.suppress(queue.Full):
                     q.put_nowait(msg)
-                except queue.Full:
-                    pass
 
     def _read_gpu(self) -> float | None:
         if not self._gpu_ok:
             return None
-        try:
-            out = subprocess.run(
-                ["nvidia-smi", "--query-gpu=utilization.gpu,name", "--format=csv,noheader,nounits"],
-                capture_output=True, text=True, timeout=3, creationflags=_NO_WINDOW,
-            ).stdout.strip().splitlines()[0]
-            util, name = [x.strip() for x in out.split(",", 1)]
-            self._gpu_name = name
-            return float(util)
-        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        from core.gpu_metrics import read_nvidia_gpu_metrics
+
+        metrics = read_nvidia_gpu_metrics()
+        if metrics.utilization is None:
             return None
+        self._gpu_name = metrics.name
+        return metrics.utilization
 
     def _stats_loop(self) -> None:
         last_net, last_t = None, time.time()
@@ -415,10 +410,8 @@ class HudBridge:
                     s["processes"] = len(psutil.pids())
                 except (OSError, psutil.Error):
                     pass
-                try:
+                with contextlib.suppress(OSError, psutil.Error):
                     s["disk"] = psutil.disk_usage(anchor).percent
-                except (OSError, psutil.Error):
-                    pass
                 try:
                     io = psutil.net_io_counters()
                 except (OSError, psutil.Error):

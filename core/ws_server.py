@@ -21,7 +21,7 @@ _BASE_DIR = Path(__file__).resolve().parent.parent
 _CONFIG_PATH = _BASE_DIR / "config" / "api_keys.json"
 _LOG_PATH = _BASE_DIR / "logs" / "ws_server.log"
 _HOST = "127.0.0.1"
-_PORT = 8765
+_PORT = 8766
 _LOG_MAX_BYTES = 1_000_000
 _LOG_BACKUP_COUNT = 3
 

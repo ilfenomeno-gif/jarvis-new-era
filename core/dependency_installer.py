@@ -23,7 +23,6 @@ _MODULE_ALIASES = {
     "pptx": "python-pptx",
     "docx": "python-docx",
     "google.genai": "google-genai",
-    "google.generativeai": "google-generativeai",
 }
 
 

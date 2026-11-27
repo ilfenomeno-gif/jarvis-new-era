@@ -267,7 +267,7 @@ def test_start_server_uses_mocked_serve_and_stop_closes_it(
         while not serve.called:
             await asyncio.sleep(0)
         serve.assert_called_once()
-        assert serve.call_args.args[1:] == ("127.0.0.1", 8765)
+        assert serve.call_args.args[1:] == ("127.0.0.1", 8766)
         await ws_server.stop_server()
         await task
 
