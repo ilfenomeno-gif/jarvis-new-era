@@ -8,6 +8,7 @@ through ``SecretStore``. Lifecycle: enable -> authenticate -> scope -> revoke.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -112,11 +113,28 @@ class ConnectorDescriptor:
                         )
 
     @classmethod
-    def from_dict(cls, data: dict) -> "ConnectorDescriptor":
+    def from_dict(cls, data: dict) -> ConnectorDescriptor:
         known = {k: data[k] for k in cls.__dataclass_fields__ if k in data}
         descriptor = cls(**known)
         descriptor.validate()
         return descriptor
+
+
+def resolve_oauth_client_secret(
+    secret_store: SecretStore,
+    key: str,
+    env_name: str = "",
+) -> str:
+    """Return OAuth client secret preferring DPAPI SecretStore over os.environ."""
+    stored = (secret_store.get(f"{key}:client_secret") or "").strip()
+    if stored:
+        return stored
+    if env_name:
+        stored_env = (secret_store.get(env_name) or "").strip()
+        if stored_env:
+            return stored_env
+        return os.environ.get(env_name, "").strip()
+    return ""
 
 
 class ConnectorAuth:
@@ -191,11 +209,9 @@ class SecretStoreAuth(ConnectorAuth):
             if descriptor.client_id_env
             else ""
         ) or (self._secrets.get(f"{key}:client_id") or "").strip()
-        client_secret = (
-            os.environ.get(descriptor.client_secret_env, "").strip()
-            if descriptor.client_secret_env
-            else ""
-        ) or (self._secrets.get(f"{key}:client_secret") or "")
+        client_secret = resolve_oauth_client_secret(
+            self._secrets, key, descriptor.client_secret_env
+        )
         return client_id, client_secret
 
     def save_oauth_credentials(
@@ -641,10 +657,8 @@ class ConnectorRegistry:
         ok, reason = self.tool_ready(tool_ref)
         descriptor = None
         scope = None
-        try:
+        with contextlib.suppress(ConnectorError):
             descriptor, scope = self.tool_scope(tool_ref)
-        except ConnectorError:
-            pass
         connector_id = descriptor.id if descriptor else None
         if not ok:
             self._audit.record(tool=tool_ref, connector=connector_id, skill=skill, scope=scope,

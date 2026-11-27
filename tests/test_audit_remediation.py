@@ -324,3 +324,90 @@ def test_a07_a08_memory_pool_default_and_idle_no_subprocess(tmp_path, monkeypatc
     )
     hud = HudBridge(port=0)
     hud._read_gpu()
+
+
+def test_oauth_client_secret_prefers_secret_store_over_env(tmp_path, monkeypatch):
+    import contextlib
+    import socket
+    from urllib.parse import parse_qs, urlencode, urlsplit
+    from urllib.request import urlopen
+
+    from core.connectors import ConnectorRegistry, resolve_oauth_client_secret
+    from core.oauth_flow import begin_loopback_oauth
+    from core.secret_store import SecretBackend, SecretStore
+
+    class _XorBackend(SecretBackend):
+        def protect(self, data: bytes) -> bytes:
+            return bytes(b ^ 0x5A for b in data)
+
+        def unprotect(self, data: bytes) -> bytes:
+            return bytes(b ^ 0x5A for b in data)
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    catalog = Path(__file__).resolve().parents[1] / "connectors" / "catalog"
+    cases = [
+        ("github", "JARVIS_GITHUB_CLIENT_ID", "JARVIS_GITHUB_CLIENT_SECRET", "gh-client-id"),
+        (
+            "google-workspace",
+            "JARVIS_GOOGLE_CLIENT_ID",
+            "JARVIS_GOOGLE_CLIENT_SECRET",
+            "goog-id.apps.googleusercontent.com",
+        ),
+    ]
+
+    for connector_id, id_env, secret_env, client_id_val in cases:
+        secrets = SecretStore(tmp_path / f"{connector_id}_secrets.json", _XorBackend())
+        registry = ConnectorRegistry(
+            tmp_path / f"{connector_id}_state.json",
+            secrets,
+            AuditLog(tmp_path / f"{connector_id}_audit.jsonl"),
+        )
+        registry.load_catalog(catalog)
+        descriptor = registry.get(connector_id)
+        port = _free_port()
+        descriptor.redirect_uri = f"http://127.0.0.1:{port}/oauth/callback"
+
+        monkeypatch.setenv(id_env, client_id_val)
+        monkeypatch.setenv(secret_env, f"env-secret-{connector_id}")
+
+        # 1. Stored under connector:<id>:client_secret wins over os.environ
+        secrets.set(f"connector:{connector_id}:client_secret", f"dpapi-secret-{connector_id}")
+        assert registry._auth.oauth_credentials(descriptor) == (
+            client_id_val,
+            f"dpapi-secret-{connector_id}",
+        )
+        assert (
+            resolve_oauth_client_secret(secrets, f"connector:{connector_id}", secret_env)
+            == f"dpapi-secret-{connector_id}"
+        )
+
+        # 2. Stored under env_name in SecretStore also wins over os.environ
+        secrets.delete(f"connector:{connector_id}:client_secret")
+        secrets.set(secret_env, f"dpapi-envkey-secret-{connector_id}")
+        assert registry._auth.oauth_credentials(descriptor) == (
+            client_id_val,
+            f"dpapi-envkey-secret-{connector_id}",
+        )
+
+        # 3. Falls back to os.environ when absent from SecretStore
+        secrets.delete(secret_env)
+        assert registry._auth.oauth_credentials(descriptor) == (
+            client_id_val,
+            f"env-secret-{connector_id}",
+        )
+
+        # 4. begin_loopback_oauth succeeds using SecretStore even with secret env cleared
+        secrets.set(f"connector:{connector_id}:client_secret", f"dpapi-secret-{connector_id}")
+        monkeypatch.delenv(secret_env, raising=False)
+        auth_url = begin_loopback_oauth(descriptor, secrets, timeout=2)
+        assert "client_id=" in auth_url
+        state = parse_qs(urlsplit(auth_url).query)["state"][0]
+        with contextlib.suppress(Exception):
+            urlopen(
+                f"{descriptor.redirect_uri}?{urlencode({'state': state, 'error': 'access_denied'})}",
+                timeout=2,
+            )
