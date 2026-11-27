@@ -19,7 +19,10 @@ def test_clipboard_hud_requires_header_and_only_reveals_on_request():
             urlopen(hud.url + "api/symbiosis/clipboard", timeout=3)
         assert exc.value.code == 403
         assert not calls
-        request = Request(hud.url + "api/symbiosis/clipboard", headers={"X-HUD": "1"})
+        request = Request(
+            hud.url + "api/symbiosis/clipboard",
+            headers={"X-HUD": "1", "X-HUD-Token": hud.auth_token},
+        )
         with urlopen(request, timeout=3) as response:
             assert response.headers["Cache-Control"] == "no-store"
             assert json.load(response)["items"][0]["content"] == "<private>"
@@ -32,7 +35,10 @@ def test_clipboard_hud_marks_disabled():
     hud = HudBridge(port=0)
     hud.start(window="none")
     try:
-        request = Request(hud.url + "api/symbiosis/clipboard", headers={"X-HUD": "1"})
+        request = Request(
+            hud.url + "api/symbiosis/clipboard",
+            headers={"X-HUD": "1", "X-HUD-Token": hud.auth_token},
+        )
         with pytest.raises(HTTPError) as exc:
             urlopen(request, timeout=3)
         assert exc.value.code == 503
@@ -52,12 +58,18 @@ def test_network_details_require_explicit_local_request():
             urlopen(hud.url + "api/symbiosis/network/public_ip", timeout=3)
         assert exc.value.code == 403
         assert not calls
-        request = Request(hud.url + "api/symbiosis/network/public_ip", headers={"X-HUD": "1"})
+        request = Request(
+            hud.url + "api/symbiosis/network/public_ip",
+            headers={"X-HUD": "1", "X-HUD-Token": hud.auth_token},
+        )
         with urlopen(request, timeout=3) as response:
             assert response.headers["Cache-Control"] == "no-store"
             assert json.load(response)["address"] == "private-network-data"
         assert calls == ["public_ip"]
-        request = Request(hud.url + "api/symbiosis/network/unknown", headers={"X-HUD": "1"})
+        request = Request(
+            hud.url + "api/symbiosis/network/unknown",
+            headers={"X-HUD": "1", "X-HUD-Token": hud.auth_token},
+        )
         with pytest.raises(HTTPError) as exc:
             urlopen(request, timeout=3)
         assert exc.value.code == 404

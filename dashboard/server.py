@@ -11,6 +11,7 @@ Install deps:  pip install fastapi "uvicorn[standard]" cryptography
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import os
 import re
@@ -404,6 +405,7 @@ class DashboardServer:
         self._phone_audio_queue: asyncio.Queue    = asyncio.Queue(maxsize=200)
         self._uploads_dir                 = UPLOADS_DIR
         self._capability_registry         = None
+        self._bg_tasks: set[asyncio.Task] = set()
         # Set by serve() when the port could not be taken, so the UI can say
         # why the QR code leads nowhere instead of showing it regardless.
         self._bind_error: str = ""
@@ -499,6 +501,16 @@ class DashboardServer:
 
     def set_capability_registry(self, registry) -> None:
         self._capability_registry = registry
+
+    def _spawn_task(self, coro) -> asyncio.Task:
+        tasks = getattr(self, "_bg_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._bg_tasks = tasks
+        task = asyncio.create_task(coro)
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        return task
 
     # ── broadcast ────────────────────────────────────────────────────────
 
@@ -604,7 +616,7 @@ class DashboardServer:
                 self._aes_key(entered)                   # pre-derive & cache
                 if self._connect_callback:
                     self._connect_callback()
-                asyncio.create_task(self.broadcast(
+                self._spawn_task(self.broadcast(
                     {"type": "sys", "text": "Remote connection established."}
                 ))
                 # Bearer token in response body — no cookies needed (works on any browser/HTTP)
@@ -639,7 +651,7 @@ class DashboardServer:
 
             if self._connect_callback:
                 self._connect_callback()
-            asyncio.create_task(self.broadcast(
+            self._spawn_task(self.broadcast(
                 {"type": "sys", "text": "Remote connection established via QR code."}
             ))
 
@@ -678,7 +690,7 @@ class DashboardServer:
             self._aes_key(session_key)
             if self._connect_callback:
                 self._connect_callback()
-            asyncio.create_task(self.broadcast(
+            self._spawn_task(self.broadcast(
                 {"type": "sys", "text": "Known device reconnected automatically."}
             ))
             return JSONResponse({"ok": True, "token": tok, "key": session_key})
@@ -743,7 +755,7 @@ class DashboardServer:
                 await websocket.close(code=4001)
                 return
             await websocket.accept()
-            asyncio.create_task(self.broadcast(
+            self._spawn_task(self.broadcast(
                 {"type": "sys", "text": "Phone microphone live."}
             ))
             try:
@@ -758,7 +770,7 @@ class DashboardServer:
             except WebSocketDisconnect:
                 pass
             finally:
-                asyncio.create_task(self.broadcast(
+                self._spawn_task(self.broadcast(
                     {"type": "sys", "text": "Phone microphone stopped."}
                 ))
 
@@ -785,29 +797,34 @@ class DashboardServer:
 
                 size = 0
                 max_bytes = MAX_UPLOAD_MB * 1024 * 1024
+                fout = await asyncio.to_thread(open, dest, "wb")
                 try:
-                    with open(dest, "wb") as fout:
-                        while True:
-                            chunk = await file.read(65536)
-                            if not chunk:
-                                break
-                            size += len(chunk)
-                            if size > max_bytes:
-                                fout.close()
-                                dest.unlink(missing_ok=True)
-                                return JSONResponse(
-                                    {"error": f"File too large (max {MAX_UPLOAD_MB} MB)"},
-                                    status_code=413,
-                                )
-                            fout.write(chunk)
+                    while True:
+                        chunk = await file.read(65536)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        if size > max_bytes:
+                            await asyncio.to_thread(fout.close)
+                            fout = None
+                            await asyncio.to_thread(dest.unlink, True)
+                            return JSONResponse(
+                                {"error": f"File too large (max {MAX_UPLOAD_MB} MB)"},
+                                status_code=413,
+                            )
+                        await asyncio.to_thread(fout.write, chunk)
                 except Exception as exc:
-                    try:
-                        dest.unlink(missing_ok=True)
-                    except Exception:
-                        pass
+                    if fout is not None:
+                        await asyncio.to_thread(fout.close)
+                        fout = None
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(dest.unlink, True)
                     return JSONResponse({"error": str(exc)}, status_code=500)
+                finally:
+                    if fout is not None:
+                        await asyncio.to_thread(fout.close)
 
-                asyncio.create_task(self.broadcast({
+                self._spawn_task(self.broadcast({
                     "type": "file_received",
                     "name": dest.name,
                     "size": size,
@@ -959,7 +976,7 @@ class DashboardServer:
         self._ip = _local_ip() if allow_lan else "127.0.0.1"
 
         if use_ssl:
-            asyncio.create_task(self._serve_redirector())
+            self._spawn_task(self._serve_redirector())
         else:
             print("[Dashboard] Bound strictly to 127.0.0.1 (local loopback).")
 

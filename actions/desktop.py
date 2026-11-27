@@ -1,13 +1,16 @@
 #desktop.py
 import contextlib
+import ipaddress
 import os
 import platform
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 try:
     import pyautogui  # noqa: F401
@@ -44,7 +47,8 @@ def set_wallpaper(image_path: str) -> str:
             if path.suffix.lower() in {".webp", ".png"}:
                 try:
                     from PIL import Image
-                    bmp_path = Path(tempfile.mktemp(suffix=".bmp"))
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=".bmp") as tmp_bmp:
+                        bmp_path = Path(tmp_bmp.name)
                     Image.open(path).convert("RGB").save(bmp_path, "BMP")
                     path = bmp_path
                 except ImportError:
@@ -115,18 +119,98 @@ for (var i = 0; i < allDesktops.length; i++) {{
         return f"Could not set wallpaper: {e}"
 
 
-def set_wallpaper_from_url(url: str) -> str:
+_MAX_WALLPAPER_BYTES = 15 * 1024 * 1024
+_WALLPAPER_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+
+def _validate_public_https_url(url: str) -> str:
+    parsed = urlsplit(str(url or "").strip())
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError("Only https:// image URLs with a valid hostname are allowed.")
+    infos = socket.getaddrinfo(parsed.hostname, parsed.port or 443, type=socket.SOCK_STREAM)
+    if not infos:
+        raise ValueError("Could not resolve image hostname.")
+    for _fam, _type, _proto, _canon, sockaddr in infos:
+        ip = ipaddress.ip_address(sockaddr[0])
+        if (
+            not ip.is_global
+            or ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_reserved
+            or ip.is_multicast
+            or ip.is_unspecified
+        ):
+            raise ValueError("Image URL resolves to a restricted non-public address.")
+    return parsed.geturl()
+
+
+def _download_validated_image(
+    url: str,
+    dest_path: Path,
+    *,
+    max_bytes: int = _MAX_WALLPAPER_BYTES,
+    timeout: int = 15,
+) -> Path:
+    import requests
+
+    current_url = _validate_public_https_url(url)
+    for _hop in range(4):
+        resp = requests.get(
+            current_url,
+            stream=True,
+            timeout=timeout,
+            allow_redirects=False,
+        )
+        if 300 <= resp.status_code < 400 and resp.headers.get("Location"):
+            next_url = urljoin(current_url, resp.headers["Location"])
+            resp.close()
+            current_url = _validate_public_https_url(next_url)
+            continue
+        break
+    else:
+        raise ValueError("Too many redirects while downloading image.")
+
     try:
-        import urllib.request
-        suffix = Path(url.split("?")[0]).suffix or ".jpg"
-        tmp    = Path(tempfile.mktemp(suffix=suffix))
-        urllib.request.urlretrieve(url, str(tmp))
-        result = set_wallpaper(str(tmp))
-        with contextlib.suppress(Exception):
-            tmp.unlink()
-        return result
+        resp.raise_for_status()
+        header_len = resp.headers.get("Content-Length")
+        if header_len and header_len.isdigit() and int(header_len) > max_bytes:
+            raise ValueError(f"Image exceeds maximum allowed size ({max_bytes} bytes).")
+
+        written = 0
+        with open(dest_path, "wb") as handle:
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                written += len(chunk)
+                if written > max_bytes:
+                    raise ValueError(f"Image exceeds maximum allowed size ({max_bytes} bytes).")
+                handle.write(chunk)
+        return dest_path
+    except Exception:
+        with contextlib.suppress(OSError):
+            dest_path.unlink(missing_ok=True)
+        raise
+    finally:
+        resp.close()
+
+
+def set_wallpaper_from_url(url: str) -> str:
+    tmp: Path | None = None
+    try:
+        suffix = Path(urlsplit(url).path).suffix.lower()
+        if suffix not in _WALLPAPER_SUFFIXES:
+            suffix = ".jpg"
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as handle:
+            tmp = Path(handle.name)
+        _download_validated_image(url, tmp)
+        return set_wallpaper(str(tmp))
     except Exception as e:
         return f"Could not download wallpaper: {e}"
+    finally:
+        if tmp is not None:
+            with contextlib.suppress(Exception):
+                tmp.unlink(missing_ok=True)
 
 
 def get_current_wallpaper() -> str:

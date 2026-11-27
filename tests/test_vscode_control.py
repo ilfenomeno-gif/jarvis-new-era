@@ -39,23 +39,23 @@ def test_run_launches_requested_target(
 ):
     popen = Mock()
     monkeypatch.setattr(vscode_control.subprocess, "Popen", popen)
+    monkeypatch.setattr(vscode_control.shutil, "which", lambda name: "code" if name == "code" else None)
 
     result = vscode_control.run(parameters)
 
-    popen.assert_called_once_with(
-        expected_command, shell=(vscode_control.os.name == "nt")
-    )
+    popen.assert_called_once_with(expected_command, shell=False)
     assert result == expected_message
 
 
-def test_windows_launch_uses_shell_true(monkeypatch):
+def test_windows_launch_uses_shell_false(monkeypatch):
     popen = Mock()
     monkeypatch.setattr(vscode_control.subprocess, "Popen", popen)
+    monkeypatch.setattr(vscode_control.shutil, "which", lambda name: "code.cmd" if name == "code.cmd" else None)
     monkeypatch.setattr(vscode_control.os, "name", "nt")
 
     vscode_control.run({"action": "open_app"})
 
-    popen.assert_called_once_with(["code"], shell=True)
+    popen.assert_called_once_with(["code.cmd"], shell=False)
 
 
 def test_run_reports_missing_vscode(monkeypatch):
@@ -63,6 +63,7 @@ def test_run_reports_missing_vscode(monkeypatch):
         raise FileNotFoundError
 
     monkeypatch.setattr(vscode_control.subprocess, "Popen", missing_executable)
+    monkeypatch.setattr(vscode_control.shutil, "which", lambda _name: None)
 
     result = vscode_control.run({"action": "open_app"})
 
@@ -129,7 +130,7 @@ def test_run_task_captures_output_and_uses_timeout_without_shell(
     monkeypatch, tmp_path
 ):
     completed = CompletedProcess(
-        args=["python", "-c", "print('ok')"],
+        args=["pytest", "tests", "-q"],
         returncode=0,
         stdout="ok\n",
         stderr="",
@@ -140,13 +141,13 @@ def test_run_task_captures_output_and_uses_timeout_without_shell(
     result = vscode_control.run(
         {
             "action": "run_task",
-            "command": ["python", "-c", "print('ok')"],
+            "command": ["pytest", "tests", "-q"],
             "working_dir": str(tmp_path),
         }
     )
 
     run.assert_called_once_with(
-        ["python", "-c", "print('ok')"],
+        ["pytest", "tests", "-q"],
         cwd=str(tmp_path),
         capture_output=True,
         text=True,
@@ -164,13 +165,13 @@ def test_run_task_returns_stderr_and_nonzero_exit_code(monkeypatch):
         "run",
         Mock(
             return_value=CompletedProcess(
-                args=["python", "--invalid"], returncode=2, stdout="", stderr="bad arg"
+                args=["pytest", "--invalid"], returncode=2, stdout="", stderr="bad arg"
             )
         ),
     )
 
     result = vscode_control.run(
-        {"action": "run_task", "command": ["python", "--invalid"]}
+        {"action": "run_task", "command": ["pytest", "--invalid"]}
     )
 
     assert "terminato con errore (codice 2)" in result
@@ -180,13 +181,13 @@ def test_run_task_returns_stderr_and_nonzero_exit_code(monkeypatch):
 def test_run_task_accepts_configured_timeout(monkeypatch):
     run = Mock(
         return_value=CompletedProcess(
-            args=["python", "-V"], returncode=0, stdout="Python 3", stderr=""
+            args=["git", "status"], returncode=0, stdout="clean", stderr=""
         )
     )
     monkeypatch.setattr(vscode_control.subprocess, "run", run)
 
     vscode_control.run(
-        {"action": "run_task", "command": ["python", "-V"], "timeout": 12}
+        {"action": "run_task", "command": ["git", "status"], "timeout": 12}
     )
 
     assert run.call_args.kwargs["timeout"] == 12
@@ -195,7 +196,7 @@ def test_run_task_accepts_configured_timeout(monkeypatch):
 def test_run_task_reports_timeout_and_partial_output(monkeypatch):
     run = Mock(
         side_effect=TimeoutExpired(
-            ["python", "-c", "print('waiting')"],
+            ["pytest", "tests"],
             3,
             output="waiting\n",
             stderr="still running",
@@ -206,7 +207,7 @@ def test_run_task_reports_timeout_and_partial_output(monkeypatch):
     result = vscode_control.run(
         {
             "action": "run_task",
-            "command": ["python", "-c", "print('waiting')"],
+            "command": ["pytest", "tests"],
             "timeout": 3,
         }
     )
@@ -214,6 +215,18 @@ def test_run_task_reports_timeout_and_partial_output(monkeypatch):
     assert "timeout dopo 3 secondi" in result
     assert "waiting" in result
     assert "still running" in result
+
+
+def test_run_task_rejects_interpreters_as_user_commands(monkeypatch):
+    run = Mock()
+    monkeypatch.setattr(vscode_control.subprocess, "run", run)
+
+    result = vscode_control.run(
+        {"action": "run_task", "command": ["python", "-c", "print('ok')"]}
+    )
+
+    assert "policy di sicurezza" in result
+    run.assert_not_called()
 
 
 def test_run_task_rejects_commands_blocked_by_project_policy(monkeypatch):

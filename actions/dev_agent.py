@@ -1,7 +1,10 @@
+import json
+import os
+import re
+import shlex
+import shutil
 import subprocess
 import sys
-import json
-import re
 import time
 from pathlib import Path
 
@@ -57,8 +60,12 @@ def _ensure_project_venv(project_dir: Path) -> str:
 
 
 def _get_api_key() -> str:
-    with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)["gemini_api_key"]
+    from core.api_keys import gemini_api_key
+
+    key = gemini_api_key(BASE_DIR / "config")
+    if not key:
+        raise RuntimeError("Gemini API key not configured.")
+    return key
 
 
 def _get_model(model_name: str):
@@ -319,15 +326,19 @@ def _install_dependencies(
 
 def _open_vscode(project_dir: Path) -> bool:
     vscode_candidates = [
-        "code",
+        shutil.which("code.cmd") or shutil.which("code"),
         rf"C:\Users\{Path.home().name}\AppData\Local\Programs\Microsoft VS Code\bin\code.cmd",
         r"C:\Program Files\Microsoft VS Code\bin\code.cmd",
     ]
     for cmd in vscode_candidates:
+        if not cmd:
+            continue
+        if ("\\" in cmd or "/" in cmd) and not Path(cmd).exists():
+            continue
         try:
             subprocess.Popen(
                 [cmd, str(project_dir)],
-                shell=True,
+                shell=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL
             )
@@ -341,15 +352,20 @@ def _open_vscode(project_dir: Path) -> bool:
 def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:
     print(f"[DevAgent] 🚀 Running: {run_command}")
     try:
-        parts = run_command.split()
-        if parts[0].lower() == "python":
-            parts[0] = _get_python_exe()
+        parts = shlex.split(run_command, posix=(os.name != "nt"))
+        if not parts:
+            return "Invalid empty run command."
+        if parts[0].lower() in {"python", "python3"}:
+            venv_dir = Path(project_dir).resolve(strict=False) / ".venv"
+            venv_py = venv_dir / ("Scripts" if os.name == "nt" else "bin") / ("python.exe" if os.name == "nt" else "python")
+            parts[0] = str(venv_py) if venv_py.exists() else _get_python_exe()
 
         result = subprocess.run(
             parts,
             capture_output=True, text=True,
             encoding="utf-8", errors="replace",
             timeout=timeout,
+            shell=False,
             cwd=str(project_dir)
         )
 

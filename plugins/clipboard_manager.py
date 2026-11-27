@@ -1,21 +1,26 @@
 """
 JARVIS plugin: gestione appunti di sistema (clipboard).
 
-Permette di leggere, scrivere o svuotare la clipboard del sistema operativo
-tramite `pyperclip` (dipendenza già elencata in requirements.txt). Se il
-backend della clipboard non e disponibile sulla macchina (mancano xclip/xsel
-su Linux, ecc.), l'errore viene intercettato e restituito come frase parlata
-invece di far crashare il plugin.
+Permette di leggere i metadati sicuri degli appunti (senza esporre testo grezzo
+o segreti al modello cloud), scrivere o svuotare la clipboard di sistema.
 """
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+
+from core import clipboard as core_clipboard
+from core.clipboard_intelligence import classify
+from core.guardrails import redact_sensitive
 
 PLUGIN = {
     "name": "clipboard_manager",
     "description": (
-        "Legge, scrive o svuota gli appunti (clipboard) del sistema operativo. "
-        "Usare action='read' per leggere cosa e attualmente copiato, "
+        "Gestisce gli appunti (clipboard) del sistema operativo in sicurezza. "
+        "Usare action='read' per ispezionare tipo e lunghezza senza esporre segreti, "
         "action='write' con 'text' per copiare un testo negli appunti, "
-        "oppure action='clear' per svuotarli. NON usare per la cronologia "
-        "appunti (non viene mantenuta) o per file/immagini, solo testo."
+        "oppure action='clear' per svuotarli."
     ),
     "parameters": {
         "type": "OBJECT",
@@ -33,52 +38,44 @@ PLUGIN = {
     },
 }
 
-_MAX_SPOKEN_CHARS = 400
-
 
 def run(parameters: dict, player=None, session_memory=None) -> str:
     action = str(parameters.get("action", "")).strip().lower()
     text = parameters.get("text", "")
 
     try:
-        import pyperclip
-    except ImportError:
-        return ("Sir, il modulo pyperclip non e installato. Eseguire "
-                "'pip install pyperclip' per abilitare questo plugin.")
-
-    try:
         if action == "read":
-            content = pyperclip.paste()
+            content = core_clipboard.get()
             if not content:
                 result_text = "Gli appunti sono attualmente vuoti."
-            elif len(content) > _MAX_SPOKEN_CHARS:
-                result_text = (f"Gli appunti contengono {len(content)} caratteri, "
-                                f"inizio: {content[:_MAX_SPOKEN_CHARS]}...")
             else:
-                result_text = f"Gli appunti contengono: {content}"
+                kind = classify(content)
+                digest = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()[:8]
+                was_redacted = redact_sensitive(content) != content
+                redaction_note = " (rilevati dati sensibili oscurati)" if was_redacted else ""
+                result_text = (
+                    f"Gli appunti contengono dati non vuoti (tipo: {kind}, "
+                    f"{len(content)} caratteri, sha256: {digest}){redaction_note}. "
+                    "Per privacy e sicurezza il contenuto grezzo non viene inviato al modello cloud."
+                )
 
         elif action == "write":
             if not isinstance(text, str) or not text.strip():
                 return "Sir, deve specificare il testo da copiare negli appunti."
-            pyperclip.copy(text)
+            core_clipboard.set(text)
             result_text = "Testo copiato negli appunti."
 
         elif action == "clear":
-            pyperclip.copy("")
+            core_clipboard.set("")
             result_text = "Appunti svuotati."
 
         else:
             return f"Sir, azione '{action}' non riconosciuta. Usare read, write o clear."
 
-    except pyperclip.PyperclipException as e:
-        return (f"Sir, non riesco ad accedere agli appunti di sistema: {e}. "
-                "Su Linux potrebbe essere necessario installare xclip o xsel.")
     except Exception as e:
-        return f"Sir, il plugin clipboard_manager ha riscontrato un errore: {e}"
+        return f"Sir, non riesco ad accedere agli appunti di sistema: {e}"
 
     if player:
-        try:
-            player.write_log(f"JARVIS: {result_text}")
-        except Exception:
-            pass
+        with contextlib.suppress(Exception):
+            player.write_log("JARVIS: Operazione appunti completata.")
     return result_text

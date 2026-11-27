@@ -14,11 +14,13 @@ Uso minimo:
 from __future__ import annotations
 
 import contextlib
+import hmac
 import json
 import logging
 import os
 import platform
 import queue
+import secrets
 import subprocess
 import sys
 import threading
@@ -27,7 +29,7 @@ import webbrowser
 from collections.abc import Callable, Iterable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 try:
     import psutil  # type: ignore
@@ -84,8 +86,13 @@ class HudBridge:
         self._server: ThreadingHTTPServer | None = None
         self._stop = threading.Event()
         self._gpu_ok = os.name == "nt"
+        self._auth_token = secrets.token_urlsafe(32)
 
     # ------------------------------------------------------------------ API pubblica
+    @property
+    def auth_token(self) -> str:
+        return self._auth_token
+
     @property
     def url(self) -> str:
         return f"http://{self.host}:{self.port}/"
@@ -101,12 +108,31 @@ class HudBridge:
             def _host_ok(self) -> bool:  # difesa da DNS rebinding
                 return self.headers.get("Host", "") in (f"127.0.0.1:{bridge.port}", f"localhost:{bridge.port}")
 
+            def _api_authorized(self) -> bool:
+                if self.headers.get("X-HUD") != "1":
+                    return False
+                token = self.headers.get("X-HUD-Token", "")
+                return bool(token) and hmac.compare_digest(token, bridge._auth_token)
+
+            def _stream_authorized(self) -> bool:
+                token = self.headers.get("X-HUD-Token", "")
+                if not token:
+                    query = parse_qs(urlsplit(self.path).query)
+                    token = (query.get("token") or [""])[0]
+                return bool(token) and hmac.compare_digest(token, bridge._auth_token)
+
             def do_GET(self):
                 if not self._host_ok():
                     return self.send_error(403)
                 request_path = urlsplit(self.path).path
                 if request_path in ("/", "/index.html"):
-                    data = bridge.html_path.read_bytes()
+                    html_text = bridge.html_path.read_text(encoding="utf-8")
+                    injected = html_text.replace(
+                        '/*__JARVIS_HUD_TOKEN__*/""',
+                        json.dumps(bridge._auth_token),
+                        1,
+                    )
+                    data = injected.encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(data)))
@@ -114,9 +140,11 @@ class HudBridge:
                     self.end_headers()
                     self.wfile.write(data)
                 elif request_path == "/events":
+                    if not self._stream_authorized():
+                        return self.send_error(403)
                     self._sse()
                 elif request_path == "/api/symbiosis/clipboard":
-                    if self.headers.get("X-HUD") != "1":
+                    if not self._api_authorized():
                         return self.send_error(403)
                     if bridge.clipboard_history_provider is None:
                         return self.send_error(503, "Monitoraggio appunti non disponibile")
@@ -126,7 +154,7 @@ class HudBridge:
                         logging.getLogger(__name__).exception("[SYMBIOSIS][HUD] Lettura appunti non riuscita")
                         return self.send_error(500, "Impossibile leggere gli appunti")
                 elif request_path.startswith("/api/symbiosis/network/"):
-                    if self.headers.get("X-HUD") != "1":
+                    if not self._api_authorized():
                         return self.send_error(403)
                     category = request_path.removeprefix("/api/symbiosis/network/")
                     if category not in {"wifi", "interfaces", "ports", "neighbors", "public_ip"}:
@@ -140,7 +168,7 @@ class HudBridge:
                             "[SYMBIOSIS][HUD] Dettagli rete non disponibili: %s", type(exc).__name__)
                         return self.send_error(503, "Dettagli rete non disponibili")
                 elif request_path in {"/api/tasks", "/api/tasks/"}:
-                    if self.headers.get("X-HUD") != "1":
+                    if not self._api_authorized():
                         return self.send_error(403)
                     self._send_json({
                         "tasks": [
@@ -149,7 +177,7 @@ class HudBridge:
                         ]
                     })
                 elif request_path.startswith("/api/tasks/"):
-                    if self.headers.get("X-HUD") != "1":
+                    if not self._api_authorized():
                         return self.send_error(403)
                     task_id = unquote(request_path.removeprefix("/api/tasks/"))
                     if not task_id or "/" in task_id:
@@ -202,8 +230,8 @@ class HudBridge:
                         bridge._clients.discard(q)
 
             def do_POST(self):
-                # l'header custom blocca le richieste cross-site (richiederebbe un preflight CORS)
-                if not self._host_ok() or self.headers.get("X-HUD") != "1":
+                # l'header custom + token effimero blocca richieste cross-site e client locali non autorizzati
+                if not self._host_ok() or not self._api_authorized():
                     return self.send_error(403)
                 try:
                     n = int(self.headers.get("Content-Length", "0"))

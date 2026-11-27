@@ -1,6 +1,14 @@
+from __future__ import annotations
+
+import contextlib
 import json
+import os
+import re
 import sys
+import tempfile
+import threading
 from pathlib import Path
+
 
 def get_base_dir() -> Path:
     if getattr(sys, "frozen", False):
@@ -13,6 +21,116 @@ CONFIG_FILE = CONFIG_DIR / "api_keys.json"
 VOICE_SETTINGS_FILE = CONFIG_DIR / "voice_settings.json"
 PAGE_READER_ENGINES = {"system", "kokoro"}
 PAGE_READER_SPEEDS = {0.75, 1.0, 1.25, 1.5}
+_CONFIG_LOCK = threading.RLock()
+_DPAPI_SENTINEL = "__DPAPI__"
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?:api[_-]?key|token|secret|password|passwd|credential|pat)",
+    re.IGNORECASE,
+)
+
+
+def _atomic_write_json(path: Path, data: dict, indent: int = 4) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=path.name + ".",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, indent=indent))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _read_json_unlocked(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else {}
+
+
+def _secrets_store():
+    try:
+        from core.secret_store import SecretStore
+
+        return SecretStore(CONFIG_DIR / "secrets.json")
+    except Exception:
+        return None
+
+
+def _secret_key(section: str, owner: str, field: str) -> str:
+    return f"cfg:{section}:{owner}:{field}"
+
+
+def _seal_secret_section(section: str, container: dict) -> dict:
+    """Store sensitive values from a dict-of-dicts in SecretStore and return JSON-safe copy."""
+    if not isinstance(container, dict):
+        return {}
+    store = _secrets_store()
+    out: dict = {}
+    for owner, values in container.items():
+        if not isinstance(values, dict):
+            out[owner] = values
+            continue
+        clean_owner: dict = {}
+        for k, v in values.items():
+            if (
+                store is not None
+                and isinstance(k, str)
+                and _SENSITIVE_KEY_RE.search(k)
+                and isinstance(v, str)
+                and v
+                and v != _DPAPI_SENTINEL
+            ):
+                skey = _secret_key(section, str(owner), k)
+                try:
+                    store.set(skey, v)
+                    if store.get(skey) == v:
+                        clean_owner[k] = _DPAPI_SENTINEL
+                        continue
+                except Exception:
+                    pass
+            clean_owner[k] = v
+        out[owner] = clean_owner
+    return out
+
+
+def _unseal_secret_section(section: str, owner: str, values: dict) -> tuple[dict, bool]:
+    """Hydrate DPAPI-backed fields and transparently migrate any legacy plaintext values."""
+    if not isinstance(values, dict):
+        return {}, False
+    store = _secrets_store()
+    hydrated: dict = {}
+    migrated = False
+    for k, v in values.items():
+        if not isinstance(k, str) or not _SENSITIVE_KEY_RE.search(k) or store is None:
+            hydrated[k] = v
+            continue
+        skey = _secret_key(section, owner, k)
+        if v == _DPAPI_SENTINEL:
+            try:
+                recovered = store.get(skey)
+                hydrated[k] = recovered if recovered is not None else ""
+            except Exception:
+                hydrated[k] = ""
+        elif isinstance(v, str) and v:
+            hydrated[k] = v
+            try:
+                store.set(skey, v)
+                if store.get(skey) == v:
+                    migrated = True
+            except Exception:
+                pass
+        else:
+            hydrated[k] = v
+    return hydrated, migrated
 
 def ensure_config_dir() -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -21,33 +139,44 @@ def config_exists() -> bool:
     return CONFIG_FILE.exists()
 
 def save_api_keys(gemini_api_key: str) -> None:
-    ensure_config_dir()
-
-    data: dict = {}
-    if CONFIG_FILE.exists():
+    with _CONFIG_LOCK:
+        ensure_config_dir()
         try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            data = _read_json_unlocked(CONFIG_FILE)
         except Exception:
             data = {}
-
-    data["gemini_api_key"] = gemini_api_key.strip()
-
-    CONFIG_FILE.write_text(
-        json.dumps(data, indent=2),
-        encoding="utf-8"
-    )
+        clean_key = gemini_api_key.strip()
+        store = _secrets_store()
+        secured = False
+        if store is not None and clean_key:
+            try:
+                store.set("gemini_api_key", clean_key)
+                secured = store.get("gemini_api_key") == clean_key
+            except Exception:
+                secured = False
+        data["gemini_api_key"] = "" if secured else clean_key
+        _atomic_write_json(CONFIG_FILE, data, indent=2)
 
 def load_api_keys() -> dict:
-    if not CONFIG_FILE.exists():
-        return {}
-    try:
-        return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-    except Exception as e:
-        print(f"❌ Failed to load api_keys.json: {e}")
-        return {}
+    with _CONFIG_LOCK:
+        if not CONFIG_FILE.exists():
+            return {}
+        try:
+            return _read_json_unlocked(CONFIG_FILE)
+        except Exception as e:
+            print(f"❌ Failed to load api_keys.json: {e}")
+            return {}
 
 def get_gemini_key() -> str | None:
-    return load_api_keys().get("gemini_api_key")
+    try:
+        from core.api_keys import gemini_api_key
+
+        val = gemini_api_key(CONFIG_DIR)
+        if val:
+            return val
+    except Exception:
+        pass
+    return load_api_keys().get("gemini_api_key") or None
 
 def is_configured() -> bool:
     key = get_gemini_key()
@@ -66,16 +195,15 @@ def get_user_name() -> str:
 
 def save_assistant_config(assistant_name: str, user_name: str) -> None:
     """Persist assistant name and user name to config."""
-    ensure_config_dir()
-    data: dict = {}
-    if CONFIG_FILE.exists():
+    with _CONFIG_LOCK:
+        ensure_config_dir()
         try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            data = _read_json_unlocked(CONFIG_FILE)
         except Exception:
             data = {}
-    data["assistant_name"] = assistant_name.strip() or "IRIS"
-    data["user_name"] = user_name.strip()
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+        data["assistant_name"] = assistant_name.strip() or "IRIS"
+        data["user_name"] = user_name.strip()
+        _atomic_write_json(CONFIG_FILE, data, indent=4)
 
 
 # ── Assistant voice ──────────────────────────────────────────────────────────
@@ -128,17 +256,18 @@ def save_page_reader_engine(engine: str) -> None:
     """Persist a validated local page-reader backend without touching API keys."""
     if not isinstance(engine, str) or engine not in PAGE_READER_ENGINES:
         raise ValueError(f"Unsupported page reader engine: {engine!r}")
-    ensure_config_dir()
-    data: dict = {}
-    if VOICE_SETTINGS_FILE.exists():
-        try:
-            data = json.loads(VOICE_SETTINGS_FILE.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ValueError(f"Cannot update voice settings: {exc}") from exc
-        if not isinstance(data, dict):
-            raise ValueError("Cannot update voice settings: expected a JSON object")
-    data["page_reader_engine"] = engine
-    VOICE_SETTINGS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    with _CONFIG_LOCK:
+        ensure_config_dir()
+        data: dict = {}
+        if VOICE_SETTINGS_FILE.exists():
+            try:
+                data = json.loads(VOICE_SETTINGS_FILE.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ValueError(f"Cannot update voice settings: {exc}") from exc
+            if not isinstance(data, dict):
+                raise ValueError("Cannot update voice settings: expected a JSON object")
+        data["page_reader_engine"] = engine
+        _atomic_write_json(VOICE_SETTINGS_FILE, data, indent=2)
 
 
 def get_page_reader_speed() -> float:
@@ -172,17 +301,18 @@ def save_page_reader_speed(speed: float) -> None:
         raise ValueError("Page reader speed must be numeric") from exc
     if value not in PAGE_READER_SPEEDS:
         raise ValueError(f"Unsupported page reader speed: {speed!r}")
-    ensure_config_dir()
-    data: dict = {}
-    if VOICE_SETTINGS_FILE.exists():
-        try:
-            data = json.loads(VOICE_SETTINGS_FILE.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ValueError(f"Cannot update voice settings: {exc}") from exc
-        if not isinstance(data, dict):
-            raise ValueError("Cannot update voice settings: expected a JSON object")
-    data["page_reader_speed"] = value
-    VOICE_SETTINGS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    with _CONFIG_LOCK:
+        ensure_config_dir()
+        data: dict = {}
+        if VOICE_SETTINGS_FILE.exists():
+            try:
+                data = json.loads(VOICE_SETTINGS_FILE.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ValueError(f"Cannot update voice settings: {exc}") from exc
+            if not isinstance(data, dict):
+                raise ValueError("Cannot update voice settings: expected a JSON object")
+        data["page_reader_speed"] = value
+        _atomic_write_json(VOICE_SETTINGS_FILE, data, indent=2)
 
 
 def get_wake_word_enabled() -> bool:
@@ -208,17 +338,18 @@ def save_wake_word_enabled(enabled: bool) -> None:
     """Persist explicit wake-word consent without touching API keys."""
     if not isinstance(enabled, bool):
         raise ValueError("wake_word_enabled must be a boolean")
-    ensure_config_dir()
-    data: dict = {}
-    if VOICE_SETTINGS_FILE.exists():
-        try:
-            data = json.loads(VOICE_SETTINGS_FILE.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ValueError(f"Cannot update voice settings: {exc}") from exc
-        if not isinstance(data, dict):
-            raise ValueError("Cannot update voice settings: expected a JSON object")
-    data["wake_word_enabled"] = enabled
-    VOICE_SETTINGS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    with _CONFIG_LOCK:
+        ensure_config_dir()
+        data: dict = {}
+        if VOICE_SETTINGS_FILE.exists():
+            try:
+                data = json.loads(VOICE_SETTINGS_FILE.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ValueError(f"Cannot update voice settings: {exc}") from exc
+            if not isinstance(data, dict):
+                raise ValueError("Cannot update voice settings: expected a JSON object")
+        data["wake_word_enabled"] = enabled
+        _atomic_write_json(VOICE_SETTINGS_FILE, data, indent=2)
 
 
 def get_full_duplex_enabled() -> bool:
@@ -244,32 +375,32 @@ def save_full_duplex_enabled(enabled: bool) -> None:
     """Persist the opt-in locally without touching API keys."""
     if not isinstance(enabled, bool):
         raise ValueError("full_duplex_enabled must be a boolean")
-    ensure_config_dir()
-    data: dict = {}
-    if VOICE_SETTINGS_FILE.exists():
-        try:
-            data = json.loads(VOICE_SETTINGS_FILE.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise ValueError(f"Cannot update voice settings: {exc}") from exc
-        if not isinstance(data, dict):
-            raise ValueError("Cannot update voice settings: expected a JSON object")
-    data["full_duplex_enabled"] = enabled
-    VOICE_SETTINGS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    with _CONFIG_LOCK:
+        ensure_config_dir()
+        data: dict = {}
+        if VOICE_SETTINGS_FILE.exists():
+            try:
+                data = json.loads(VOICE_SETTINGS_FILE.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ValueError(f"Cannot update voice settings: {exc}") from exc
+            if not isinstance(data, dict):
+                raise ValueError("Cannot update voice settings: expected a JSON object")
+        data["full_duplex_enabled"] = enabled
+        _atomic_write_json(VOICE_SETTINGS_FILE, data, indent=2)
 
 
 def save_voice(voice_name: str) -> None:
     """Persist the chosen Live voice. Unknown names collapse to the default so a
     bad value can never reach the API and break the session."""
-    ensure_config_dir()
-    data: dict = {}
-    if CONFIG_FILE.exists():
+    with _CONFIG_LOCK:
+        ensure_config_dir()
         try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            data = _read_json_unlocked(CONFIG_FILE)
         except Exception:
             data = {}
-    v = (voice_name or "").strip()
-    data["voice_name"] = v if v in AVAILABLE_VOICES else DEFAULT_VOICE
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+        v = (voice_name or "").strip()
+        data["voice_name"] = v if v in AVAILABLE_VOICES else DEFAULT_VOICE
+        _atomic_write_json(CONFIG_FILE, data, indent=4)
 
 
 # Morning briefing removed (JARVIS VII): get_brief_enabled/save_brief_enabled deleted.
@@ -283,20 +414,15 @@ def save_voice(voice_name: str) -> None:
 # so unplugging a headset degrades to the built-in speakers instead of crashing.
 
 def _patch_config(**fields) -> None:
-    """Read-modify-write one or more keys in api_keys.json.
-
-    Every setter in this file open-coded this. Collapsing it here means a new
-    setting is one line, and there is one place where a corrupt config file is
-    handled instead of nine."""
-    ensure_config_dir()
-    data: dict = {}
-    if CONFIG_FILE.exists():
+    """Read-modify-write one or more keys in api_keys.json atomically under lock."""
+    with _CONFIG_LOCK:
+        ensure_config_dir()
         try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            data = _read_json_unlocked(CONFIG_FILE)
         except Exception:
             data = {}
-    data.update(fields)
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+        data.update(fields)
+        _atomic_write_json(CONFIG_FILE, data, indent=4)
 
 
 def get_input_device() -> str:
@@ -350,9 +476,19 @@ def get_plugin_enabled(plugin_name: str) -> bool:
 # several printer plugins) can share ONE namespace.
 def get_plugin_config(namespace: str) -> dict:
     """All stored values for a namespace (empty dict if none set yet)."""
-    cfg = load_api_keys().get("plugin_config")
-    val = cfg.get(namespace) if isinstance(cfg, dict) else None
-    return dict(val) if isinstance(val, dict) else {}
+    with _CONFIG_LOCK:
+        data = load_api_keys()
+        cfg = data.get("plugin_config")
+        val = cfg.get(namespace) if isinstance(cfg, dict) else None
+        if not isinstance(val, dict):
+            return {}
+        hydrated, migrated = _unseal_secret_section("plugin", namespace, val)
+        if migrated:
+            pc = dict(cfg)
+            pc[namespace] = hydrated
+            data["plugin_config"] = _seal_secret_section("plugin", pc)
+            _atomic_write_json(CONFIG_FILE, data, indent=4)
+        return hydrated
 
 
 def get_plugin_setting(namespace: str, key: str, default=None):
@@ -361,41 +497,38 @@ def get_plugin_setting(namespace: str, key: str, default=None):
 
 
 def save_plugin_config(namespace: str, values: dict) -> None:
-    """Merge `values` into a namespace's stored config (read-modify-write, like
-    every other helper here). Only the provided keys are touched."""
-    ensure_config_dir()
-    data: dict = {}
-    if CONFIG_FILE.exists():
+    """Merge `values` into a namespace's stored config atomically with DPAPI secrets."""
+    with _CONFIG_LOCK:
+        ensure_config_dir()
         try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            data = _read_json_unlocked(CONFIG_FILE)
         except Exception:
             data = {}
-    pc = data.get("plugin_config")
-    if not isinstance(pc, dict):
-        pc = {}
-    cur = pc.get(namespace)
-    if not isinstance(cur, dict):
-        cur = {}
-    cur.update(values)
-    pc[namespace] = cur
-    data["plugin_config"] = pc
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+        pc = data.get("plugin_config")
+        if not isinstance(pc, dict):
+            pc = {}
+        cur = pc.get(namespace)
+        if not isinstance(cur, dict):
+            cur = {}
+        cur.update(values)
+        pc[namespace] = cur
+        data["plugin_config"] = _seal_secret_section("plugin", pc)
+        _atomic_write_json(CONFIG_FILE, data, indent=4)
 
 
 def save_plugin_enabled(plugin_name: str, enabled: bool) -> None:
-    ensure_config_dir()
-    data: dict = {}
-    if CONFIG_FILE.exists():
+    with _CONFIG_LOCK:
+        ensure_config_dir()
         try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            data = _read_json_unlocked(CONFIG_FILE)
         except Exception:
             data = {}
-    plugins_cfg = data.get("plugins_enabled")
-    if not isinstance(plugins_cfg, dict):
-        plugins_cfg = {}
-    plugins_cfg[plugin_name] = enabled
-    data["plugins_enabled"] = plugins_cfg
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+        plugins_cfg = data.get("plugins_enabled")
+        if not isinstance(plugins_cfg, dict):
+            plugins_cfg = {}
+        plugins_cfg[plugin_name] = enabled
+        data["plugins_enabled"] = plugins_cfg
+        _atomic_write_json(CONFIG_FILE, data, indent=4)
 
 
 # ── Providers: local STT/LLM/TTS and non-Gemini APIs ─────────────────────────
@@ -427,9 +560,22 @@ def get_provider_mode() -> str:
 
 def get_provider_config(provider_id: str) -> dict:
     """Stored settings for one provider — address, model, key, limits."""
-    creds = get_providers().get("creds")
-    val = creds.get(provider_id) if isinstance(creds, dict) else None
-    return dict(val) if isinstance(val, dict) else {}
+    with _CONFIG_LOCK:
+        data = load_api_keys()
+        providers = data.get("providers")
+        creds = providers.get("creds") if isinstance(providers, dict) else None
+        val = creds.get(provider_id) if isinstance(creds, dict) else None
+        if not isinstance(val, dict):
+            return {}
+        hydrated, migrated = _unseal_secret_section("provider", provider_id, val)
+        if migrated:
+            new_providers = dict(providers)
+            new_creds = dict(creds)
+            new_creds[provider_id] = hydrated
+            new_providers["creds"] = _seal_secret_section("provider", new_creds)
+            data["providers"] = new_providers
+            _atomic_write_json(CONFIG_FILE, data, indent=4)
+        return hydrated
 
 
 def get_pipeline() -> dict:
@@ -454,9 +600,12 @@ def get_sidecar_provider() -> str:
 
 
 def _patch_providers(**fields) -> None:
-    p = get_providers()
-    p.update(fields)
-    _patch_config(providers=p)
+    with _CONFIG_LOCK:
+        p = get_providers()
+        p.update(fields)
+        if isinstance(p.get("creds"), dict):
+            p["creds"] = _seal_secret_section("provider", p["creds"])
+        _patch_config(providers=p)
 
 
 def save_provider_mode(mode: str) -> None:
@@ -467,18 +616,18 @@ def save_provider_mode(mode: str) -> None:
 
 
 def save_provider_config(provider_id: str, values: dict) -> None:
-    """Merge settings for one provider. Only the given keys are touched, so the
-    panel can save one field without reading and rewriting the rest."""
-    p = get_providers()
-    creds = p.get("creds")
-    if not isinstance(creds, dict):
-        creds = {}
-    cur = creds.get(provider_id)
-    cur = dict(cur) if isinstance(cur, dict) else {}
-    cur.update(values or {})
-    creds[provider_id] = cur
-    p["creds"] = creds
-    _patch_config(providers=p)
+    """Merge settings for one provider. Only the given keys are touched."""
+    with _CONFIG_LOCK:
+        p = get_providers()
+        creds = p.get("creds")
+        if not isinstance(creds, dict):
+            creds = {}
+        cur = creds.get(provider_id)
+        cur = dict(cur) if isinstance(cur, dict) else {}
+        cur.update(values or {})
+        creds[provider_id] = cur
+        p["creds"] = _seal_secret_section("provider", creds)
+        _patch_config(providers=p)
 
 
 def save_pipeline(stt: str = None, llm: str = None, tts: str = None) -> None:
@@ -529,39 +678,38 @@ def save_providers(mode: str = None, pipeline: dict = None, creds: dict = None,
     `None` leaves a section alone; `creds` is merged per provider so a panel
     that only edited one does not have to send the others.
     """
-    ensure_config_dir()
-    data: dict = {}
-    if CONFIG_FILE.exists():
+    with _CONFIG_LOCK:
+        ensure_config_dir()
         try:
-            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            data = _read_json_unlocked(CONFIG_FILE)
         except Exception:
             data = {}
 
-    block = data.get("providers")
-    block = dict(block) if isinstance(block, dict) else {}
+        block = data.get("providers")
+        block = dict(block) if isinstance(block, dict) else {}
 
-    if mode is not None:
-        m = str(mode).strip().lower()
-        block["mode"] = m if m in (PROVIDER_MODE_GEMINI,
-                                   PROVIDER_MODE_PIPELINE) else PROVIDER_MODE_GEMINI
-    if pipeline is not None:
-        current = block.get("pipeline")
-        current = dict(current) if isinstance(current, dict) else {}
-        current.update({k: str(v or "").strip() for k, v in pipeline.items()})
-        block["pipeline"] = current
-    if creds is not None:
-        store = block.get("creds")
-        store = dict(store) if isinstance(store, dict) else {}
-        for pid, values in (creds or {}).items():
-            one = store.get(pid)
-            one = dict(one) if isinstance(one, dict) else {}
-            one.update(values or {})
-            store[pid] = one
-        block["creds"] = store
-    if sidecar is not None:
-        block["sidecar"] = str(sidecar or "").strip()
-    if sidecar_first is not None:
-        block["sidecar_first"] = bool(sidecar_first)
+        if mode is not None:
+            m = str(mode).strip().lower()
+            block["mode"] = m if m in (PROVIDER_MODE_GEMINI,
+                                       PROVIDER_MODE_PIPELINE) else PROVIDER_MODE_GEMINI
+        if pipeline is not None:
+            current = block.get("pipeline")
+            current = dict(current) if isinstance(current, dict) else {}
+            current.update({k: str(v or "").strip() for k, v in pipeline.items()})
+            block["pipeline"] = current
+        if creds is not None:
+            store = block.get("creds")
+            store = dict(store) if isinstance(store, dict) else {}
+            for pid, values in (creds or {}).items():
+                one = store.get(pid)
+                one = dict(one) if isinstance(one, dict) else {}
+                one.update(values or {})
+                store[pid] = one
+            block["creds"] = _seal_secret_section("provider", store)
+        if sidecar is not None:
+            block["sidecar"] = str(sidecar or "").strip()
+        if sidecar_first is not None:
+            block["sidecar_first"] = bool(sidecar_first)
 
-    data["providers"] = block
-    CONFIG_FILE.write_text(json.dumps(data, indent=4), encoding="utf-8")
+        data["providers"] = block
+        _atomic_write_json(CONFIG_FILE, data, indent=4)
