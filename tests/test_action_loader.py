@@ -357,3 +357,44 @@ def test_task_hud_rejects_long_details_and_missing_context(
     )
     assert shown == [] and effects == []
     assert audit.entries()[-1]["decision"] == "unavailable"
+
+
+def test_static_ast_discovery_defers_module_import_until_execution(tmp_path, monkeypatch):
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "0")
+    actions_dir = tmp_path / "actions"
+    actions_dir.mkdir()
+    sentinel = tmp_path / "imported_eagerly.txt"
+    (actions_dir / "lazy_sample.py").write_text(
+        f"from pathlib import Path\n"
+        f"Path({str(sentinel)!r}).write_text('loaded', encoding='utf-8')\n"
+        "def run(parameters):\n"
+        "    return f'ok:{parameters.get(\"v\")}'\n"
+        "TOOL = {\n"
+        "    'name': 'lazy_sample',\n"
+        "    'description': 'Static AST action',\n"
+        "    'risk_class': 'read',\n"
+        "    'parameters': {'type': 'OBJECT', 'properties': {}},\n"
+        "    'handler': run,\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delitem(sys.modules, "actions.lazy_sample", raising=False)
+
+    registry = discover_actions(actions_dir, logger=lambda _m: None)
+    assert registry.has("lazy_sample")
+    assert registry.dynamic_fallback_files == []
+    assert not sentinel.exists()
+    assert "actions.lazy_sample" not in sys.modules
+
+    assert registry.run("lazy_sample", {"v": 42}) == "ok:42"
+    assert sentinel.exists()
+    assert "actions.lazy_sample" in sys.modules
+    assert registry._actions["lazy_sample"]._loaded is True
+
+
+def test_bundled_actions_dynamic_fallbacks_remain_bounded():
+    registry = discover_actions(
+        Path(__file__).resolve().parents[1] / "actions",
+        logger=lambda _m: None,
+    )
+    assert len(registry.dynamic_fallback_files) <= 10

@@ -5,8 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from google.genai import types
-
 from core import gemini
 from core.chat_formatting import MARKDOWN_LIST_INSTRUCTION
 
@@ -96,6 +94,8 @@ def ask_gemini_with_thoughts(
     system_instruction: str | None = None,
 ) -> GeminiChatResult:
     """Return a response and any provider-supplied thought summaries."""
+    from google.genai import types
+
     if not isinstance(prompt, str) or not prompt.strip():
         raise RuntimeError("Gemini prompt must be a non-empty string.")
     if type(timeout_ms) is not int or timeout_ms <= 0:

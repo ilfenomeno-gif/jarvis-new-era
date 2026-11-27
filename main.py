@@ -1,5 +1,42 @@
+from __future__ import annotations
+
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import numpy as np
+    import sounddevice as sd
+    from google import genai
+    from google.genai import types
+    from websockets.exceptions import ConnectionClosed
+    from websockets.protocol import State as WebSocketState
+
+    from actions.app_launcher import _canonical_app_name
+    from actions.background_monitor import (
+        add_monitor,
+        list_monitors,
+        remove_monitor,
+    )
+    from actions.background_monitor import (
+        check_all as monitor_check_all,
+    )
+    from actions.browser_control import browser_control, read_active_page
+    from actions.code_helper import code_helper
+    from actions.computer_control import computer_control
+    from actions.computer_settings import computer_settings
+    from actions.dev_agent import dev_agent
+    from actions.file_processor import file_processor
+    from actions.game_updater import game_updater
+    from actions.open_app import open_app
+    from actions.screen_processor import _capture_camera, _capture_screen
+    from actions.system_monitor import SystemMonitor, get_system_status
+    from actions.web_search import web_search as web_search_action
+    from actions.youtube_video import youtube_video
+    from agents.coder_agent import coder_action
+    from agents.debugger_agent import debugger_action
+    from agents.research_agent import research_action
+    from agents.supervisor_agent import supervisor_action
 
 if __name__ == "__main__":
     from multiprocessing import freeze_support
@@ -69,39 +106,7 @@ def _tool_result_for_log(name: str, result: object) -> str:
     return "[REDACTED]" if name.startswith("idea_") else str(result)[:80]
 
 
-import numpy as np
-import sounddevice as sd
-from google import genai
-from google.genai import types
-from websockets.exceptions import ConnectionClosed
-from websockets.protocol import State as WebSocketState
-
-from actions.app_launcher import _canonical_app_name
-from actions.background_monitor import (
-    add_monitor,
-    list_monitors,
-    remove_monitor,
-)
-from actions.background_monitor import (
-    check_all as monitor_check_all,
-)
-from actions.browser_control import browser_control, read_active_page
-from actions.code_helper import code_helper
-from actions.computer_control import computer_control
-from actions.computer_settings import computer_settings
-from actions.dev_agent import dev_agent
-from actions.file_processor import file_processor
-from actions.game_updater import game_updater
-from actions.open_app import open_app
 from core.proactive_engine import ProactiveEngine, parse_pause_command
-from actions.screen_processor import _capture_camera, _capture_screen
-from actions.system_monitor import SystemMonitor, get_system_status
-from actions.web_search import web_search as web_search_action
-from actions.youtube_video import youtube_video
-from agents.coder_agent import coder_action
-from agents.debugger_agent import debugger_action
-from agents.research_agent import research_action
-from agents.supervisor_agent import supervisor_action
 from core import audio_devices, pattern_learner
 from core import confirm as confirm_gate
 from core import undo as undo_stack
@@ -278,6 +283,7 @@ def _speak_personality_nudge(text: str) -> None:
 def _pcm_level(samples) -> float:
     """Map a block of int16 PCM samples to a 0.0–1.0 loudness level for the HUD
     waveform. Returns 0.0 on empty/invalid input so it can never raise."""
+    np = _lazy("np")
     try:
         x = np.asarray(samples, dtype=np.float32)
         if x.size == 0:
@@ -322,6 +328,7 @@ class _ProcessVoiceCapture:
         self._generation = 0
 
     def feed(self, frame, *, allowed: bool, speaking: bool, captured_at: float) -> None:
+        np = _lazy("np")
         candidate = confirm_gate.process_voice_candidate()
         launch = None
         with self._lock:
@@ -1331,7 +1338,7 @@ class JarvisLive:
         self._task_idle_state = True
         self._task_events_task: asyncio.Task | None = None
         self._dashboard     = None
-        self._sys_monitor      = SystemMonitor()  # persistent cooldown state
+        self._sys_monitor      = _lazy("SystemMonitor")()  # persistent cooldown state
         self._system_monitor_pending = collections.deque()
         from core.ambient_presence import AmbientPresence
 
@@ -1968,6 +1975,7 @@ class JarvisLive:
         return True
 
     def _transcribe_dictation(self, audio: np.ndarray) -> None:
+        np = _lazy("np")
         try:
             recognizer = WhisperSTT(
                 model_name="base",
@@ -2180,6 +2188,8 @@ class JarvisLive:
             reconnect.set()
 
     async def _safe_send(self, coro: Coroutine[Any, Any, Any], *, session=None) -> bool | None:
+        ConnectionClosed = _lazy("ConnectionClosed")
+        WebSocketState = _lazy("WebSocketState")
         if session is None:
             session = getattr(self, "session", None)
         if (
@@ -3089,7 +3099,7 @@ class JarvisLive:
         self._set_task_idle(False)
 
         def execute() -> None:
-            result = browser_control(
+            result = _lazy("browser_control")(
                 parameters={"action": f"zoom_{direction}"},
                 player=self.ui,
             )
@@ -3262,7 +3272,7 @@ class JarvisLive:
         self._set_task_idle(False)
 
         def execute() -> None:
-            result = browser_control(
+            result = _lazy("browser_control")(
                 parameters={
                     "action": "magnifier_on" if enabled else "magnifier_off"
                 },
@@ -3590,7 +3600,8 @@ class JarvisLive:
         if not opening_verb or not isinstance(app_name, str):
             return False
 
-        requested_app = _canonical_app_name(app_name)
+        canonical_app_name = _lazy("_canonical_app_name")
+        requested_app = canonical_app_name(app_name)
         if requested_app is None:
             return False
         requested_words = re.findall(r"[\w.]+", requested_app.casefold())
@@ -3605,7 +3616,7 @@ class JarvisLive:
         max_window = max(2, len(requested_words))
         for size in range(1, max_window + 1):
             for start in range(len(words) - size + 1):
-                candidate = _canonical_app_name(" ".join(words[start:start + size]))
+                candidate = canonical_app_name(" ".join(words[start:start + size]))
                 if candidate and candidate.casefold() == requested_app.casefold():
                     return True
         return False
@@ -3634,7 +3645,7 @@ class JarvisLive:
         if match is None:
             return None
 
-        app_name = _canonical_app_name(match.group("app"))
+        app_name = _lazy("_canonical_app_name")(match.group("app"))
         content = match.group("text").strip()
         if not app_name or not content or len(content) > 1000:
             return None
@@ -4616,7 +4627,7 @@ class JarvisLive:
         client being rebuilt on every reconnect.
         """
         if self._engine_caps is None:
-            client = genai.Client(
+            client = _lazy("genai").Client(
                 api_key=_get_api_key(),
                 http_options={"api_version":
                               "v1alpha" if self._enhanced_live else "v1beta"},
@@ -4661,6 +4672,8 @@ class JarvisLive:
         from datetime import datetime
 
         from core.action_loader import strip_meta
+
+        types = _lazy("types")
 
         # Load customization from config
         try:
@@ -4925,6 +4938,7 @@ class JarvisLive:
         user_confirmed: bool = False,
         task_id: str | None = None,
     ) -> types.FunctionResponse:
+        types = _lazy("types")
         if task_id is not None:
             signal = self._set_active_queue_command_tool(
                 getattr(fc, "name", "default"),
@@ -4961,6 +4975,7 @@ class JarvisLive:
         user_confirmed: bool = False,
         task_id: str | None = None,
     ) -> types.FunctionResponse:
+        types = _lazy("types")
         state = self._queue_command_state_for_task(task_id)
         if task_id is not None and (
             state is None or state.cancel_signal.is_set()
@@ -5549,7 +5564,7 @@ class JarvisLive:
                     result = await loop.run_in_executor(None, undo_stack.undo_last)
 
             elif name == "open_app":
-                r = await loop.run_in_executor(None, lambda: open_app(parameters=args, response=None, player=self.ui))
+                r = await loop.run_in_executor(None, lambda: _lazy("open_app")(parameters=args, response=None, player=self.ui))
                 result = r or f"Opened {args.get('app_name')}."
 
             elif name == "open_website":
@@ -5565,7 +5580,7 @@ class JarvisLive:
                 result = f"Requested click on the visible link '{link_text}'."
 
             elif name == "browser_control":
-                r = await loop.run_in_executor(None, lambda: browser_control(parameters=args, player=self.ui))
+                r = await loop.run_in_executor(None, lambda: _lazy("browser_control")(parameters=args, player=self.ui))
                 result = r or "Done."
 
             elif name == "fables_workflow":
@@ -5576,7 +5591,7 @@ class JarvisLive:
                 )
 
             elif name == "read_active_page":
-                r = await loop.run_in_executor(None, lambda: read_active_page(parameters=args, player=self.ui))
+                r = await loop.run_in_executor(None, lambda: _lazy("read_active_page")(parameters=args, player=self.ui))
                 result = r or "Could not read the page."
 
             elif name == "read_page":
@@ -5591,7 +5606,7 @@ class JarvisLive:
                 result = "Requested that the integrated browser page reader stop."
 
             elif name == "youtube_video":
-                r = await loop.run_in_executor(None, lambda: youtube_video(parameters=args, response=None, player=self.ui))
+                r = await loop.run_in_executor(None, lambda: _lazy("youtube_video")(parameters=args, response=None, player=self.ui))
                 result = r or "Done."
 
             elif name == "screen_process":
@@ -5611,13 +5626,13 @@ class JarvisLive:
                     angle     = args.get("angle", "screen").lower()
                     user_text = args.get("text", "What do you see?")
                     if angle == "camera":
-                        img_b, mime_t = await loop.run_in_executor(None, _capture_camera)
+                        img_b, mime_t = await loop.run_in_executor(None, _lazy("_capture_camera"))
                         self.ui.start_camera_stream()
                         self._vision_cam_active = True
                         print(f"[Vision] 📷 Camera: {len(img_b):,} bytes")
                         _stall = "camera"
                     else:
-                        img_b, mime_t = await loop.run_in_executor(None, _capture_screen)
+                        img_b, mime_t = await loop.run_in_executor(None, _lazy("_capture_screen"))
                         print(f"[Vision] 🖥️  Screen: {len(img_b):,} bytes")
                         _stall = "screen"
                     self._pending_vision = (img_b, mime_t, user_text, angle)
@@ -5654,13 +5669,13 @@ class JarvisLive:
                 result = "Camera closed."
 
             elif name == "computer_settings":
-                r = await loop.run_in_executor(None, lambda: computer_settings(parameters=args, response=None, player=self.ui))
+                r = await loop.run_in_executor(None, lambda: _lazy("computer_settings")(parameters=args, response=None, player=self.ui))
                 result = r or "Done."
 
             elif name == "code_helper":
                 r = await loop.run_in_executor(
                     None,
-                    lambda: code_helper(
+                    lambda: _lazy("code_helper")(
                         parameters=args,
                         player=self.ui,
                         speak=speak,
@@ -5670,21 +5685,21 @@ class JarvisLive:
                 result = r or "Done."
 
             elif name == "dev_agent":
-                r = await loop.run_in_executor(None, lambda: dev_agent(parameters=args, player=self.ui, speak=speak))
+                r = await loop.run_in_executor(None, lambda: _lazy("dev_agent")(parameters=args, player=self.ui, speak=speak))
                 result = r or "Done."
 
             elif name == "supervisor_agent":
-                r = await loop.run_in_executor(None, lambda: supervisor_action(parameters=args, player=self.ui))
+                r = await loop.run_in_executor(None, lambda: _lazy("supervisor_action")(parameters=args, player=self.ui))
                 result = r or "Done."
 
             elif name == "research_agent":
-                r = await loop.run_in_executor(None, lambda: research_action(parameters=args, player=self.ui))
+                r = await loop.run_in_executor(None, lambda: _lazy("research_action")(parameters=args, player=self.ui))
                 result = r or "Done."
 
             elif name == "coder_agent":
                 r = await loop.run_in_executor(
                     None,
-                    lambda: coder_action(
+                    lambda: _lazy("coder_action")(
                         parameters=args,
                         player=self.ui,
                         cancel_signal=cancel_signal,
@@ -5693,13 +5708,13 @@ class JarvisLive:
                 result = r or "Done."
 
             elif name == "debugger_agent":
-                r = await loop.run_in_executor(None, lambda: debugger_action(parameters=args, player=self.ui))
+                r = await loop.run_in_executor(None, lambda: _lazy("debugger_action")(parameters=args, player=self.ui))
                 result = r or "Done."
 
             elif name == "web_search":
                 r = await loop.run_in_executor(
                     None,
-                    lambda: web_search_action(parameters=args, player=self.ui),
+                    lambda: _lazy("web_search_action")(parameters=args, player=self.ui),
                 )
                 result = r or "Done."
             elif name == "file_processor":
@@ -5707,18 +5722,19 @@ class JarvisLive:
                     args["file_path"] = self.ui.current_file
                 r = await loop.run_in_executor(
                     None,
-                    lambda: file_processor(parameters=args, player=self.ui, speak=speak)
+                    lambda: _lazy("file_processor")(parameters=args, player=self.ui, speak=speak)
                 )
                 result = r or "Done."
 
             elif name == "computer_control":
+                ctrl = _lazy("computer_control")
                 if os.environ.get("JARVIS_TASK_HUD_APPROVAL", "1") == "1":
                     r = await loop.run_in_executor(
                         None,
                         lambda: self._action_registry.run_external_action(
                             name,
                             args,
-                            computer_control,
+                            ctrl,
                             risk_class="write",
                             ctx={"player": self.ui},
                         ),
@@ -5726,27 +5742,27 @@ class JarvisLive:
                 else:
                     r = await loop.run_in_executor(
                         None,
-                        lambda: computer_control(parameters=args, player=self.ui),
+                        lambda: ctrl(parameters=args, player=self.ui),
                     )
                 result = r or "Done."
 
             elif name == "game_updater":
-                r = await loop.run_in_executor(None, lambda: game_updater(parameters=args, player=self.ui, speak=speak))
+                r = await loop.run_in_executor(None, lambda: _lazy("game_updater")(parameters=args, player=self.ui, speak=speak))
                 result = r or "Done."
 
             elif name == "system_status":
-                r = await loop.run_in_executor(None, get_system_status)
+                r = await loop.run_in_executor(None, _lazy("get_system_status"))
                 result = str(r)
 
             elif name == "manage_monitor":
                 action = args.get("action", "").lower().strip()
                 topic  = args.get("topic", "").strip()
                 if action == "add" and topic:
-                    result = await asyncio.to_thread(add_monitor, topic)
+                    result = await asyncio.to_thread(_lazy("add_monitor"), topic)
                 elif action == "remove" and topic:
-                    result = await asyncio.to_thread(remove_monitor, topic)
+                    result = await asyncio.to_thread(_lazy("remove_monitor"), topic)
                 elif action == "list":
-                    topics = await asyncio.to_thread(list_monitors)
+                    topics = await asyncio.to_thread(_lazy("list_monitors"))
                     result = ("Monitoring: " + ", ".join(topics)) if topics else "No topics are being monitored."
                 else:
                     result = "Specify action (add/remove/list) and a topic."
@@ -6026,6 +6042,8 @@ class JarvisLive:
                     self.ui.set_audio_level(_pcm_level(indata))
 
         try:
+            sd = _lazy("sd")
+
             def _open_mic(dev):
                 return sd.InputStream(
                     samplerate=SEND_SAMPLE_RATE,
@@ -6090,6 +6108,7 @@ class JarvisLive:
                 )
 
     async def _receive_audio(self):
+        ConnectionClosed = _lazy("ConnectionClosed")
         _live_log("[JARVIS] 👂 Recv started")
         out_buf, in_buf = [], []
         output_started = False
@@ -6420,6 +6439,7 @@ class JarvisLive:
     async def _execute_voice_tool_or_error(
         self, fc, *, task_id: str | None = None
     ) -> types.FunctionResponse:
+        types = _lazy("types")
         try:
             return (
                 await self._execute_voice_tool(fc, task_id=task_id)
@@ -6443,6 +6463,8 @@ class JarvisLive:
             )
 
     async def _play_audio(self):
+        np = _lazy("np")
+        sd = _lazy("sd")
         _live_log("[JARVIS] 🔊 Play started")
 
         _spk_name = get_output_device()
@@ -6720,7 +6742,7 @@ class JarvisLive:
                 recent_speech = (time.monotonic() - self._last_user_speech) < 30
                 if not speaking and not recent_speech:
                     try:
-                        alerts = await asyncio.to_thread(monitor_check_all)
+                        alerts = await asyncio.to_thread(_lazy("monitor_check_all"))
                         memory = load_memory()
                         lang_e = memory.get("identity", {}).get("language", {})
                         lang   = (lang_e.get("value", "") if isinstance(lang_e, dict) else str(lang_e)).strip() or "English"
@@ -7400,8 +7422,8 @@ def _handle_fables_cli(
     argv: list[str],
     *,
     input_fn=input,
-    browser_action=browser_control,
-    input_action=computer_control,
+    browser_action=None,
+    input_action=None,
     output=print,
 ) -> int | None:
     if "--simulate-fables-workflow" in argv and "--live-fables-workflow" in argv:
@@ -7421,6 +7443,11 @@ def _handle_fables_cli(
 
     if "--live-fables-workflow" not in argv:
         return None
+
+    if browser_action is None:
+        browser_action = globals().get("browser_control") or __getattr__("browser_control")
+    if input_action is None:
+        input_action = globals().get("computer_control") or __getattr__("computer_control")
 
     import argparse
 
@@ -7695,3 +7722,54 @@ def main(argv=None):
 
 if __name__ == "__main__":
     main()
+
+
+_LAZY_MODULE_ATTRS: dict[str, tuple[str, str | None]] = {
+    "np": ("numpy", None),
+    "sd": ("sounddevice", None),
+    "genai": ("google.genai", None),
+    "types": ("google.genai.types", None),
+    "ConnectionClosed": ("websockets.exceptions", "ConnectionClosed"),
+    "WebSocketState": ("websockets.protocol", "State"),
+    "_canonical_app_name": ("actions.app_launcher", "_canonical_app_name"),
+    "add_monitor": ("actions.background_monitor", "add_monitor"),
+    "list_monitors": ("actions.background_monitor", "list_monitors"),
+    "remove_monitor": ("actions.background_monitor", "remove_monitor"),
+    "monitor_check_all": ("actions.background_monitor", "check_all"),
+    "browser_control": ("actions.browser_control", "browser_control"),
+    "read_active_page": ("actions.browser_control", "read_active_page"),
+    "code_helper": ("actions.code_helper", "code_helper"),
+    "computer_control": ("actions.computer_control", "computer_control"),
+    "computer_settings": ("actions.computer_settings", "computer_settings"),
+    "dev_agent": ("actions.dev_agent", "dev_agent"),
+    "file_processor": ("actions.file_processor", "file_processor"),
+    "game_updater": ("actions.game_updater", "game_updater"),
+    "open_app": ("actions.open_app", "open_app"),
+    "_capture_camera": ("actions.screen_processor", "_capture_camera"),
+    "_capture_screen": ("actions.screen_processor", "_capture_screen"),
+    "SystemMonitor": ("actions.system_monitor", "SystemMonitor"),
+    "get_system_status": ("actions.system_monitor", "get_system_status"),
+    "web_search_action": ("actions.web_search", "web_search"),
+    "youtube_video": ("actions.youtube_video", "youtube_video"),
+    "coder_action": ("agents.coder_agent", "coder_action"),
+    "debugger_action": ("agents.debugger_agent", "debugger_action"),
+    "research_action": ("agents.research_agent", "research_action"),
+    "supervisor_action": ("agents.supervisor_agent", "supervisor_action"),
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY_MODULE_ATTRS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    import importlib
+
+    mod = importlib.import_module(module_name)
+    val = mod if attr_name is None else getattr(mod, attr_name)
+    globals()[name] = val
+    return val
+
+
+def _lazy(name: str):
+    return globals()[name] if name in globals() else __getattr__(name)

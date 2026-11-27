@@ -15,6 +15,12 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from PyQt6.QtTest import QTest
+    from gemini_chat_window import GeminiChatPanel, GeminiChatWindow
+    from gev_chat import GevJarvisChat
 
 import psutil
 
@@ -41,7 +47,6 @@ from PyQt6.QtWidgets import (
     QToolButton,
     QVBoxLayout, QWidget, QProgressBar,
 )
-from PyQt6.QtTest import QTest
 from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineScript
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWebChannel import QWebChannel
@@ -61,8 +66,6 @@ from core.hud_animator import HudAnimator, STATE_NAMES
 from core.oauth_flow import GOOGLE_CLIENT_ID_ERROR, is_google_client_id_valid
 from core.browser_automation import BrowserAutomation
 from core.gev_chrome import open_chrome_url
-from gemini_chat_window import GeminiChatPanel, GeminiChatWindow
-from gev_chat import GevJarvisChat
 
 _GEV_URL = "http://127.0.0.1:4173/?ui=panels"
 
@@ -3489,7 +3492,8 @@ class MainWindow(QMainWindow):
         self._gev_view_stack.addWidget(self._gev_view)
         self._gev_view_stack.setCurrentWidget(self._gev_chrome_panel)
         gev_content.addWidget(self._gev_view_stack)
-        self._gev_jarvis_chat = GevJarvisChat()
+        chat_cls = globals().get("GevJarvisChat") or __getattr__("GevJarvisChat")
+        self._gev_jarvis_chat = chat_cls()
         self._gev_jarvis_chat.commandSubmitted.connect(
             self._submit_gev_jarvis_command
         )
@@ -3561,7 +3565,8 @@ class MainWindow(QMainWindow):
         self._main_content_stack = QStackedWidget()
         self._main_content_stack.addWidget(self._browser_split)
         try:
-            self._gemini_chat_panel = GeminiChatPanel()
+            panel_cls = globals().get("GeminiChatPanel") or __getattr__("GeminiChatPanel")
+            self._gemini_chat_panel = panel_cls()
             self._gemini_chat_panel.closeRequested.connect(
                 self._close_gemini_chat
             )
@@ -4472,7 +4477,8 @@ class MainWindow(QMainWindow):
         )
         try:
             if self._gemini_chat_window is None:
-                self._gemini_chat_window = GeminiChatWindow(self)
+                win_cls = globals().get("GeminiChatWindow") or __getattr__("GeminiChatWindow")
+                self._gemini_chat_window = win_cls(self)
             self._gemini_chat_window.show()
             self._gemini_chat_window.raise_()
             self._gemini_chat_window.activateWindow()
@@ -4871,7 +4877,8 @@ class MainWindow(QMainWindow):
             self._log_sig.emit(f"Browser: fallback Qt non disponibile per {key}")
             return
         self._browser_view.setFocus()
-        QTest.keyClick(self._browser_view, qt_key)
+        qtest = globals().get("QTest") or __getattr__("QTest")
+        qtest.keyClick(self._browser_view, qt_key)
         self._log_sig.emit(f"Browser: fallback Qt eseguito per {key}")
 
     def _click_link_in_webview(self, link_text: str) -> None:
@@ -8270,3 +8277,23 @@ class JarvisUI:
     def stop_speaking(self):
         if not self.muted:
             self.set_state("LISTENING")
+
+
+def __getattr__(name: str):
+    if name == "QTest":
+        from PyQt6.QtTest import QTest as _QTest
+
+        globals()["QTest"] = _QTest
+        return _QTest
+    if name in {"GeminiChatPanel", "GeminiChatWindow"}:
+        from gemini_chat_window import GeminiChatPanel, GeminiChatWindow
+
+        globals()["GeminiChatPanel"] = GeminiChatPanel
+        globals()["GeminiChatWindow"] = GeminiChatWindow
+        return globals()[name]
+    if name == "GevJarvisChat":
+        from gev_chat import GevJarvisChat
+
+        globals()["GevJarvisChat"] = GevJarvisChat
+        return GevJarvisChat
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
