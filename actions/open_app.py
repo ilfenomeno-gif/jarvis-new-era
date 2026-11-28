@@ -1,9 +1,10 @@
 import os
 import platform
+import re
 import shutil
 import subprocess
 import time
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlparse
 
 try:
     import psutil
@@ -186,21 +187,41 @@ _APP_ALIASES: dict[str, dict[str, str]] = {
 }
 
 
+def _is_safe_windows_uri(target: str) -> bool:
+    if not target or any(ch.isspace() or ord(ch) < 32 for ch in target):
+        return False
+    low = target.casefold()
+    if low == "ms-settings:" or re.fullmatch(r"ms-settings:[a-z0-9_-]{1,64}", low):
+        return True
+    parsed = urlparse(target)
+    return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
+
+
 def _normalize(raw: str) -> str:
     key = raw.lower().strip()
 
     if key in _APP_ALIASES:
         return _APP_ALIASES[key].get(_SYSTEM, raw)
 
+    # Never fuzzy-match paths, URIs, or short tokens (< 3 chars) like "c" -> Chrome
+    if len(key) < 3 or any(ch in key for ch in ("\\", "/", ":")):
+        return raw
+
+    key_pattern = re.compile(rf"\b{re.escape(key)}\b")
     for alias_key, os_map in _APP_ALIASES.items():
-        if alias_key in key or key in alias_key:
+        if len(alias_key) >= 3 and (
+            re.search(rf"\b{re.escape(alias_key)}\b", key) or key_pattern.search(alias_key)
+        ):
             return os_map.get(_SYSTEM, raw)
 
-    for game_key, (app_id, _) in _KNOWN_APPIDS.items():
-        if game_key in key or key in game_key:
+    for game_key, (_app_id, _) in _KNOWN_APPIDS.items():
+        if len(game_key) >= 3 and (
+            re.search(rf"\b{re.escape(game_key)}\b", key) or key_pattern.search(game_key)
+        ):
             return f"steam://local/{quote(game_key)}"
 
-    return raw  
+    return raw
+
 
 def _launch_windows(app_name: str) -> bool:
 
@@ -210,12 +231,16 @@ def _launch_windows(app_name: str) -> bool:
     if app_name.startswith("steam://local/"):
         return _steam_local_launch(unquote(app_name.removeprefix("steam://local/")))
 
-    if app_name.startswith(("http://", "https://", "steam://")):
+    if _is_safe_windows_uri(app_name):
         try:
             os.startfile(app_name)
             return True
         except Exception as e:
             print(f"[open_app] URL launch failed: {e}")
+            return False
+
+    if app_name.startswith(("http://", "https://", "steam://", "ms-settings:")):
+        return False
 
     binary = shutil.which(app_name) or shutil.which(app_name.split(".")[0])
     if binary:
@@ -229,13 +254,6 @@ def _launch_windows(app_name: str) -> bool:
             return _wait_for_process(app_name)
         except Exception as e:
             print(f"[open_app] subprocess failed: {e}")
-
-    if ":" in app_name:
-        try:
-            os.startfile(app_name)
-            return True
-        except Exception:
-            pass
 
     return False
 
@@ -400,9 +418,6 @@ def open_app(
     try:
         if launcher(normalized):
             return f"Opened {app_name}."
-        if normalized.lower() != app_name.lower():
-            if launcher(app_name):
-                return f"Opened {app_name}."
         return (
             f"Could not confirm that {app_name} launched. "
             f"It may still be loading, or it might not be installed."

@@ -1,55 +1,67 @@
 """Local HTTP tool endpoint for n8n → JARVIS VII calls.
 
-WHY
-    n8n self-hosted orchestrates workflows and agents; JARVIS VII owns the
-    desktop (OS, OCR, UI automation, 3D, voice). This module lets n8n call the
-    desktop tools over HTTP on the loopback interface, so an n8n workflow/agent
-    can use them as tools.
-
-SECURITY (non-negotiable)
+SECURITY
     * Binds to 127.0.0.1 ONLY — never 0.0.0.0.
-    * Every request needs the header ``X-JARVIS-TOKEN`` matching the shared
-      secret stored in the DPAPI SecretStore under ``n8n:tool_token``.
-    * Only actions with risk_class read/write are exposed; ``destructive``
-      actions are NEVER exposed here (they need the on-screen confirm gate).
-    * Every call is written to the audit log.
-
-ENDPOINT
-    POST http://127.0.0.1:8766/tool/<name>     {"args": {...}}  → tool result
-    GET  http://127.0.0.1:8766/tools           list exposed tools + JSON Schema
-
-Run:  python -m core.tool_server
+    * Validates Host header against loopback port (DNS rebinding defence).
+    * Validates X-JARVIS-TOKEN using constant-time hmac.compare_digest.
+    * Caches ActionRegistry discovery at startup instead of per-request AST scans.
+    * Exposes only read/write actions without destructive capabilities.
 """
 from __future__ import annotations
 
+import hmac
 import json
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from core.action_loader import discover_actions
+from core.action_loader import ActionRegistry, discover_actions
 from core.jarvis_runtime import get_runtime
 from core.mcp_server import to_json_schema
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 HOST = "127.0.0.1"
-PORT = 8766
+PORT = int(os.environ.get("JARVIS_TOOL_SERVER_PORT", "8767"))
 TOKEN_SECRET_NAME = "n8n:tool_token"
 _MAX_BODY = 64_000
 
+_CACHE_LOCK = threading.Lock()
+_CACHED_ACTIONS: tuple[ActionRegistry, set[str]] | None = None
 
-def _exposed_actions():
-    """read/write actions only; destructive never exposed over HTTP."""
-    registry = discover_actions(BASE_DIR / "actions", logger=lambda m: None)
-    return registry, {
-        n for n in registry.names() if registry.risk_class(n) in ("read", "write")
-    }
+
+def _build_exposed_actions() -> tuple[ActionRegistry, set[str]]:
+    registry = discover_actions(BASE_DIR / "actions", logger=lambda _m: None)
+    exposed: set[str] = set()
+    for name in registry.names():
+        if registry.risk_class(name) not in ("read", "write"):
+            continue
+        caps = registry.capabilities(name)
+        if caps is not None and "destructive" in getattr(caps, "effects", ()):
+            continue
+        exposed.add(name)
+    return registry, exposed
+
+
+def refresh_actions() -> tuple[ActionRegistry, set[str]]:
+    """Rebuild and cache the exposed ActionRegistry snapshot."""
+    global _CACHED_ACTIONS
+    built = _build_exposed_actions()
+    with _CACHE_LOCK:
+        _CACHED_ACTIONS = built
+    return built
+
+
+def _exposed_actions() -> tuple[ActionRegistry, set[str]]:
+    with _CACHE_LOCK:
+        if _CACHED_ACTIONS is not None:
+            return _CACHED_ACTIONS
+    return refresh_actions()
 
 
 class _Handler(BaseHTTPRequestHandler):
     server_version = "JarvisToolServer/1"
 
-    # silence default logging to stderr per request
     def log_message(self, *a):  # noqa: D401
         pass
 
@@ -61,13 +73,21 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _host_ok(self) -> bool:
+        port = int(getattr(self.server, "server_port", PORT))
+        host = (self.headers.get("Host") or "").strip()
+        return host in {f"127.0.0.1:{port}", f"localhost:{port}"}
+
     def _authorized(self) -> bool:
         expected = get_runtime().secrets.get(TOKEN_SECRET_NAME)
         if not expected:
             return False
-        return self.headers.get("X-JARVIS-TOKEN", "") == expected
+        provided = self.headers.get("X-JARVIS-TOKEN", "")
+        return bool(provided) and hmac.compare_digest(provided, expected)
 
     def do_GET(self):  # noqa: N802
+        if not self._host_ok():
+            return self._json(403, {"error": "forbidden host"})
         if self.path.rstrip("/") == "/tools":
             if not self._authorized():
                 return self._json(401, {"error": "unauthorized"})
@@ -78,9 +98,22 @@ class _Handler(BaseHTTPRequestHandler):
                 for d in registry.get_tool_declarations() if d["name"] in exposed
             ]
             return self._json(200, {"tools": tools})
+        if self.path.rstrip("/") == "/health":
+            if not self._authorized():
+                return self._json(401, {"error": "unauthorized"})
+            _, exposed = _exposed_actions()
+            connectors = getattr(get_runtime(), "connectors", None)
+            hc_fn = getattr(connectors, "health_check", None) if connectors is not None else None
+            health = hc_fn() if callable(hc_fn) else []
+            return self._json(
+                200,
+                {"ok": True, "tools_count": len(exposed), "connectors_health": health},
+            )
         return self._json(404, {"error": "not found"})
 
     def do_POST(self):  # noqa: N802
+        if not self._host_ok():
+            return self._json(403, {"error": "forbidden host"})
         if not self.path.startswith("/tool/"):
             return self._json(404, {"error": "not found"})
         if not self._authorized():
@@ -96,7 +129,9 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
-            length = 0
+            return self._json(400, {"error": "invalid Content-Length"})
+        if length < 0:
+            return self._json(400, {"error": "invalid Content-Length"})
         if length > _MAX_BODY:
             return self._json(413, {"error": "body too large"})
         raw = self.rfile.read(length) if length else b"{}"
@@ -121,6 +156,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def serve(host: str = HOST, port: int = PORT) -> ThreadingHTTPServer:
+    _exposed_actions()
     server = ThreadingHTTPServer((host, port), _Handler)
     print(f"[tool_server] listening on http://{host}:{port} (loopback only)")
     threading.Thread(target=server.serve_forever, daemon=True,

@@ -191,6 +191,16 @@ async def _start_session_services(live) -> None:
         live._n8n_outbox = None
 
 
+def _iter_leaf_exceptions(err: BaseException) -> list[BaseException]:
+    """Flatten nested BaseExceptionGroup instances into concrete leaf exceptions."""
+    if isinstance(err, BaseExceptionGroup):
+        leaves: list[BaseException] = []
+        for sub in err.exceptions:
+            leaves.extend(_iter_leaf_exceptions(sub))
+        return leaves
+    return [err]
+
+
 async def _handle_connection_error(live, err: BaseException, resumed_with: bool) -> bool:
     """Handle connection exception; returns True to reconnect immediately without delay."""
     main = _main()
@@ -201,7 +211,8 @@ async def _handle_connection_error(live, err: BaseException, resumed_with: bool)
         live._conn_backoff = 0
         return True
 
-    err_str = str(err)
+    leaves = _iter_leaf_exceptions(err) or [err]
+    err_str = "\n".join(f"{type(e).__name__}: {e}" for e in leaves)
     if live._thinking_enabled and "thinking" in err_str.casefold() and (
         "invalid_argument" in err_str.casefold()
         or "400" in err_str
@@ -229,7 +240,7 @@ async def _handle_connection_error(live, err: BaseException, resumed_with: bool)
         live._conn_backoff = 0
         return True
 
-    main._live_log(f"[JARVIS] Error ({type(err).__name__}): {err}", logging.ERROR)
+    main._live_log(f"[JARVIS] Error ({type(err).__name__}): {err_str}", logging.ERROR)
     traceback.print_exc()
 
     if live._enhanced_live and (
@@ -253,6 +264,9 @@ async def _handle_connection_error(live, err: BaseException, resumed_with: bool)
         return True
 
     is_net_err = any(
+        isinstance(leaf, (TimeoutError, ConnectionRefusedError, OSError))
+        for leaf in leaves
+    ) or any(
         k in err_str
         for k in (
             "TimeoutError",
@@ -268,7 +282,7 @@ async def _handle_connection_error(live, err: BaseException, resumed_with: bool)
         backoff = min(getattr(live, "_conn_backoff", 3) * 2, 60)
         live._conn_backoff = backoff
         live.ui.write_log(
-            f"NET: Bağlantı kurulamadı — {backoff}s sonra tekrar deneniyor. (VPN gerekiyor olabilir)"
+            f"NET: Connessione non riuscita — nuovo tentativo tra {backoff}s."
         )
     else:
         live._conn_backoff = 3
@@ -276,8 +290,26 @@ async def _handle_connection_error(live, err: BaseException, resumed_with: bool)
 
 
 async def _shutdown_session_services(live) -> None:
+    from core.scheduler import get_scheduler
+
     live._proactive.stop()
     live._set_task_idle(False)
+    try:
+        get_scheduler().stop()
+    except (OSError, ValueError, RuntimeError) as exc:
+        logging.getLogger("main").exception("Scheduler shutdown failed")
+        live.ui.write_log(f"ERR: Arresto scheduler non riuscito: {exc}")
+
+    dashboard = getattr(live, "_dashboard", None)
+    if dashboard is not None and hasattr(dashboard, "stop"):
+        with suppress(Exception):
+            dashboard.stop()
+
+    outbox = getattr(live, "_n8n_outbox", None)
+    if outbox is not None and hasattr(outbox, "stop"):
+        with suppress(Exception):
+            outbox.stop()
+
     for coro, label in (
         (live._task_orchestrator.shutdown(), "Task orchestrator shutdown failed"),
         (live._worker_llm.close(), "Task worker LLM shutdown failed"),
@@ -300,6 +332,15 @@ async def _shutdown_session_services(live) -> None:
                         relay_result.__traceback__,
                     ),
                 )
+    current = asyncio.current_task()
+    bg_tasks = [
+        task for task in list(getattr(live, "_background_tasks", ()) or ())
+        if task is not current and not task.done()
+    ]
+    for task in bg_tasks:
+        task.cancel()
+    if bg_tasks:
+        await asyncio.gather(*bg_tasks, return_exceptions=True)
     live._hud.stop()
     browser_automation = getattr(live, "_browser_automation", None)
     if browser_automation is not None:
@@ -332,7 +373,6 @@ async def _shutdown_session_services(live) -> None:
 async def run_session_loop(live) -> None:
     main = _main()
     await _start_session_services(live)
-    from core.scheduler import get_scheduler
 
     live_model = os.environ.get("JARVIS_LIVE_MODEL", "").strip() or getattr(
         main, "LIVE_MODEL", resolve_live_model(main.API_CONFIG_PATH)
@@ -409,11 +449,6 @@ async def run_session_loop(live) -> None:
                 if await _handle_connection_error(live, err, resumed_with):
                     continue
             finally:
-                try:
-                    get_scheduler().stop()
-                except (OSError, ValueError, RuntimeError) as exc:
-                    logging.getLogger("main").exception("Scheduler shutdown failed")
-                    live.ui.write_log(f"ERR: Arresto scheduler non riuscito: {exc}")
                 live._session_ready_event.clear()
                 live._session_closed = True
                 live._set_task_idle(True)

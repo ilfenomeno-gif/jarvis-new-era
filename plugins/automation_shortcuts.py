@@ -22,9 +22,10 @@ questo plugin ha senso quando servono PIU passi salvati insieme.
 from __future__ import annotations
 
 import webbrowser
+from urllib.parse import urlparse
 
 from core.guardrails import validate_command
-from plugins._plugin_utils import MEMORY_DIR, load_json, atomic_write_json
+from plugins._plugin_utils import MEMORY_DIR, atomic_write_json, load_json
 
 PLUGIN = {
     "name": "automation_shortcuts",
@@ -89,7 +90,12 @@ def _run_step(step: dict, player) -> str:
     step_type, value = step["type"], step["value"]
 
     if step_type == "url":
-        opened = webbrowser.open(value)
+        parsed = urlparse(value.strip())
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            raise PermissionError(
+                f"URL non consentito dalla policy di sicurezza: {value}"
+            )
+        opened = webbrowser.open(value.strip())
         return f"URL aperto: {value}" if opened else f"Non sono riuscito ad aprire l'URL: {value}"
 
     if step_type == "app":

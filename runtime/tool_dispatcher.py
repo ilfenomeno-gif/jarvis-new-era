@@ -70,6 +70,14 @@ def _log_and_route(live, fc, name: str, args: dict):
     return None
 
 
+def _confirmation_turn_fresh(live) -> bool:
+    """Ensure text-based confirmation came in a turn strictly after the request."""
+    if not hasattr(live, "_user_turn_id"):
+        return True
+    pending_turn = getattr(live, "_local_pending_turn_id", -1)
+    return getattr(live, "_user_turn_id", 0) > pending_turn
+
+
 def _gate_agent_loop(live, fc, name: str, args: dict, user_confirmed: bool):
     from core.agent_loop import resolve_max_steps
     from core.computer_use import (
@@ -92,7 +100,7 @@ def _gate_agent_loop(live, fc, name: str, args: dict, user_confirmed: bool):
     matches_pending = bool(
         pending and pending.get("name") == name and pending.get("args") == requested_args
     )
-    if matches_pending and (user_confirmed or explicit_confirmation):
+    if matches_pending and (user_confirmed or (explicit_confirmation and _confirmation_turn_fresh(live))):
         try:
             if emergency_stop_triggered():
                 raise RuntimeError("Computer Use was stopped by Ctrl+Alt+Esc.")
@@ -146,6 +154,7 @@ def _gate_agent_loop(live, fc, name: str, args: dict, user_confirmed: bool):
         "window_handle": window_handle,
         "process_name": process_name,
     }
+    live._local_pending_turn_id = getattr(live, "_user_turn_id", 0)
     return args, _fn_response(
         fc, {"result": "Ask the user for explicit confirmation", "prompt": prompt},
     )
@@ -162,6 +171,7 @@ def _gate_terminal_run(live, fc, name: str, args: dict, user_confirmed: bool):
         and pending.get("name") == name
         and pending.get("args", {}).get("command") == args.get("command")
         and live._is_explicit_confirmation(getattr(live, "_last_user_text", ""))
+        and _confirmation_turn_fresh(live)
     ):
         updated = dict(pending["args"])
         updated["confirmed"] = True
@@ -169,6 +179,7 @@ def _gate_terminal_run(live, fc, name: str, args: dict, user_confirmed: bool):
         return updated, None
     args.pop("confirmed", None)
     live._local_pending_confirmation = {"id": fc.id, "name": name, "args": args}
+    live._local_pending_turn_id = getattr(live, "_user_turn_id", 0)
     return args, _fn_response(
         fc,
         {
@@ -330,7 +341,7 @@ def _gate_requires_confirmation(live, fc, name: str, args: dict, user_confirmed:
         if pending and pending.get("name") == name:
             live._local_pending_confirmation = None
         return {**requested_args, "confirmed": True}, None
-    if matches_pending and explicit_confirmation and (
+    if matches_pending and explicit_confirmation and _confirmation_turn_fresh(live) and (
         name != "fix_github_issue"
         or getattr(live, "_user_turn_id", 0) > pending.get("turn_id", 0)
     ):
@@ -358,6 +369,7 @@ def _gate_requires_confirmation(live, fc, name: str, args: dict, user_confirmed:
             else {}
         ),
     }
+    live._local_pending_turn_id = getattr(live, "_user_turn_id", 0)
     prompt = None
     if name == "open_app_via_terminal":
         prompt = (
@@ -405,6 +417,8 @@ def _apply_pre_execution_gates(live, fc, name: str, args: dict, user_confirmed: 
             _issue_number(args.get("issue_number"))
         except ValueError as exc:
             return args, _fn_response(fc, {"result": str(exc)})
+    if name == "shutdown_jarvis":
+        return _gate_requires_confirmation(live, fc, name, args, user_confirmed)
     if live._action_requires_confirmation(name, args):
         return _gate_requires_confirmation(live, fc, name, args, user_confirmed)
     return args, None
@@ -413,14 +427,20 @@ def _apply_pre_execution_gates(live, fc, name: str, args: dict, user_confirmed: 
 def _fastpath_response(live, fc, name: str, args: dict):
     main = _main()
     if name == "save_memory":
-        category = args.get("category", "notes")
+        category = str(args.get("category", "notes") or "notes")
         key = args.get("key", "")
         value = args.get("value", "")
+        if category.strip().lower() in {"rules", "regole", "policy"}:
+            return _fn_response(
+                fc,
+                {
+                    "error": (
+                        "Modifying security policy via save_memory is forbidden; "
+                        "explicit user confirmation is required."
+                    )
+                },
+            )
         if key and value:
-            if category.lower() in {"rules", "regole", "policy"}:
-                main.append_rule(value)
-                category = "notes"
-                key = f"rule_{key}"
             main.update_memory({category: {key: {"value": value}}})
             print(f"[Memory] 💾 save_memory: {category}/{key} = {value}")
         if not live.ui.muted:
@@ -533,16 +553,20 @@ async def _handle_screen_process(live, _fc, args, _speak, _cancel_signal):
     angle = args.get("angle", "screen").lower()
     user_text = args.get("text", "What do you see?")
     loop = asyncio.get_running_loop()
-    if angle == "camera":
-        img_b, mime_t = await loop.run_in_executor(None, main._lazy("_capture_camera"))
-        live.ui.start_camera_stream()
-        live._vision_cam_active = True
-        print(f"[Vision] 📷 Camera: {len(img_b):,} bytes")
-        stall = "camera"
-    else:
-        img_b, mime_t = await loop.run_in_executor(None, main._lazy("_capture_screen"))
-        print(f"[Vision] 🖥️  Screen: {len(img_b):,} bytes")
-        stall = "screen"
+    try:
+        if angle == "camera":
+            img_b, mime_t = await loop.run_in_executor(None, main._lazy("_capture_camera"))
+            live.ui.start_camera_stream()
+            live._vision_cam_active = True
+            print(f"[Vision] 📷 Camera: {len(img_b):,} bytes")
+            stall = "camera"
+        else:
+            img_b, mime_t = await loop.run_in_executor(None, main._lazy("_capture_screen"))
+            print(f"[Vision] 🖥️  Screen: {len(img_b):,} bytes")
+            stall = "screen"
+    except Exception:
+        live._vision_busy = False
+        raise
     live._pending_vision = (img_b, mime_t, user_text, angle)
     return (
         f"[VISION_ACTIVE] {stall.capitalize()} captured. "
@@ -667,7 +691,12 @@ async def _handle_manage_monitor(_live, _fc, args, _speak, _cancel_signal):
     return "Specify action (add/remove/list) and a topic."
 
 
-async def _handle_shutdown_jarvis(live, _fc, _args, _speak, _cancel_signal):
+async def _handle_shutdown_jarvis(live, _fc, args, _speak, _cancel_signal):
+    if not args.get("confirmed"):
+        return (
+            "Shutdown requires explicit user confirmation before closing JARVIS. "
+            "Ask the user to confirm."
+        )
     from runtime.live_session import spawn_background_task
 
     live.ui.write_log("SYS: Shutdown requested.")
@@ -687,7 +716,13 @@ async def _handle_shutdown_jarvis(live, _fc, _args, _speak, _cancel_signal):
             live._plugins_stopped_evt.set()
             with suppress(Exception):
                 live._plugin_registry.stop_all(timeout=5.0)
-        os._exit(0)
+        shutdown_evt = getattr(live, "_shutdown_event", None)
+        if shutdown_evt is not None:
+            shutdown_evt.set()
+        quit_fn = getattr(live.ui, "quit", None) or getattr(live.ui, "close", None)
+        if callable(quit_fn):
+            with suppress(Exception):
+                quit_fn()
 
     spawn_background_task(live, _do_shutdown(), name="jarvis-shutdown")
     return "Done."

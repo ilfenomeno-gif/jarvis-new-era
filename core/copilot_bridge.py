@@ -7,15 +7,16 @@ import hashlib
 import json
 import os
 import re
-import sqlite3
 import subprocess
 import tempfile
+from collections.abc import Callable, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Callable, Sequence
 
 from core.internal_workflow import default_database_path
+from core.sqlite_utils import open_sqlite
 
 
 class CopilotPromptNotFound(Exception):
@@ -262,34 +263,36 @@ class CopilotBridge:
             extra=extra,
         )
 
-    def _connect(self) -> sqlite3.Connection:
-        self.database_path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.database_path, timeout=5.0)
-        connection.execute("PRAGMA busy_timeout = 5000")
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS copilot_handoffs (
-                handoff_id TEXT PRIMARY KEY,
-                fingerprint TEXT NOT NULL UNIQUE,
-                task TEXT NOT NULL,
-                prompt_hash TEXT NOT NULL,
-                files_hash_set TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                status TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                prompt_state TEXT NOT NULL DEFAULT ''
-            )
-            """
-        )
-        columns = {
-            row[1] for row in connection.execute("PRAGMA table_info(copilot_handoffs)")
-        }
-        if "prompt_state" not in columns:
-            connection.execute(
-                "ALTER TABLE copilot_handoffs "
-                "ADD COLUMN prompt_state TEXT NOT NULL DEFAULT ''"
-            )
-        return connection
+    def _connect(self):
+        @contextmanager
+        def _ctx():
+            with open_sqlite(self.database_path, row_factory=None) as connection:
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS copilot_handoffs (
+                        handoff_id TEXT PRIMARY KEY,
+                        fingerprint TEXT NOT NULL UNIQUE,
+                        task TEXT NOT NULL,
+                        prompt_hash TEXT NOT NULL,
+                        files_hash_set TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        prompt_state TEXT NOT NULL DEFAULT ''
+                    )
+                    """
+                )
+                columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(copilot_handoffs)")
+                }
+                if "prompt_state" not in columns:
+                    connection.execute(
+                        "ALTER TABLE copilot_handoffs "
+                        "ADD COLUMN prompt_state TEXT NOT NULL DEFAULT ''"
+                    )
+                yield connection
+
+        return _ctx()
 
     @staticmethod
     def _package_payload(package: HandoffPackage) -> dict[str, object]:

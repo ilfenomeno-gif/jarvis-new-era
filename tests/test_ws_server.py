@@ -66,6 +66,8 @@ def log_path(monkeypatch, tmp_path):
 def test_load_or_create_token_persists_and_preserves_existing_config(
     monkeypatch, tmp_path
 ):
+    from core.secret_store import SecretStore
+
     config_path = tmp_path / "api_keys.json"
     config_path.write_text(
         json.dumps({"gemini_api_key": "placeholder-secret"}), encoding="utf-8"
@@ -74,9 +76,11 @@ def test_load_or_create_token_persists_and_preserves_existing_config(
 
     token = ws_server._load_or_create_token()
     saved_config = json.loads(config_path.read_text(encoding="utf-8"))
+    store = SecretStore(tmp_path / "secrets.json")
 
     assert token
-    assert saved_config["ws_token"] == token
+    assert "ws_token" not in saved_config
+    assert store.get(ws_server._WS_SECRET_NAME) == token
     assert saved_config["gemini_api_key"] == "placeholder-secret"
     assert ws_server._load_or_create_token() == token
 

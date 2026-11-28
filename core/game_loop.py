@@ -3,18 +3,19 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Callable, Literal
 
 from core.game_input import GameInput
-from core.game_vision import GameObstacle, GameState
+from core.game_vision import GameState
 from core.internal_workflow import default_database_path
+from core.sqlite_utils import open_sqlite
 
 EndReason = Literal[
     "crash",
@@ -96,11 +97,10 @@ class GameLoop:
         self.max_steps = max_steps
         self._initialize()
 
-    def _connect(self) -> sqlite3.Connection:
-        self.database_path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.database_path, timeout=5.0)
-        connection.execute("PRAGMA busy_timeout = 5000")
-        return connection
+    @contextmanager
+    def _connect(self):
+        with open_sqlite(self.database_path, row_factory=None) as connection:
+            yield connection
 
     def _initialize(self) -> None:
         with self._connect() as connection:

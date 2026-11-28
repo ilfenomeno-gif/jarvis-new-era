@@ -11,12 +11,65 @@ from __future__ import annotations
 
 import ipaddress
 import json
-from typing import Callable
+import threading
+import time
+from collections.abc import Callable
 from urllib.parse import urlparse
 
 import requests
 
 PROTOCOL_VERSION = "2025-03-26"
+_TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
+
+
+class CircuitBreaker:
+    """Lightweight thread-safe circuit breaker for MCP/API endpoints."""
+
+    def __init__(self, failure_threshold: int = 3, recovery_timeout_sec: float = 30.0) -> None:
+        self._failure_threshold = max(1, int(failure_threshold))
+        self._recovery_timeout_sec = max(0.1, float(recovery_timeout_sec))
+        self._lock = threading.Lock()
+        self._failures = 0
+        self._opened_until = 0.0
+        self._last_error = ""
+
+    @property
+    def state(self) -> str:
+        with self._lock:
+            if self._opened_until > 0.0:
+                if time.monotonic() < self._opened_until:
+                    return "open"
+                return "half_open"
+            return "closed"
+
+    def allow_request(self) -> bool:
+        return self.state != "open"
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._failures = 0
+            self._opened_until = 0.0
+            self._last_error = ""
+
+    def record_failure(self, error: str = "") -> None:
+        with self._lock:
+            self._failures += 1
+            if error:
+                self._last_error = error[:300]
+            if self._failures >= self._failure_threshold:
+                self._opened_until = time.monotonic() + self._recovery_timeout_sec
+
+    def snapshot(self) -> dict[str, object]:
+        with self._lock:
+            if self._opened_until > 0.0:
+                state = "open" if time.monotonic() < self._opened_until else "half_open"
+            else:
+                state = "closed"
+            return {
+                "state": state,
+                "failures": self._failures,
+                "last_error": self._last_error,
+            }
 
 
 class McpTransportError(RuntimeError):
@@ -62,7 +115,11 @@ class HttpMcpInvoker:
     def __init__(self, endpoint: str, token_getter: Callable[[], str | None],
                  tool_map: dict[str, str] | None = None,
                  timeout: float | tuple[float, float] = 30.0,
-                 session: requests.Session | None = None) -> None:
+                 session: requests.Session | None = None,
+                 max_retries: int = 2,
+                 backoff_base_sec: float = 0.2,
+                 circuit_breaker: CircuitBreaker | None = None,
+                 sleep_fn: Callable[[float], None] = time.sleep) -> None:
         _check_endpoint(endpoint)
         self._endpoint = endpoint
         self._token_getter = token_getter
@@ -72,6 +129,10 @@ class HttpMcpInvoker:
         self._session_id: str | None = None
         self._next_id = 0
         self._initialized = False
+        self._max_retries = max(0, int(max_retries))
+        self._backoff_base_sec = max(0.0, float(backoff_base_sec))
+        self._breaker = circuit_breaker or CircuitBreaker()
+        self._sleep = sleep_fn
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json",
@@ -124,26 +185,102 @@ class HttpMcpInvoker:
             raise McpTransportError("MCP server returned a non-object JSON response.")
         return result
 
+    @staticmethod
+    def _redact_detail(text: str, headers: dict[str, str]) -> str:
+        token = headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        if token:
+            text = text.replace(token, "[REDACTED]")
+        return text
+
+    def _retry_delay(self, attempt: int, retry_after: str | None = None) -> float:
+        if retry_after:
+            try:
+                return min(5.0, max(0.0, float(retry_after)))
+            except ValueError:
+                pass
+        return min(5.0, self._backoff_base_sec * (2 ** attempt))
+
     def _post(self, payload: dict, expect_reply: bool = True) -> dict:
+        if not self._breaker.allow_request():
+            snap = self._breaker.snapshot()
+            raise McpTransportError(
+                f"MCP circuit breaker open: {snap.get('last_error') or 'endpoint unavailable'}"
+            )
         headers = self._headers()
-        response = self._http.post(self._endpoint, json=payload, headers=headers,
-                                   timeout=self._timeout, stream=True)
+        last_exc: Exception | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                response = self._http.post(
+                    self._endpoint, json=payload, headers=headers,
+                    timeout=self._timeout, stream=True,
+                )
+            except (requests.Timeout, requests.ConnectionError) as exc:
+                msg = self._redact_detail(f"MCP transport {type(exc).__name__}: {exc}", headers)
+                last_exc = McpTransportError(msg)
+                if attempt < self._max_retries:
+                    self._sleep(self._retry_delay(attempt))
+                    continue
+                self._breaker.record_failure(msg)
+                raise last_exc from exc
+
+            try:
+                if response.status_code in _TRANSIENT_HTTP_CODES:
+                    detail = self._redact_detail(response.text.strip(), headers)[:500]
+                    msg = f"MCP server returned HTTP {response.status_code}"
+                    if detail:
+                        msg += f": {detail}"
+                    retry_after = response.headers.get("Retry-After")
+                    last_exc = McpTransportError(msg)
+                    if attempt < self._max_retries:
+                        self._sleep(self._retry_delay(attempt, retry_after))
+                        continue
+                    self._breaker.record_failure(msg)
+                    raise last_exc
+                if response.status_code >= 400:
+                    detail = self._redact_detail(response.text.strip(), headers)
+                    if len(detail) > 500:
+                        detail = detail[:500] + "…"
+                    message = f"MCP server returned HTTP {response.status_code}"
+                    if detail:
+                        message += f": {detail}"
+                    self._breaker.record_failure(message)
+                    raise McpTransportError(message)
+                self._session_id = response.headers.get("Mcp-Session-Id", self._session_id)
+                result = self._decode(response) if expect_reply else {}
+                self._breaker.record_success()
+                return result
+            finally:
+                response.close()
+        if last_exc is not None:
+            raise last_exc
+        raise McpTransportError("MCP request failed.")
+
+    def health_check(self) -> dict[str, object]:
+        """Probe MCP endpoint readiness without exposing credentials."""
+        t0 = time.perf_counter()
+        snap = self._breaker.snapshot()
+        if snap["state"] == "open":
+            return {
+                "state": "unreachable",
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "last_error": str(snap.get("last_error") or "circuit breaker open"),
+                "circuit": "open",
+            }
         try:
-            if response.status_code >= 400:
-                detail = response.text.strip()
-                token = headers.get("Authorization", "").removeprefix("Bearer ")
-                if token:
-                    detail = detail.replace(token, "[REDACTED]")
-                if len(detail) > 500:
-                    detail = detail[:500] + "…"
-                message = f"MCP server returned HTTP {response.status_code}"
-                if detail:
-                    message += f": {detail}"
-                raise McpTransportError(message)
-            self._session_id = response.headers.get("Mcp-Session-Id", self._session_id)
-            return self._decode(response) if expect_reply else {}
-        finally:
-            response.close()
+            self._post({"jsonrpc": "2.0", "id": "health", "method": "ping", "params": {}})
+            return {
+                "state": "ready",
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "last_error": "",
+                "circuit": self._breaker.state,
+            }
+        except Exception as exc:
+            return {
+                "state": "unreachable" if self._breaker.state == "open" else "degraded",
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "last_error": str(exc)[:300],
+                "circuit": self._breaker.state,
+            }
 
     def _rpc(self, method: str, params: dict) -> dict:
         self._next_id += 1

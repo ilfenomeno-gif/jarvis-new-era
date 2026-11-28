@@ -718,6 +718,20 @@ def get_file_info(path: str, name: str = "") -> str:
         return f"Could not get file info: {e}"
 
 
+_BLOCKED_OPEN_SUFFIXES = frozenset({
+    ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf",
+    ".wsh", ".lnk", ".hta", ".scr", ".msi", ".msp", ".com", ".pif", ".cpl",
+    ".reg", ".inf", ".jar", ".dll",
+})
+_SAFE_OPEN_SUFFIXES = frozenset({
+    ".txt", ".md", ".rst", ".log", ".csv", ".tsv", ".json", ".yaml", ".yml",
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".rtf",
+    ".odt", ".ods", ".odp", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+    ".bmp", ".svg", ".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac",
+    ".mp4", ".mkv", ".avi", ".mov", ".webm", ".html", ".htm",
+})
+
+
 def open_file(path: str, name: str = "") -> str:
     try:
         base   = _resolve_path(path)
@@ -728,6 +742,12 @@ def open_file(path: str, name: str = "") -> str:
             return f"File not found: {target.name}"
         if not target.is_file():
             return f"Not a file: {target.name}"
+        suffix = target.suffix.casefold()
+        if suffix in _BLOCKED_OPEN_SUFFIXES or suffix not in _SAFE_OPEN_SUFFIXES:
+            return (
+                f"Blocked: refusing to open executable or unapproved file type "
+                f"'{suffix or '<none>'}'."
+            )
 
         if _OS == "Windows":
             os.startfile(str(target))
@@ -737,7 +757,7 @@ def open_file(path: str, name: str = "") -> str:
         else:
             import subprocess
             subprocess.Popen(["xdg-open", str(target)])
-            
+
         return f"Opened file: {target.name}"
     except Exception as e:
         return f"Could not open file: {e}"

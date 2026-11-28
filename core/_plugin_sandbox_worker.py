@@ -10,6 +10,15 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+from pathlib import Path
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _ensure_sys_path(project_root: str | Path | None = None) -> None:
+    root = str(Path(project_root).resolve()) if project_root else str(_PROJECT_ROOT)
+    if root not in sys.path:
+        sys.path.insert(0, root)
 
 
 def _load(path: str):
@@ -25,6 +34,7 @@ def main() -> int:
     raw = sys.stdin.read()
     try:
         request = json.loads(raw)
+        _ensure_sys_path(request.get("project_root"))
         module = _load(request["plugin_file"])
         run = getattr(module, "run", None)
         if not callable(run):

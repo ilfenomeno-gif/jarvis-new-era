@@ -6,11 +6,13 @@ import hashlib
 import json
 import os
 import re
-import sqlite3
 import uuid
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlparse
+
+from core.sqlite_utils import open_sqlite
 
 DEFAULT_MAX_CYCLES = 24
 MAX_CONFIGURED_CYCLES = 50
@@ -143,12 +145,10 @@ class InternalWorkflowStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=5.0)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA busy_timeout = 5000")
-        return connection
+    @contextmanager
+    def _connect(self):
+        with open_sqlite(self.path, foreign_keys=True, ensure_parent=False) as connection:
+            yield connection
 
     def _initialize(self) -> None:
         with self._connect() as connection:

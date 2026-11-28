@@ -5,10 +5,12 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core import api_keys
-from core.secret_store import SecretStore
+from core.secret_store import SecretBackendError, SecretStore
 
 
 class FakeBackend:
@@ -76,7 +78,7 @@ def test_save_gemini_key_goes_to_store_not_plain(tmp_path):
     assert "new-key" not in (tmp_path / "secrets.json").read_text()
 
 
-def test_save_gemini_key_falls_back_when_store_unavailable(tmp_path):
+def test_save_gemini_key_fails_closed_when_store_unavailable(tmp_path):
     class Broken:
         def protect(self, data):
             raise RuntimeError("no backend")
@@ -85,8 +87,9 @@ def test_save_gemini_key_falls_back_when_store_unavailable(tmp_path):
             raise RuntimeError("no backend")
 
     store = SecretStore(tmp_path / "secrets.json", Broken())
-    assert api_keys.save_gemini_key(tmp_path, "k", "linux", store) is False
-    assert json.loads((tmp_path / "api_keys.json").read_text())["gemini_api_key"] == "k"
+    with pytest.raises(SecretBackendError):
+        api_keys.save_gemini_key(tmp_path, "k", "linux", store)
+    assert not (tmp_path / "api_keys.json").exists()
 
 
 def test_save_gemini_key_preserves_other_settings(tmp_path):

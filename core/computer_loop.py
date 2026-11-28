@@ -18,7 +18,7 @@ from typing import Any
 from core.audit_log import AuditLog
 from core.browser_automation import BrowserAutomation
 from core.clipboard import copy_selection, paste_into
-from core.guardrails import redact_sensitive
+from core.guardrails import redact_sensitive, trusted_internal_subprocess
 from core.memory_store import MemoryStore
 from core.terminal_agent import (
     OVERRIDE_TOKEN,
@@ -445,17 +445,18 @@ class ComputerLoop:
     ) -> subprocess.CompletedProcess[str]:
         safe_command = redact_sensitive(command)
         try:
-            completed = subprocess.run(
-                command,
-                cwd=cwd,
-                shell=False,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=self.timeout_seconds,
-                check=False,
-            )
+            with trusted_internal_subprocess():
+                completed = subprocess.run(
+                    command,
+                    cwd=cwd,
+                    shell=False,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=self.timeout_seconds,
+                    check=False,
+                )
         except subprocess.TimeoutExpired as exc:
             self.audit_log.record(
                 tool="computer_loop",
@@ -744,8 +745,23 @@ class ComputerLoop:
                     raise FileExistsError(f"Refusing to overwrite {path.name}.")
                 path.parent.mkdir(parents=True, exist_ok=True)
                 self.browser_automation.screenshot(str(path))
+                screen_meta: dict[str, Any] = {}
+                try:
+                    from actions.screen_processor import capture_screen_context
+
+                    ctx = capture_screen_context(mode="active_window", include_ocr=True)
+                    screen_meta = {
+                        "active_window": ctx.get("active_window"),
+                        "resolution": ctx.get("resolution"),
+                        "ocr_text": ctx.get("ocr_text", "")[:2000],
+                        "timestamp": ctx.get("timestamp"),
+                        "cached": ctx.get("cached", False),
+                    }
+                except Exception:
+                    pass
                 return ActionOutcome(
-                    stdout=f"Screenshot saved to {path.relative_to(workspace)}"
+                    stdout=f"Screenshot saved to {path.relative_to(workspace)}",
+                    metadata={"screen": screen_meta} if screen_meta else {},
                 )
             if operation == "video_control":
                 selector = action.get("selector")

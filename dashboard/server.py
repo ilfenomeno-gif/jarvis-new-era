@@ -20,6 +20,7 @@ import socket
 import string
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 _DEPS_OK = False
@@ -177,12 +178,15 @@ def blocking_firewall_rules() -> list:
 
     found: list = []
     try:
-        r = subprocess.run(
-            ["netsh", "advfirewall", "firewall", "show", "rule",
-             "name=all", "dir=in", "verbose"],
-            capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=20,
-        )
+        from core.guardrails import trusted_internal_subprocess
+
+        with trusted_internal_subprocess():
+            r = subprocess.run(
+                ["netsh", "advfirewall", "firewall", "show", "rule",
+                 "name=all", "dir=in", "verbose"],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=20,
+            )
         name = program = None
         for line in r.stdout.splitlines():
             if line.startswith("Rule Name:"):
@@ -342,9 +346,12 @@ def _read(name: str) -> str:
 # limit is that an attacker's cost grows while a person who mistypes their key
 # twice never notices it exists.
 _TOKEN_TTL_SECONDS = 12 * 3600
+_DEVICE_TTL_SECONDS = 7 * 86400
 _LOGIN_MAX_TRIES   = 6
 _LOGIN_WINDOW      = 300.0      # seconds the counter looks back over
 _LOGIN_LOCKOUT     = 300.0      # seconds an address waits after using them up
+_MAX_AES_CACHE     = 256
+_MAX_THROTTLE_IPS  = 1024
 
 
 class _Throttle:
@@ -357,22 +364,43 @@ class _Throttle:
     """
 
     def __init__(self):
-        self._fails: dict[str, list[float]] = {}
+        self._fails: OrderedDict[str, list[float]] = OrderedDict()
         self._lock = threading.Lock()
+
+    def _prune_stale_locked(self, now: float) -> None:
+        stale = [
+            ip
+            for ip, times in self._fails.items()
+            if not any(now - t < _LOGIN_WINDOW for t in times)
+        ]
+        for ip in stale:
+            self._fails.pop(ip, None)
 
     def blocked_for(self, who: str) -> float:
         """Seconds this address must wait, or 0."""
         now = time.time()
         with self._lock:
             tries = [t for t in self._fails.get(who, []) if now - t < _LOGIN_WINDOW]
+            if not tries:
+                self._fails.pop(who, None)
+                return 0.0
             self._fails[who] = tries
+            self._fails.move_to_end(who)
             if len(tries) < _LOGIN_MAX_TRIES:
                 return 0.0
             return max(0.0, _LOGIN_LOCKOUT - (now - tries[-1]))
 
     def record_failure(self, who: str) -> None:
+        now = time.time()
         with self._lock:
-            self._fails.setdefault(who, []).append(time.time())
+            tries = [t for t in self._fails.get(who, []) if now - t < _LOGIN_WINDOW]
+            tries.append(now)
+            self._fails[who] = tries
+            self._fails.move_to_end(who)
+            if len(self._fails) > _MAX_THROTTLE_IPS:
+                self._prune_stale_locked(now)
+                while len(self._fails) > _MAX_THROTTLE_IPS:
+                    self._fails.popitem(last=False)
 
     def clear(self, who: str) -> None:
         with self._lock:
@@ -393,8 +421,11 @@ class DashboardServer:
         # and `_auth` sweeps as it reads so nothing has to run a timer.
         self._tokens: dict[str, float]    = {}
         self._token_keys: dict[str, str]  = {}   # auth_token → session_key
-        self._aes_cache:  dict[str, bytes]= {}   # session_key → AES bytes
+        self._aes_cache: OrderedDict[str, bytes] = OrderedDict()   # session_key → AES bytes
+        self._aes_lock                    = threading.Lock()
         self._clients: set[WebSocket]     = set()
+        self._client_tokens: dict[WebSocket, str] = {}
+        self._phone_audio_clients: dict[WebSocket, str] = {}
         self._history: list[dict]         = []
         self._command_queue               = asyncio.Queue()
         self._wake_callback               = None
@@ -406,6 +437,7 @@ class DashboardServer:
         self._uploads_dir                 = UPLOADS_DIR
         self._capability_registry         = None
         self._bg_tasks: set[asyncio.Task] = set()
+        self._uvicorn_server = None
         # Set by serve() when the port could not be taken, so the UI can say
         # why the QR code leads nowhere instead of showing it regardless.
         self._bind_error: str = ""
@@ -478,9 +510,52 @@ class DashboardServer:
         return f"{self._ip}:{PORT}"
 
     def _aes_key(self, session_key: str) -> bytes:
-        if session_key not in self._aes_cache:
-            self._aes_cache[session_key] = _derive_key(session_key)
-        return self._aes_cache[session_key]
+        lock = getattr(self, "_aes_lock", None)
+        if lock is not None:
+            with lock:
+                cached = self._aes_cache.get(session_key)
+                if cached is not None:
+                    self._aes_cache.move_to_end(session_key)
+                    return cached
+        elif session_key in self._aes_cache:
+            return self._aes_cache[session_key]
+        derived = _derive_key(session_key)
+        if lock is not None:
+            with lock:
+                self._aes_cache[session_key] = derived
+                if isinstance(self._aes_cache, OrderedDict):
+                    self._aes_cache.move_to_end(session_key)
+                    while len(self._aes_cache) > _MAX_AES_CACHE:
+                        self._aes_cache.popitem(last=False)
+        else:
+            self._aes_cache[session_key] = derived
+        return derived
+
+    async def _aes_key_async(self, session_key: str) -> bytes:
+        lock = getattr(self, "_aes_lock", None)
+        if lock is not None:
+            with lock:
+                cached = self._aes_cache.get(session_key)
+                if cached is not None:
+                    self._aes_cache.move_to_end(session_key)
+                    return cached
+        return await asyncio.to_thread(self._aes_key, session_key)
+
+    def _sweep_expired(self, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        expired_toks = [
+            tok for tok, issued in self._tokens.items()
+            if now - issued > _TOKEN_TTL_SECONDS
+        ]
+        for tok in expired_toks:
+            self._tokens.pop(tok, None)
+            self._token_keys.pop(tok, None)
+        expired_devs = [
+            dev for dev, sess in self._device_sessions.items()
+            if now - float(sess.get("issued_at", now)) > _DEVICE_TTL_SECONDS
+        ]
+        for dev in expired_devs:
+            self._device_sessions.pop(dev, None)
 
     def _decrypt(self, token: str, enc_b64: str) -> str | None:
         sk = self._token_keys.get(token)
@@ -488,6 +563,16 @@ class DashboardServer:
             return None
         try:
             return _decrypt(self._aes_key(sk), enc_b64)
+        except Exception:
+            return None
+
+    async def _decrypt_async(self, token: str, enc_b64: str) -> str | None:
+        sk = self._token_keys.get(token)
+        if not sk:
+            return None
+        try:
+            aes_key = await self._aes_key_async(sk)
+            return _decrypt(aes_key, enc_b64)
         except Exception:
             return None
 
@@ -585,9 +670,10 @@ class DashboardServer:
             # Auth is handled client-side via sessionStorage bearer token.
             # Server-side header auth can't work here because browser navigations
             # don't send custom headers (location.href doesn't carry Authorization).
+            active_port = SECURE_PORT if self._ssl_enabled() else PORT
             html = (self._app_html
                     .replace("__IP__", self._ip)
-                    .replace("__PORT__", str(PORT)))
+                    .replace("__PORT__", str(active_port)))
             return HTMLResponse(html)
 
         @app.post("/login")
@@ -610,10 +696,11 @@ class DashboardServer:
             if entered in self._pending_keys and self._pending_keys[entered] > now:
                 self._throttle.clear(who)
                 del self._pending_keys[entered]          # one-time use
+                self._sweep_expired(now)
                 tok = secrets.token_urlsafe(32)
                 self._tokens[tok] = time.time()
                 self._token_keys[tok] = entered
-                self._aes_key(entered)                   # pre-derive & cache
+                await self._aes_key_async(entered)       # pre-derive & cache off-loop
                 if self._connect_callback:
                     self._connect_callback()
                 self._spawn_task(self.broadcast(
@@ -626,10 +713,18 @@ class DashboardServer:
                                 status_code=401)
 
         @app.get("/auto-login")
-        async def auto_login(key: str = ""):
+        async def auto_login(req: Request, key: str = ""):
             """QR code target — validates one-time key, creates session, redirects phone."""
+            who = _who(req)
+            wait = self._throttle.blocked_for(who)
+            if wait > 0:
+                return JSONResponse(
+                    {"ok": False, "error": f"Too many attempts. Try again in {int(wait) + 1} seconds."},
+                    status_code=429,
+                )
             now = time.time()
             if not key or key not in self._pending_keys or self._pending_keys[key] <= now:
+                self._throttle.record_failure(who)
                 return HTMLResponse("""<!DOCTYPE html>
 <html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width">
 <style>
@@ -639,15 +734,17 @@ class DashboardServer:
 </style></head>
 <body><div><h2>Link Expired</h2>
 <p>Press <strong style="color:#dde3ed">Remote Control</strong> in JARVIS to get a new QR code.</p>
-</div></body></html>""")
+</div></body></html>""", status_code=401)
 
+            self._throttle.clear(who)
             del self._pending_keys[key]
+            self._sweep_expired(now)
             tok     = secrets.token_urlsafe(32)
             dev_tok = secrets.token_urlsafe(32)
             self._tokens[tok] = time.time()
             self._token_keys[tok] = key
-            self._aes_key(key)
-            self._device_sessions[dev_tok] = {"session_key": key}
+            await self._aes_key_async(key)
+            self._device_sessions[dev_tok] = {"session_key": key, "issued_at": now}
 
             if self._connect_callback:
                 self._connect_callback()
@@ -676,18 +773,32 @@ class DashboardServer:
         @app.post("/api/device-login")
         async def device_login_ep(req: Request):
             """Return a fresh auth token for a previously paired device token."""
+            who = _who(req)
+            wait = self._throttle.blocked_for(who)
+            if wait > 0:
+                return JSONResponse(
+                    {"ok": False, "error": f"Too many attempts. Try again in {int(wait) + 1} seconds."},
+                    status_code=429,
+                )
             try:
                 body = await req.json()
             except Exception:
                 return JSONResponse({"ok": False}, status_code=400)
             dev_tok = (body.get("device_token") or "").strip()
-            if not dev_tok or dev_tok not in self._device_sessions:
+            sess = self._device_sessions.get(dev_tok) if dev_tok else None
+            now = time.time()
+            if not sess or (now - float(sess.get("issued_at", now))) > _DEVICE_TTL_SECONDS:
+                if dev_tok and sess:
+                    self._device_sessions.pop(dev_tok, None)
+                self._throttle.record_failure(who)
                 return JSONResponse({"ok": False}, status_code=401)
-            session_key = self._device_sessions[dev_tok]["session_key"]
+            self._throttle.clear(who)
+            self._sweep_expired(now)
+            session_key = sess["session_key"]
             tok = secrets.token_urlsafe(32)
-            self._tokens[tok] = time.time()
+            self._tokens[tok] = now
             self._token_keys[tok] = session_key
-            self._aes_key(session_key)
+            await self._aes_key_async(session_key)
             if self._connect_callback:
                 self._connect_callback()
             self._spawn_task(self.broadcast(
@@ -697,18 +808,9 @@ class DashboardServer:
 
         @app.post("/api/revoke-devices")
         async def revoke_devices(req: Request):
-            """Invalidate all persistent device tokens (admin action)."""
+            """Invalidate all persistent device tokens and close revoked WebSockets."""
             if not _auth(req):
                 return JSONResponse({"error": "Unauthorized"}, status_code=401)
-            # ALSO drop the live tokens, which this did not do.
-            #
-            # It cleared the remembered devices and left every session those
-            # devices had already opened working until the app restarted — so
-            # "revoke all devices" revoked nothing anybody was currently using,
-            # which is the one case somebody presses it for.
-            #
-            # The caller's own token is kept, or pressing the button would log
-            # out the person who pressed it.
             mine  = req.headers.get("authorization", "").removeprefix("Bearer ").strip()
             count = len(self._device_sessions)
             live  = len(self._tokens) - (1 if mine in self._tokens else 0)
@@ -718,6 +820,16 @@ class DashboardServer:
             self._token_keys = {k: v for k, v in self._token_keys.items() if k == mine}
             if keep is not None:
                 self._tokens[mine] = keep
+            for ws_map in (
+                getattr(self, "_client_tokens", {}),
+                getattr(self, "_phone_audio_clients", {}),
+            ):
+                for ws, ws_tok in list(ws_map.items()):
+                    if ws_tok != mine:
+                        with contextlib.suppress(Exception):
+                            await ws.close(code=4001)
+                        ws_map.pop(ws, None)
+                        self._clients.discard(ws)
             return JSONResponse({"ok": True, "revoked": count, "sessions_ended": live})
 
         @app.post("/api/command")
@@ -729,7 +841,7 @@ class DashboardServer:
             enc   = body.get("enc", "")
             if not isinstance(enc, str) or not enc:
                 return JSONResponse({"error": "Encrypted payload required"}, status_code=400)
-            text = self._decrypt(token, enc)
+            text = await self._decrypt_async(token, enc)
             if text is None:
                 return JSONResponse({"error": "Decryption failed"}, status_code=400)
             if text:
@@ -755,6 +867,8 @@ class DashboardServer:
                 await websocket.close(code=4001)
                 return
             await websocket.accept()
+            if hasattr(self, "_phone_audio_clients"):
+                self._phone_audio_clients[websocket] = tok
             self._spawn_task(self.broadcast(
                 {"type": "sys", "text": "Phone microphone live."}
             ))
@@ -770,6 +884,8 @@ class DashboardServer:
             except WebSocketDisconnect:
                 pass
             finally:
+                if hasattr(self, "_phone_audio_clients"):
+                    self._phone_audio_clients.pop(websocket, None)
                 self._spawn_task(self.broadcast(
                     {"type": "sys", "text": "Phone microphone stopped."}
                 ))
@@ -861,11 +977,19 @@ class DashboardServer:
             tok = token.strip()
             if not _valid(tok):
                 return JSONResponse({"error": "Unauthorized"}, status_code=401)
-            safe = re.sub(r'[/\\]', '', filename)
+            if ":" in filename or "\x00" in filename:
+                return JSONResponse({"error": "Invalid filename"}, status_code=400)
+            safe = _safe_filename(filename)
+            uploads_root = self._uploads_dir.resolve()
             path = self._uploads_dir / safe
-            if not path.exists() or not path.is_file():
+            if path.is_symlink():
+                return JSONResponse({"error": "Forbidden"}, status_code=403)
+            resolved = path.resolve(strict=False)
+            if not resolved.is_relative_to(uploads_root):
+                return JSONResponse({"error": "Forbidden"}, status_code=403)
+            if not resolved.exists() or not resolved.is_file():
                 return JSONResponse({"error": "Not found"}, status_code=404)
-            return FileResponse(str(path), filename=safe)
+            return FileResponse(str(resolved), filename=safe)
 
         @app.websocket("/ws")
         async def ws_ep(websocket: WebSocket, token: str = ""):
@@ -875,6 +999,8 @@ class DashboardServer:
                 return
             await websocket.accept()
             self._clients.add(websocket)
+            if hasattr(self, "_client_tokens"):
+                self._client_tokens[websocket] = tok
             for entry in self._history[-50:]:
                 try:
                     await websocket.send_json(entry)
@@ -888,7 +1014,7 @@ class DashboardServer:
                         if not isinstance(enc, str) or not enc:
                             await websocket.send_json({"type": "error", "text": "Encrypted payload required."})
                             continue
-                        t = self._decrypt(tok, enc)
+                        t = await self._decrypt_async(tok, enc)
                         if t is None:
                             await websocket.send_json({"type": "error", "text": "Decryption failed."})
                             continue
@@ -900,6 +1026,8 @@ class DashboardServer:
                 pass
             finally:
                 self._clients.discard(websocket)
+                if hasattr(self, "_client_tokens"):
+                    self._client_tokens.pop(websocket, None)
 
         return app
 
@@ -949,14 +1077,17 @@ class DashboardServer:
 
         # Only make a certificate if HTTPS was actually asked for. Generating
         # one nobody uses just leaves a private key on disk.
-        try:
-            import json as _json
-            with open(BASE_DIR / "config" / "api_keys.json",
-                      encoding="utf-8") as f:
-                if _json.load(f).get("dashboard_https"):
-                    _ensure_certs()
-        except Exception:
-            pass
+        def _maybe_ensure_certs() -> None:
+            try:
+                import json as _json
+                with open(BASE_DIR / "config" / "api_keys.json",
+                          encoding="utf-8") as f:
+                    if _json.load(f).get("dashboard_https"):
+                        _ensure_certs()
+            except Exception:
+                pass
+
+        await asyncio.to_thread(_maybe_ensure_certs)
 
         use_ssl  = self._ssl_enabled()
         ssl_key  = BASE_DIR / "config" / "certs" / "jarvis.key"
@@ -1017,4 +1148,19 @@ class DashboardServer:
 
         print(f"[Dashboard] {self.get_url()}")
         print("[Dashboard] Press 'Remote Control' in JARVIS UI to get the QR code.")
-        await uvicorn.Server(cfg).serve()
+        server = uvicorn.Server(cfg)
+        self._uvicorn_server = server
+        try:
+            await server.serve()
+        finally:
+            if self._uvicorn_server is server:
+                self._uvicorn_server = None
+
+    def stop(self) -> None:
+        """Request graceful shutdown of the dashboard server and background tasks."""
+        srv = getattr(self, "_uvicorn_server", None)
+        if srv is not None:
+            srv.should_exit = True
+        for task in list(getattr(self, "_bg_tasks", ())):
+            if not task.done():
+                task.cancel()

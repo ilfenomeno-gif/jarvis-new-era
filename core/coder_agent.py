@@ -1,6 +1,7 @@
 """Generate Python locally; use Docker or a restricted numeric interpreter."""
 from __future__ import annotations
 
+import ast
 import logging
 import re
 import subprocess
@@ -14,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from core.cancel_signal import CancelSignal
+from core.guardrails import trusted_internal_subprocess
 from core.research_engine import local_summarize
 
 _LOG = logging.getLogger(__name__)
@@ -25,6 +27,29 @@ OVERLOADED_MESSAGE = "Signore, il servizio AI è momentaneamente sovraccarico. R
 
 class CoderServiceOverloaded(RuntimeError):
     pass
+
+
+def check_syntax(code: str) -> tuple[bool, str]:
+    """Validate Python source syntax without executing it."""
+    try:
+        ast.parse(code)
+        return True, ""
+    except SyntaxError as exc:
+        return False, f"SyntaxError (line {exc.lineno or 1}): {exc.msg}"
+
+
+def summarize_traceback(output: str) -> str:
+    """Return concise exception + last file:line summary from stderr/stdout."""
+    lines = [line.strip() for line in (output or "").splitlines() if line.strip()]
+    if not lines:
+        return ""
+    frames = re.findall(r'File ["\']([^"\']+)["\'],\s+line\s+(\d+)', output)
+    loc = f"{Path(frames[-1][0]).name}:{frames[-1][1]}" if frames else ""
+    exc_line = next(
+        (line for line in reversed(lines) if re.match(r"^[A-Za-z_]\w*(?:Error|Exception)\b", line)),
+        lines[-1],
+    )
+    return (f"{exc_line} @ {loc}" if loc else exc_line)[:400]
 
 
 def _is_overloaded(exc: Exception) -> bool:
@@ -242,10 +267,11 @@ class LocalMathSandbox:
                 filename = Path(file.name)
                 file.write(code)
             try:
-                result = subprocess.run(
-                    [sys.executable, "-I", "-S", str(Path(__file__).with_name("safe_calculator.py")), str(filename)],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
-                )
+                with trusted_internal_subprocess():
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-S", str(Path(__file__).with_name("safe_calculator.py")), str(filename)],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+                    )
             except subprocess.TimeoutExpired as exc:
                 raise SandboxError("Tempo di esecuzione del calcolo locale scaduto") from exc
             except OSError as exc:

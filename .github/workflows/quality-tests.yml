@@ -29,9 +29,13 @@ jobs:
       - name: Install application and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pytest-asyncio pytest-timeout ruff
+          python -m pip install -r requirements.txt pytest pytest-isolated pytest-mock pytest-asyncio pytest-timeout ruff pip-audit
+      - name: Dependency vulnerability audit (pip-audit)
+        run: python -m pip_audit -r requirements.txt
       - name: Static security and correctness gate (ruff critical rules)
         run: python -m ruff check --select F821,B023,RUF006,S108,S602 --exclude ".venv,node_modules,jarvis-hud-react,third_party,gods-eye-view-main,tests,docs" .
+      - name: Run Phase 4 security and stability regression suite
+        run: python -m pytest -q -rs tests/test_phase4_remediation.py
       - name: Run fast non-live suite
         run: python -m pytest -q -rs -m "not live" --ignore=tests/test_viewer3d.py
       - name: Frontend dependency audit (high/critical)
@@ -54,7 +58,7 @@ jobs:
       - name: Install application and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pytest-asyncio pytest-timeout
+          python -m pip install -r requirements.txt pytest pytest-isolated pytest-mock pytest-asyncio pytest-timeout
       - name: Cold-start UI and HUD without provider credentials
         run: python -m pytest -q -rs -m live tests/test_startup.py
 

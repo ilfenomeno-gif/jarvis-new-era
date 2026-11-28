@@ -1,9 +1,12 @@
 #web_search.py
+from datetime import UTC, datetime
 import json
+import re
 import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 # ── Gemini grounding quota circuit breaker ────────────────────────────────────
 # The google_search grounding tool has its own small quota, separate from plain
@@ -74,11 +77,136 @@ API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
 
 
 def _get_api_key() -> str:
-    with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)["gemini_api_key"]
+    try:
+        from core.api_keys import gemini_api_key
+
+        key = gemini_api_key(BASE_DIR / "config")
+        if key:
+            return key
+    except Exception:
+        pass
+    try:
+        with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
+            key = json.load(f).get("gemini_api_key", "")
+            if key:
+                return str(key)
+    except Exception:
+        pass
+    raise RuntimeError("Gemini API key not configured.")
 
 
-def _gemini_search(query: str) -> str:
+_TRACKING_PARAM_PREFIXES = ("utm_",)
+_TRACKING_PARAMS = frozenset({
+    "fbclid", "gclid", "dclid", "msclkid", "mc_cid", "mc_eid",
+    "ref_src", "igshid", "_hsenc", "_hsmi", "spm",
+})
+
+
+def canonicalize_url(raw_url: str) -> str | None:
+    """Validate http/https URL and strip tracking query params and fragments."""
+    if not isinstance(raw_url, str):
+        return None
+    candidate = raw_url.strip()
+    if not candidate or any(ch.isspace() for ch in candidate):
+        return None
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if scheme not in {"http", "https"} or not host:
+        return None
+    if parts.username is not None or parts.password is not None:
+        return None
+    port = f":{parts.port}" if parts.port else ""
+    kept_query = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if not k.lower().startswith(_TRACKING_PARAM_PREFIXES)
+        and k.lower() not in _TRACKING_PARAMS
+    ]
+    path = parts.path if parts.path != "/" else ""
+    query = urlencode(kept_query, doseq=True)
+    return urlunsplit((scheme, f"{host}{port}", path, query, ""))
+
+
+def normalize_search_results(
+    query: str,
+    raw_items: list[dict],
+    *,
+    provider: str = "",
+) -> dict:
+    """Normalize and deduplicate search entries by canonical URL."""
+    fetched_at = datetime.now(UTC).isoformat(timespec="seconds")
+    seen: set[str] = set()
+    normalized: list[dict] = []
+    for item in raw_items or []:
+        if not isinstance(item, dict):
+            continue
+        canon = canonicalize_url(str(item.get("url") or item.get("href") or ""))
+        if not canon or canon in seen:
+            continue
+        seen.add(canon)
+        domain = urlsplit(canon).hostname or ""
+        title = re.sub(
+            r"\s+", " ", re.sub(r"[\r\n\[\]]+", " ", str(item.get("title") or domain))
+        ).strip()
+        snippet = re.sub(r"\s+", " ", str(item.get("snippet") or item.get("body") or "")).strip()
+        entry = {
+            "title": title or domain,
+            "url": canon,
+            "domain": domain,
+            "snippet": snippet,
+            "fetched_at": fetched_at,
+        }
+        if item.get("source"):
+            entry["source"] = str(item["source"]).strip()
+        normalized.append(entry)
+    return {
+        "query": query,
+        "provider": provider,
+        "results": normalized,
+        "error": "",
+    }
+
+
+def format_verifiable_sources(results: list[dict]) -> str:
+    """Format verified clickable Markdown source links for user responses."""
+    lines: list[str] = []
+    for entry in results or []:
+        canon = canonicalize_url(str(entry.get("url") or ""))
+        if not canon:
+            continue
+        domain = entry.get("domain") or (urlsplit(canon).hostname or "")
+        title = re.sub(
+            r"\s+", " ", re.sub(r"[\r\n\[\]]+", " ", str(entry.get("title") or domain))
+        ).strip()
+        lines.append(f"- [{title} ({domain})]({canon})")
+    if not lines:
+        return ""
+    return "**Fonti verificabili:**\n" + "\n".join(lines)
+
+
+def _extract_grounding_sources(response) -> list[dict]:
+    items: list[dict] = []
+    candidates = getattr(response, "candidates", None) or []
+    if not candidates:
+        return items
+    metadata = getattr(candidates[0], "grounding_metadata", None)
+    chunks = getattr(metadata, "grounding_chunks", None) or []
+    for chunk in chunks:
+        web = getattr(chunk, "web", None)
+        if web is None:
+            continue
+        uri = getattr(web, "uri", None) or ""
+        title = getattr(web, "title", None) or ""
+        if uri:
+            items.append({"title": title, "url": uri, "snippet": ""})
+    return items
+
+
+def _gemini_search_with_sources(query: str) -> tuple[str, list[dict]]:
     if not _gemini_available():
         raise _QuotaCooldown("Gemini grounding is in quota cooldown")
 
@@ -103,7 +231,16 @@ def _gemini_search(query: str) -> str:
     text = text.strip()
     if not text:
         raise ValueError("Gemini returned an empty response.")
-    return text
+    norm = normalize_search_results(
+        query, _extract_grounding_sources(response), provider="gemini",
+    )
+    return text, norm["results"]
+
+
+def _gemini_search(query: str) -> str:
+    text, sources = _gemini_search_with_sources(query)
+    sources_md = format_verifiable_sources(sources)
+    return f"{text}\n\n{sources_md}" if sources_md else text
 
 
 def _get_ddgs():
@@ -198,34 +335,37 @@ def _ddg_news(query: str, max_results: int = 8) -> list[dict]:
 
 
 def _format_ddg(query: str, results: list[dict]) -> str:
-    if not results:
+    norm = normalize_search_results(query, results, provider="ddg")["results"]
+    if not norm:
         return f"No results found for: {query}"
 
     lines = [f"Search results for: {query}\n"]
-    for i, r in enumerate(results, 1):
-        if r.get("title"):   lines.append(f"{i}. {r['title']}")
-        if r.get("snippet"): lines.append(f"   {r['snippet']}")
-        if r.get("url"):     lines.append(f"   Source: {r['url']}")
+    for i, r in enumerate(norm, 1):
+        lines.append(f"{i}. {r['title']} ({r['domain']})")
+        if r.get("snippet"):
+            lines.append(f"   {r['snippet']}")
         lines.append("")
+    sources_md = format_verifiable_sources(norm)
+    if sources_md:
+        lines.append(sources_md)
     return "\n".join(lines).strip()
 
 
 def _format_news(query: str, results: list[dict]) -> str:
-    if not results:
+    norm = normalize_search_results(query, results, provider="ddg_news")["results"]
+    if not norm:
         return f"No news found for: {query}"
 
     lines = [f"Latest news: {query}\n"]
-    for i, r in enumerate(results, 1):
-        title = r.get("title", "")
-        if not title:
-            continue
-        src = f"  [{r['source']}]" if r.get("source") else ""
-        lines.append(f"{i}. {title}{src}")
+    for i, r in enumerate(norm, 1):
+        src = f" [{r['source']}]" if r.get("source") else ""
+        lines.append(f"{i}. {r['title']}{src}")
         if r.get("snippet"):
             lines.append(f"   {r['snippet'][:140]}")
-        if r.get("url"):
-            lines.append(f"   {r['url']}")
         lines.append("")
+    sources_md = format_verifiable_sources(norm)
+    if sources_md:
+        lines.append(sources_md)
     return "\n".join(lines).strip()
 
 
@@ -271,13 +411,79 @@ def _gemini_headlines(n: int = 5) -> tuple[list[str], str]:
 # ── Modes ──────────────────────────────────────────────────────────────────────
 
 def _search(query: str) -> str:
-    """Default search — Gemini grounded, DDG fallback."""
-    try:
-        return _gemini_search(query)
-    except Exception as e:
-        _log_gemini_failure("Gemini search", e)
-        results = _ddg_search(query)
-        return _format_ddg(query, results)
+    """Default search — Gemini grounded with bounded timeout, DDG fallback."""
+    structured = search_web_structured(query, mode="search")
+    if structured["provider"] == "gemini" and structured.get("answer"):
+        return structured["answer"]
+    if structured["results"]:
+        return _format_ddg(query, structured["results"])
+    if structured.get("error"):
+        return f"No results found for: {query} ({structured['error']})"
+    return f"No results found for: {query}"
+
+
+def search_web_structured(
+    query: str,
+    *,
+    mode: str = "search",
+    max_results: int = 6,
+    timeout_sec: float = 6.0,
+) -> dict:
+    """Execute ordered fallback web search returning canonicalized results."""
+    errors: list[str] = []
+    if mode == "news":
+        raw_news = _run_bounded(
+            lambda: _ddg_news(query, max_results=max_results),
+            timeout=timeout_sec,
+            label="DDG news",
+        )
+        if raw_news:
+            norm = normalize_search_results(query, raw_news, provider="ddg_news")
+            if norm["results"]:
+                norm["sources_markdown"] = format_verifiable_sources(norm["results"])
+                norm["answer"] = _format_news(query, norm["results"])
+                return norm
+
+    if mode in {"search", "research", "price", "news"}:
+        gem_box = _run_bounded(
+            lambda: _gemini_search_with_sources(query),
+            timeout=timeout_sec,
+            label=f"Gemini {mode}",
+        )
+        if gem_box is not None:
+            text, sources = gem_box
+            sources_md = format_verifiable_sources(sources)
+            answer = f"{text}\n\n{sources_md}" if sources_md else text
+            return {
+                "query": query,
+                "provider": "gemini",
+                "results": sources,
+                "answer": answer,
+                "sources_markdown": sources_md,
+                "error": "",
+            }
+        errors.append("gemini unavailable or timed out")
+
+    raw_ddg = _run_bounded(
+        lambda: _ddg_search(query, max_results=max_results),
+        timeout=timeout_sec,
+        label="DDG text",
+    )
+    if raw_ddg:
+        norm = normalize_search_results(query, raw_ddg, provider="ddg")
+        norm["sources_markdown"] = format_verifiable_sources(norm["results"])
+        norm["answer"] = _format_ddg(query, norm["results"])
+        return norm
+
+    errors.append("ddg returned no results or failed")
+    return {
+        "query": query,
+        "provider": "none",
+        "results": [],
+        "answer": "",
+        "sources_markdown": "",
+        "error": "; ".join(errors),
+    }
 
 
 def _news(query: str) -> str:
@@ -360,13 +566,18 @@ def _compare(items: list[str], aspect: str) -> str:
             all_results[item] = []
 
     lines = [f"Comparison — {aspect.upper()}", "─" * 40]
+    collected: list[dict] = []
     for item in items:
         lines.append(f"\n▸ {item}")
-        for r in all_results.get(item, [])[:2]:
+        norm_item = normalize_search_results(item, all_results.get(item, []), provider="ddg")["results"]
+        for r in norm_item[:2]:
+            collected.append(r)
             if r.get("snippet"):
                 lines.append(f"  • {r['snippet']}")
-            if r.get("url"):
-                lines.append(f"    {r['url']}")
+    sources_md = format_verifiable_sources(collected)
+    if sources_md:
+        lines.append("")
+        lines.append(sources_md)
     return "\n".join(lines)
 
 
@@ -396,6 +607,16 @@ def web_search(
     print(f"[WebSearch] 🔍 mode={mode!r}  query={query!r}")
 
     try:
+        if params.get("structured") and mode != "compare":
+            return json.dumps(
+                search_web_structured(
+                    query,
+                    mode=mode,
+                    max_results=int(params.get("max_results", 6)),
+                    timeout_sec=float(params.get("timeout", 6.0)),
+                ),
+                ensure_ascii=False,
+            )
         if mode == "compare" and items:
             return _compare(items, aspect)
         if mode == "news":

@@ -137,7 +137,7 @@ class LocalRAG:
             placeholders = ",".join("?" for _ in allowed)
             root_clause = f"AND root_id IN ({placeholders})"
             parameters = (match, *allowed, limit)
-        with self._connect() as connection:
+        with self._connection() as connection:
             rows = connection.execute(
                 f"""
                 SELECT root_id, relative_path, start_line, end_line,
@@ -170,7 +170,7 @@ class LocalRAG:
             safe_path = self._relative_path(relative_path)
             where = "root_id = ? AND relative_path = ?"
             parameters = (root_id, safe_path)
-        with self._connect() as connection:
+        with self._connection() as connection:
             cursor = connection.execute(
                 f"DELETE FROM rag_chunks WHERE {where}",
                 parameters,
@@ -330,17 +330,9 @@ class LocalRAG:
         except (AttributeError, OSError):
             return False
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.index_path, timeout=5.0)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 5000")
-        return connection
-
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        connection = self._connect()
-        try:
-            with connection:
-                yield connection
-        finally:
-            connection.close()
+        from core.sqlite_utils import open_sqlite
+
+        with open_sqlite(self.index_path, ensure_parent=False) as connection:
+            yield connection

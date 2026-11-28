@@ -200,11 +200,17 @@ def test_guarded_popen_starts_internal_chrome(monkeypatch, tmp_path):
         raising=False,
     )
 
-    result = guardrails.guarded_popen(
-        [str(chrome), "https://example.org"],
-        stdout=subprocess.DEVNULL,
-    )
+    with pytest.raises(PermissionError, match="not whitelisted"):
+        guardrails.guarded_popen(
+            [str(chrome), "https://example.org"],
+            stdout=subprocess.DEVNULL,
+        )
 
+    with guardrails.trusted_internal_subprocess():
+        result = guardrails.guarded_popen(
+            [str(chrome), "https://example.org"],
+            stdout=subprocess.DEVNULL,
+        )
     assert result == "started"
     assert calls == [
         ([str(chrome), "https://example.org"], {"stdout": subprocess.DEVNULL})
