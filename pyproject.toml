@@ -12,23 +12,51 @@ license = { text = "Proprietary" }
 authors = [{ name = "PC" }]
 
 dependencies = [
-    # TODO: consolida da plugins/requirements.txt e providers/
-    # "openai>=1.40",
-    # "playwright>=1.45",
-    # "pillow>=10.4",
-    # "numpy>=1.26",
-    # "pydantic>=2.8",
-    # "pyyaml>=6.0",
-    # "python-dotenv>=1.0",
-    # "websockets>=12",
-    "opentelemetry-api>=1.27,<2",
-    "num2words>=0.5.13,<1",
-    "trafilatura>=2.0,<3",
-    "pypdf>=5,<7",
-    "beautifulsoup4",
-    "ddgs>=9.0.0",
+    "PyQt6==6.11.0",
+    "PyQt6-WebEngine==6.11.0",
+    "sounddevice",
+    "google-genai>=2.8.0",
+    "pillow",
+    "requests",
     "httpx",
     "urllib3>=2,<3",
+    "beautifulsoup4",
+    "trafilatura>=2.0,<3",
+    "pypdf>=5,<7",
+    "ddgs>=9.0.0",
+    "PyGithub>=2.6,<3",
+    "playwright",
+    "pyautogui",
+    "pyperclip",
+    "pygetwindow",
+    "opencv-python",
+    "numpy",
+    "mss",
+    "pytesseract",
+    "psutil",
+    "num2words>=0.5.13,<1",
+    "send2trash",
+    "youtube-transcript-api",
+    "python-pptx",
+    "fastapi",
+    "uvicorn[standard]",
+    "PyYAML>=6.0",
+    "cryptography",
+    "python-multipart",
+    "comtypes; sys_platform == 'win32'",
+    "pycaw; sys_platform == 'win32'",
+    "pywinauto; sys_platform == 'win32'",
+    "pywin32; sys_platform == 'win32'",
+    "qrcode[pil]",
+    "pyttsx3",
+    "keyboard; sys_platform == 'win32'",
+    "python-kasa",
+    "websockets>=14.0",
+    "opentelemetry-api>=1.27,<2",
+    "public-apis-mcp==0.1.0",
+    "openai",
+    "python-docx",
+    "pdfplumber",
 ]
 
 [project.optional-dependencies]
@@ -37,6 +65,7 @@ dev = [
     "pytest-isolated>=0.7,<1",
     "pytest-asyncio>=0.23",
     "pytest-timeout>=2.3",
+    "pytest-mock",
     "ruff>=0.6",
     "mypy>=1.11",
     "black>=24",
@@ -45,17 +74,39 @@ dev = [
 ]
 
 [project.scripts]
-jarvis = "jarvis.main:main"
+jarvis = "main:main"
+
+[tool.setuptools]
+py-modules = ["main", "ui"]
 
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["."]
+include = [
+    "actions*",
+    "agents*",
+    "core*",
+    "dashboard*",
+    "memory*",
+    "plugins*",
+    "providers*",
+    "runtime*",
+    "ui_components*",
+]
 
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+exclude = [
+    ".venv",
+    "node_modules",
+    "jarvis-hud-react",
+    "third_party",
+    "gods-eye-view-main",
+    "docs",
+]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM"]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF006", "S108", "S602"]
 ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
@@ -65,9 +116,27 @@ ignore = ["E501"]
 python_version = "3.11"
 warn_unused_ignores = true
 ignore_missing_imports = true
-packages = ["jarvis"]
+packages = [
+    "core",
+    "runtime",
+    "ui_components",
+    "memory",
+    "actions",
+    "agents",
+    "providers",
+    "plugins",
+    "dashboard",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q --strict-markers"
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "live: opt-in tests that interact with real desktop applications or external services",
+    "benchmark: opt-in performance measurements; not part of the fast correctness suite",
+    "timeout: per-test watchdog duration provided by pytest-timeout",
+    "pre_existing: test preesistentemente rotto, fuori scope dei task correnti",
+    "requires_sidecar_binary: smoke tests requiring a compiled native sidecar binary",
+]

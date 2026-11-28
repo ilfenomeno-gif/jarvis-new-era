@@ -171,3 +171,18 @@ def test_app_background_worker_and_heartbeat_start_and_stop(tmp_path):
     with sqlite3.connect(tmp_path / "server.sqlite3") as connection:
         count = connection.execute("SELECT COUNT(*) FROM server_heartbeats").fetchone()[0]
     assert count >= 1
+
+
+def test_heartbeat_prunes_rows_above_max_rows(tmp_path):
+    database = tmp_path / "heartbeat-prune.sqlite3"
+    heartbeat = HeartbeatService(database, max_rows=5)
+
+    recorded = [heartbeat.record_once() for _ in range(8)]
+
+    with sqlite3.connect(database) as connection:
+        rows = connection.execute(
+            "SELECT recorded_at FROM server_heartbeats ORDER BY recorded_at ASC, rowid ASC"
+        ).fetchall()
+
+    assert [row[0] for row in rows] == recorded[-5:]
+    assert len(rows) == 5
