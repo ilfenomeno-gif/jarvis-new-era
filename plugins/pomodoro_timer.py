@@ -1,19 +1,20 @@
 """
 JARVIS plugin: timer Pomodoro.
 
-Gestisce cicli di lavoro/pausa in un thread in background (lo stato vive nel
-modulo, che rimane in memoria per tutta la sessione perché plugin_loader lo
-importa una sola volta). Ad ogni cambio di fase il plugin annuncia il
-cambiamento sia nel log della UI (`player.write_log`, thread-safe: usa un
-segnale Qt) sia vocalmente tramite `pyttsx3`, un motore TTS locale
-indipendente dalla pipeline audio di Gemini Live — cosi l'annuncio funziona
-anche se in quel momento JARVIS non e "in conversazione".
+Persiste lo stato del timer su disco (``memory/pomodoro_state.json``) tramite
+scrittura atomica così da funzionare in modo affidabile anche quando eseguito
+nel sottoprocesso sandboxed (`sandboxed=True`, una invocazione per comando).
+Quando `player` in-process è disponibile, mantiene anche gli annunci in tempo reale.
 """
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
+from pathlib import Path
+
+from plugins._plugin_utils import MEMORY_DIR, atomic_write_json, load_json
 
 PLUGIN = {
     "name": "pomodoro_timer",
@@ -39,19 +40,68 @@ PLUGIN = {
     },
 }
 
+_STATE_PATH = MEMORY_DIR / "pomodoro_state.json"
 _lock = threading.Lock()
-_state = {
+_DEFAULT_STATE = {
     "active": False,
-    "phase": None,            # 'work' | 'break' | 'long_break'
-    "phase_ends_at": 0.0,
+    "phase": None,
+    "phase_ends_at_epoch": 0.0,
     "cycles_completed": 0,
     "cycles_target": 4,
-    "work_minutes": 25,
-    "break_minutes": 5,
-    "long_break_minutes": 15,
-    "stop_event": None,
-    "thread": None,
+    "work_minutes": 25.0,
+    "break_minutes": 5.0,
+    "long_break_minutes": 15.0,
 }
+_bg_stop_event: threading.Event | None = None
+_bg_thread: threading.Thread | None = None
+
+
+def _state_file(parameters: dict | None = None) -> Path:
+    if isinstance(parameters, dict) and parameters.get("_state_path"):
+        return Path(str(parameters["_state_path"]))
+    return _STATE_PATH
+
+
+def _load_state(path: Path) -> dict:
+    raw = load_json(path, {})
+    state = dict(_DEFAULT_STATE)
+    if isinstance(raw, dict):
+        state.update(raw)
+    return state
+
+
+def _save_state(path: Path, state: dict) -> None:
+    serializable = {k: state.get(k, v) for k, v in _DEFAULT_STATE.items()}
+    atomic_write_json(path, serializable)
+
+
+def _phase_minutes(state: dict, phase: str) -> float:
+    if phase == "work":
+        return float(state["work_minutes"])
+    if phase == "break":
+        return float(state["break_minutes"])
+    return float(state["long_break_minutes"])
+
+
+def _sync_state(state: dict, now: float | None = None) -> bool:
+    """Advance elapsed phases mathematically against wall-clock epoch time."""
+    if not state.get("active"):
+        return False
+    now = time.time() if now is None else now
+    changed = False
+    while state.get("active") and now >= float(state.get("phase_ends_at_epoch", 0.0)):
+        prev_phase = state.get("phase")
+        if prev_phase == "work":
+            state["cycles_completed"] = int(state.get("cycles_completed", 0)) + 1
+            target = max(1, int(state.get("cycles_target", 4)))
+            next_phase = "long_break" if state["cycles_completed"] % target == 0 else "break"
+        else:
+            next_phase = "work"
+        state["phase"] = next_phase
+        duration = _phase_minutes(state, next_phase) * 60.0
+        state["phase_ends_at_epoch"] = float(state.get("phase_ends_at_epoch", now)) + max(1.0, duration)
+        changed = True
+    return changed
 
 
 def _speak(text: str) -> None:
@@ -63,64 +113,47 @@ def _speak(text: str) -> None:
         engine.runAndWait()
         engine.stop()
     except Exception:
-        pass  # TTS non disponibile su questa macchina: l'annuncio resta solo nel log
+        pass
 
 
 def _log(player, text: str) -> None:
     if player:
-        try:
+        with contextlib.suppress(Exception):
             player.write_log(f"JARVIS: {text}")
-        except Exception:
-            pass
 
 
-def _run_loop(player, stop_event: threading.Event) -> None:
+def _run_loop(player, stop_event: threading.Event, path: Path) -> None:
     while not stop_event.is_set():
         with _lock:
-            remaining = _state["phase_ends_at"] - time.monotonic()
-        if remaining <= 0:
-            _advance_phase(player)
-        stop_event.wait(timeout=min(1.0, max(0.1, remaining if remaining > 0 else 1.0)))
-    with _lock:
-        _state["active"] = False
-
-
-def _phase_minutes(phase: str) -> float:
-    if phase == "work":
-        return _state["work_minutes"]
-    if phase == "break":
-        return _state["break_minutes"]
-    return _state["long_break_minutes"]
-
-
-def _advance_phase(player) -> None:
-    with _lock:
-        prev_phase = _state["phase"]
-        if prev_phase == "work":
-            _state["cycles_completed"] += 1
-            if _state["cycles_completed"] % _state["cycles_target"] == 0:
-                next_phase = "long_break"
+            state = _load_state(path)
+            if not state.get("active"):
+                break
+            prev_phase = state.get("phase")
+            if _sync_state(state):
+                _save_state(path, state)
+                next_phase = state.get("phase")
+                cycles_completed = state.get("cycles_completed", 0)
             else:
-                next_phase = "break"
-        else:
-            next_phase = "work"
-        _state["phase"] = next_phase
-        _state["phase_ends_at"] = time.monotonic() + _phase_minutes(next_phase) * 60
-        cycles_completed = _state["cycles_completed"]
-
-    messages = {
-        "work": "Pausa finita. Si torna al lavoro.",
-        "break": f"Ciclo {cycles_completed} completato. Inizia una pausa breve.",
-        "long_break": f"Ottimo lavoro, {cycles_completed} cicli completati. Inizia una pausa lunga.",
-    }
-    text = messages[next_phase]
-    _log(player, f"Pomodoro: {text}")
-    _speak(text)
+                next_phase = prev_phase
+                cycles_completed = 0
+            remaining = max(0.1, float(state["phase_ends_at_epoch"]) - time.time())
+        if next_phase != prev_phase:
+            messages = {
+                "work": "Pausa finita. Si torna al lavoro.",
+                "break": f"Ciclo {cycles_completed} completato. Inizia una pausa breve.",
+                "long_break": f"Ottimo lavoro, {cycles_completed} cicli completati. Inizia una pausa lunga.",
+            }
+            text = messages.get(str(next_phase), "Cambio fase Pomodoro.")
+            _log(player, f"Pomodoro: {text}")
+            _speak(text)
+        stop_event.wait(timeout=min(1.0, remaining))
 
 
-def _start(params: dict, player) -> str:
+def _start(params: dict, player, path: Path) -> str:
+    global _bg_stop_event, _bg_thread
     with _lock:
-        if _state["active"]:
+        state = _load_state(path)
+        if state.get("active"):
             return "Sir, c'e già un timer Pomodoro attivo. Lo interrompa prima con action='stop' se vuole cambiarne i parametri."
 
         try:
@@ -133,54 +166,82 @@ def _start(params: dict, player) -> str:
         if work <= 0 or brk <= 0 or long_brk <= 0 or cycles <= 0:
             return "Sir, i valori del timer devono essere maggiori di zero."
 
-        _state.update({
-            "active": True, "phase": "work",
-            "phase_ends_at": time.monotonic() + work * 60,
-            "cycles_completed": 0, "cycles_target": cycles,
-            "work_minutes": work, "break_minutes": brk, "long_break_minutes": long_brk,
-        })
-        stop_event = threading.Event()
-        _state["stop_event"] = stop_event
-        thread = threading.Thread(target=_run_loop, args=(player, stop_event), daemon=True)
-        _state["thread"] = thread
-        thread.start()
+        new_state = {
+            "active": True,
+            "phase": "work",
+            "phase_ends_at_epoch": time.time() + work * 60.0,
+            "cycles_completed": 0,
+            "cycles_target": cycles,
+            "work_minutes": work,
+            "break_minutes": brk,
+            "long_break_minutes": long_brk,
+        }
+        _save_state(path, new_state)
 
-    return (f"Timer Pomodoro avviato: {work:g} minuti di lavoro, {brk:g} di pausa breve, "
-            f"pausa lunga di {long_brk:g} minuti ogni {cycles} cicli.")
+        if player is not None:
+            stop_event = threading.Event()
+            _bg_stop_event = stop_event
+            _bg_thread = threading.Thread(
+                target=_run_loop, args=(player, stop_event, path), daemon=True,
+            )
+            _bg_thread.start()
+
+    return (
+        f"Timer Pomodoro avviato: {work:g} minuti di lavoro, {brk:g} di pausa breve, "
+        f"pausa lunga di {long_brk:g} minuti ogni {cycles} cicli."
+    )
 
 
-def _stop() -> str:
+def _stop(path: Path) -> str:
+    global _bg_stop_event
     with _lock:
-        if not _state["active"]:
+        state = _load_state(path)
+        if not state.get("active"):
             return "Sir, non c'e nessun timer Pomodoro attivo."
-        stop_event = _state["stop_event"]
-        completed = _state["cycles_completed"]
-        _state["active"] = False
-    if stop_event:
+        _sync_state(state)
+        completed = int(state.get("cycles_completed", 0))
+        state["active"] = False
+        _save_state(path, state)
+        stop_event = _bg_stop_event
+        _bg_stop_event = None
+    if stop_event is not None:
         stop_event.set()
     return f"Timer Pomodoro interrotto. Cicli completati in questa sessione: {completed}."
 
 
-def _status() -> str:
+def _status(path: Path) -> str:
     with _lock:
-        if not _state["active"]:
+        state = _load_state(path)
+        if not state.get("active"):
             return "Sir, non c'e nessun timer Pomodoro attivo al momento."
-        remaining = max(0, _state["phase_ends_at"] - time.monotonic())
+        now = time.time()
+        if _sync_state(state, now=now):
+            _save_state(path, state)
+        remaining = max(0, float(state["phase_ends_at_epoch"]) - now)
         minutes, seconds = divmod(int(remaining), 60)
-        phase_label = {"work": "lavoro", "break": "pausa breve", "long_break": "pausa lunga"}[_state["phase"]]
-        completed = _state["cycles_completed"]
-    return f"Fase attuale: {phase_label}, restano {minutes} minuti e {seconds} secondi. Cicli completati: {completed}."
+        phase_label = {
+            "work": "lavoro",
+            "break": "pausa breve",
+            "long_break": "pausa lunga",
+        }.get(str(state["phase"]), "lavoro")
+        completed = int(state.get("cycles_completed", 0))
+    return (
+        f"Fase attuale: {phase_label}, restano {minutes} minuti e {seconds} secondi. "
+        f"Cicli completati: {completed}."
+    )
 
 
 def run(parameters: dict, player=None, session_memory=None) -> str:
-    action = str(parameters.get("action", "")).strip().lower()
+    params = parameters if isinstance(parameters, dict) else {}
+    action = str(params.get("action", "")).strip().lower()
+    path = _state_file(params)
     try:
         if action == "start":
-            result_text = _start(parameters, player)
+            result_text = _start(params, player, path)
         elif action == "stop":
-            result_text = _stop()
+            result_text = _stop(path)
         elif action == "status":
-            result_text = _status()
+            result_text = _status(path)
         else:
             return f"Sir, azione '{action}' non riconosciuta. Usare start, stop o status."
     except Exception as e:

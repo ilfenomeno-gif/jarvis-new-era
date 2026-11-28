@@ -7,12 +7,14 @@ import logging
 import sqlite3
 import threading
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable, Literal
 
 from core.internal_workflow import default_database_path
+from core.sqlite_utils import open_sqlite
 
 TaskStatus = Literal["pending", "running", "done", "failed"]
 TaskHandler = Callable[[str], Any]
@@ -57,13 +59,10 @@ class TaskQueue:
         self.logger = logger or logging.getLogger(__name__)
         self._initialize()
 
-    def _connect(self) -> sqlite3.Connection:
-        self.database_path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.database_path, timeout=5.0)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 5000")
-        connection.execute("PRAGMA foreign_keys = ON")
-        return connection
+    @contextmanager
+    def _connect(self):
+        with open_sqlite(self.database_path, foreign_keys=True) as connection:
+            yield connection
 
     def _initialize(self) -> None:
         with self._connect() as connection:

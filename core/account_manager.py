@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import os
 import re
-import sqlite3
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 from core.internal_workflow import default_database_path
 from core.secret_store import SecretBackendError, SecretStore
+from core.sqlite_utils import open_sqlite
 
 SUPPORTED_PLATFORMS = frozenset({"instagram", "tiktok"})
 _PLATFORM_RE = re.compile(r"^[a-z][a-z0-9_]{0,30}$")
@@ -66,11 +67,10 @@ class AccountManager:
     def _env_prefix(platform: str) -> str:
         return f"SOCIAL_{platform.upper()}_"
 
-    def _connect(self) -> sqlite3.Connection:
-        self.database_path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.database_path, timeout=5.0)
-        connection.execute("PRAGMA busy_timeout = 5000")
-        return connection
+    @contextmanager
+    def _connect(self):
+        with open_sqlite(self.database_path, row_factory=None) as connection:
+            yield connection
 
     def _initialize(self) -> None:
         with self._connect() as connection:

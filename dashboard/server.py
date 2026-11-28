@@ -406,6 +406,7 @@ class DashboardServer:
         self._uploads_dir                 = UPLOADS_DIR
         self._capability_registry         = None
         self._bg_tasks: set[asyncio.Task] = set()
+        self._uvicorn_server = None
         # Set by serve() when the port could not be taken, so the UI can say
         # why the QR code leads nowhere instead of showing it regardless.
         self._bind_error: str = ""
@@ -1017,4 +1018,19 @@ class DashboardServer:
 
         print(f"[Dashboard] {self.get_url()}")
         print("[Dashboard] Press 'Remote Control' in JARVIS UI to get the QR code.")
-        await uvicorn.Server(cfg).serve()
+        server = uvicorn.Server(cfg)
+        self._uvicorn_server = server
+        try:
+            await server.serve()
+        finally:
+            if self._uvicorn_server is server:
+                self._uvicorn_server = None
+
+    def stop(self) -> None:
+        """Request graceful shutdown of the dashboard server and background tasks."""
+        srv = getattr(self, "_uvicorn_server", None)
+        if srv is not None:
+            srv.should_exit = True
+        for task in list(getattr(self, "_bg_tasks", ())):
+            if not task.done():
+                task.cancel()

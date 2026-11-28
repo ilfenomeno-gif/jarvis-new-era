@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import sqlite3
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,6 +13,7 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 from core.internal_workflow import default_database_path
+from core.sqlite_utils import open_sqlite
 
 RequestState = Literal["pending", "accepted", "error", "unknown"]
 Cause = Literal[
@@ -120,12 +121,10 @@ class FablesDiagnoser:
         )
         self._initialize()
 
-    def _connect(self) -> sqlite3.Connection:
-        self.database_path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.database_path, timeout=5.0)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 5000")
-        return connection
+    @contextmanager
+    def _connect(self):
+        with open_sqlite(self.database_path) as connection:
+            yield connection
 
     def _initialize(self) -> None:
         with self._connect() as connection:
