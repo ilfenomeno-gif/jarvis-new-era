@@ -136,7 +136,7 @@ def run_benchmarks(
         os.environ["JARVIS_MEMORY_POOL"] = pool_flag
         os.environ["JARVIS_SQLITE_POOLED"] = pool_flag
     pool_enabled = (
-        os.environ.get("JARVIS_MEMORY_POOL", os.environ.get("JARVIS_SQLITE_POOLED", "0"))
+        os.environ.get("JARVIS_MEMORY_POOL", os.environ.get("JARVIS_SQLITE_POOLED", "1"))
         == "1"
     )
     sqlite_mode = "pooled" if pool_enabled else "legacy"
@@ -275,7 +275,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iterations", type=int, default=1000)
     parser.add_argument("--runs", type=int, default=3)
-    parser.add_argument("--sqlite-mode", choices=("legacy", "pooled"), default="legacy")
+    parser.add_argument("--sqlite-mode", choices=("legacy", "pooled"), default="pooled")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     details = run_benchmarks(

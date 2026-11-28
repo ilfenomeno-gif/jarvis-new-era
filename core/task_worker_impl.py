@@ -5,7 +5,6 @@ from collections.abc import Awaitable, Callable
 from typing import Protocol
 from urllib.parse import urlsplit
 
-from actions.file_controller import write_file
 from core.task_workers import WorkerContext
 
 FileWriter = Callable[[str, str, str], str]
@@ -98,6 +97,8 @@ class WriterWorker:
 
     @staticmethod
     def _write_file(path: str, name: str, content: str) -> str:
+        from actions.file_controller import write_file
+
         return write_file(path=path, name=name, content=content)
 
 

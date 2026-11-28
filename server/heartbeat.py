@@ -5,11 +5,10 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
-import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Callable
 
 AlertCallback = Callable[[dict[str, str]], None]
 
@@ -20,6 +19,7 @@ class HeartbeatService:
         database_path: str | Path,
         *,
         interval_seconds: float = 30,
+        max_rows: int = 10_000,
         alert_callback: AlertCallback | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
@@ -29,8 +29,11 @@ class HeartbeatService:
             or not 0.1 <= interval_seconds <= 3600
         ):
             raise ValueError("interval_seconds must be between 0.1 and 3600.")
+        if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows < 1:
+            raise ValueError("max_rows must be a positive integer.")
         self.database_path = Path(database_path)
         self.interval_seconds = float(interval_seconds)
+        self.max_rows = max_rows
         self.alert_callback = alert_callback
         self.logger = logger or logging.getLogger(__name__)
         self._last_heartbeat: str | None = None
@@ -74,6 +77,17 @@ class HeartbeatService:
                 VALUES (?, ?, 'ok', '')
                 """,
                 (uuid.uuid4().hex, recorded_at),
+            )
+            connection.execute(
+                """
+                DELETE FROM server_heartbeats
+                WHERE rowid IN (
+                    SELECT rowid FROM server_heartbeats
+                    ORDER BY recorded_at DESC, rowid DESC
+                    LIMIT -1 OFFSET ?
+                )
+                """,
+                (self.max_rows,),
             )
         with self._lock:
             self._last_heartbeat = recorded_at

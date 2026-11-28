@@ -23,12 +23,20 @@ jobs:
           python-version: "3.11"
           cache: pip
           cache-dependency-path: requirements.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
       - name: Install application and test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pytest-asyncio pytest-timeout
+          python -m pip install -r requirements.txt pytest-asyncio pytest-timeout ruff
+      - name: Static security and correctness gate (ruff critical rules)
+        run: python -m ruff check --select F821,B023,RUF006,S108,S602 --exclude ".venv,node_modules,jarvis-hud-react,third_party,gods-eye-view-main,tests,docs" .
       - name: Run fast non-live suite
         run: python -m pytest -q -rs -m "not live" --ignore=tests/test_viewer3d.py
+      - name: Frontend dependency audit (high/critical)
+        working-directory: gods-eye-view-main/_gev-clone
+        run: npm audit --audit-level=high
 
   offscreen-startup:
     if: github.event_name != 'schedule'

@@ -18,7 +18,13 @@ import numpy as np
 import sounddevice as sd
 
 from core import audio_devices
-from memory.config_manager import get_output_device
+
+
+def get_output_device():
+    """Lazy wrapper avoiding a top-level core -> memory import cycle."""
+    from memory.config_manager import get_output_device as _get_output_device
+
+    return _get_output_device()
 
 
 def normalize_text_for_tts(text: str) -> str:

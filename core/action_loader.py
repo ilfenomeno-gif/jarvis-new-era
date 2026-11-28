@@ -25,6 +25,7 @@ of discover_actions() and never abort the scan of the remaining files.
 """
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
 import importlib.util
@@ -34,6 +35,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import traceback
 import uuid
 from collections.abc import Callable
@@ -113,12 +115,11 @@ def _opt_upper(value, allowed: tuple[str, ...]) -> str | None:
     return v if v in allowed else None
 
 
-@dataclass
+@dataclass(init=False)
 class ActionRecord:
     name: str
     description: str = ""
     parameters: dict = field(default_factory=lambda: dict(_DEFAULT_PARAMS))
-    handler: Callable | None = None
     file: str = ""
     valid: bool = False
     error: str = ""
@@ -132,6 +133,285 @@ class ActionRecord:
     capability_contract: Capability | None = None
     capability_contract_error: str = ""
     confirmation_managed: bool = False
+    module_path: Path | None = None
+    module_name: str = ""
+    _loaded: bool = True
+
+    def __init__(
+        self,
+        name: str,
+        description: str = "",
+        parameters: dict | None = None,
+        handler: Callable | None = None,
+        file: str = "",
+        valid: bool = False,
+        error: str = "",
+        behavior: str | None = None,
+        scheduling: str | None = None,
+        risk_class: str = "write",
+        risk_class_declared: bool = False,
+        capabilities: ToolCapabilities | None = None,
+        capabilities_declared: bool = False,
+        capabilities_error: str = "",
+        capability_contract: Capability | None = None,
+        capability_contract_error: str = "",
+        confirmation_managed: bool = False,
+        module_path: Path | None = None,
+        module_name: str = "",
+        _loaded: bool = True,
+    ):
+        self.name = name
+        self.description = description
+        self.parameters = dict(_DEFAULT_PARAMS) if parameters is None else parameters
+        self._handler: Callable | None = handler
+        self.file = file
+        self.valid = valid
+        self.error = error
+        self.behavior = behavior
+        self.scheduling = scheduling
+        self.risk_class = risk_class
+        self.risk_class_declared = risk_class_declared
+        self.capabilities = capabilities
+        self.capabilities_declared = capabilities_declared
+        self.capabilities_error = capabilities_error
+        self.capability_contract = capability_contract
+        self.capability_contract_error = capability_contract_error
+        self.confirmation_managed = confirmation_managed
+        self.module_path = module_path
+        self.module_name = module_name
+        self._loaded = _loaded
+        self._load_lock = threading.Lock()
+
+    @property
+    def handler(self) -> Callable | None:
+        if self._handler is not None:
+            return self._handler
+        if not self._loaded and self.module_path is not None:
+            _load_lazy_action_handler(self)
+        return self._handler
+
+    @handler.setter
+    def handler(self, value: Callable | None) -> None:
+        self._handler = value
+        self._loaded = True
+
+
+class _LazyHandlerSentinel:
+    """Marks a statically discovered TOOL whose handler defers module import."""
+
+    def __call__(self, *_args, **_kwargs):  # pragma: no cover - replaced on load
+        raise RuntimeError("Lazy action handler was not loaded prior to invocation.")
+
+
+_STATIC_HANDLER_PRESENT = _LazyHandlerSentinel()
+_NO_TOOL = object()
+_FEATURE_SKIP = object()
+_DYNAMIC_TOOL = object()
+
+
+class _NonStaticAst(Exception):
+    pass
+
+
+def _import_action_module(module_name: str, path: Path):
+    existing = sys.modules.get(module_name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError("could not build import spec")
+    loaded_module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = loaded_module
+    try:
+        spec.loader.exec_module(loaded_module)
+    except Exception:
+        sys.modules.pop(module_name, None)
+        raise
+    return loaded_module
+
+
+def _load_lazy_action_handler(rec: ActionRecord) -> None:
+    with rec._load_lock:
+        if rec._loaded:
+            return
+        if rec.module_path is None or not rec.module_name:
+            rec._loaded = True
+            return
+        module = _import_action_module(rec.module_name, rec.module_path)
+        tool = getattr(module, "TOOL", None)
+        if not isinstance(tool, dict) or not callable(tool.get("handler")):
+            raise RuntimeError(f"Lazy action '{rec.name}' has no callable TOOL['handler'].")
+        rec._handler = tool["handler"]
+        rec._loaded = True
+
+
+def _eval_static_ast(node: ast.AST, env: dict[str, object]):
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id in env:
+            return env[node.id]
+        if node.id == "True":
+            return True
+        if node.id == "False":
+            return False
+        if node.id == "None":
+            return None
+        raise _NonStaticAst(node.id)
+    if isinstance(node, ast.UnaryOp):
+        val = _eval_static_ast(node.operand, env)
+        if isinstance(node.op, ast.USub):
+            return -val
+        if isinstance(node.op, ast.UAdd):
+            return +val
+        if isinstance(node.op, ast.Not):
+            return not val
+        raise _NonStaticAst("unary")
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _eval_static_ast(node.left, env) + _eval_static_ast(node.right, env)
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        items = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Starred):
+                items.extend(_eval_static_ast(elt.value, env))
+            else:
+                items.append(_eval_static_ast(elt, env))
+        if isinstance(node, ast.Tuple):
+            return tuple(items)
+        if isinstance(node, ast.Set):
+            return set(items)
+        return items
+    if isinstance(node, ast.Dict):
+        out = {}
+        for k_node, v_node in zip(node.keys, node.values, strict=False):
+            if k_node is None:
+                spread = _eval_static_ast(v_node, env)
+                if not isinstance(spread, dict):
+                    raise _NonStaticAst("dict-spread")
+                out.update(spread)
+            else:
+                key = _eval_static_ast(k_node, env)
+                if key == "handler":
+                    if isinstance(v_node, ast.Constant) and not callable(v_node.value):
+                        out[key] = v_node.value
+                    else:
+                        out[key] = _STATIC_HANDLER_PRESENT
+                else:
+                    out[key] = _eval_static_ast(v_node, env)
+        return out
+    if isinstance(node, ast.Call) and not node.keywords:
+        if (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "sorted"
+            and len(node.args) == 1
+        ):
+            return sorted(_eval_static_ast(node.args[0], env))
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "join"
+            and len(node.args) == 1
+        ):
+            sep = _eval_static_ast(node.func.value, env)
+            if isinstance(sep, str):
+                return sep.join(_eval_static_ast(node.args[0], env))
+    raise _NonStaticAst(type(node).__name__)
+
+
+def _check_unconditional_imports(tree: ast.Module, recover_missing_dependency: Callable[[ModuleNotFoundError], bool]) -> None:
+    for stmt in tree.body:
+        names: list[str] = []
+        if isinstance(stmt, ast.Import):
+            names = [alias.name.split(".")[0] for alias in stmt.names if alias.name]
+        elif isinstance(stmt, ast.ImportFrom) and stmt.level == 0 and stmt.module:
+            names = [stmt.module.split(".")[0]]
+        for pkg in names:
+            if pkg in sys.modules:
+                continue
+            try:
+                spec = importlib.util.find_spec(pkg)
+            except (ImportError, ValueError):
+                spec = None
+            if spec is None:
+                exc = ModuleNotFoundError(f"No module named '{pkg}'", name=pkg)
+                if not recover_missing_dependency(exc):
+                    raise exc
+                try:
+                    if importlib.util.find_spec(pkg) is None and pkg not in sys.modules:
+                        raise exc
+                except (ImportError, ValueError) as find_err:
+                    raise exc from find_err
+
+
+def _extract_static_tool(
+    path: Path,
+    *,
+    recover_missing_dependency: Callable[[ModuleNotFoundError], bool] | None = None,
+):
+    try:
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(path))
+    except (OSError, UnicodeDecodeError, SyntaxError):
+        return _DYNAMIC_TOOL
+
+    env: dict[str, object] = {}
+    tool_node: ast.AST | None = None
+    feature_flag: str | None = None
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            target_id = stmt.targets[0].id
+            if target_id == "TOOL":
+                tool_node = stmt.value
+                continue
+            if target_id == "FEATURE_FLAG":
+                try:
+                    val = _eval_static_ast(stmt.value, env)
+                    if isinstance(val, str):
+                        feature_flag = val
+                except _NonStaticAst:
+                    return _DYNAMIC_TOOL
+                continue
+            try:
+                env[target_id] = _eval_static_ast(stmt.value, env)
+            except _NonStaticAst:
+                env.pop(target_id, None)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            target_id = stmt.target.id
+            if target_id == "TOOL":
+                tool_node = stmt.value
+                continue
+            if target_id == "FEATURE_FLAG":
+                try:
+                    val = _eval_static_ast(stmt.value, env)
+                    if isinstance(val, str):
+                        feature_flag = val
+                except _NonStaticAst:
+                    return _DYNAMIC_TOOL
+                continue
+            try:
+                env[target_id] = _eval_static_ast(stmt.value, env)
+            except _NonStaticAst:
+                env.pop(target_id, None)
+
+    if tool_node is None:
+        return _NO_TOOL
+    if feature_flag and os.environ.get(feature_flag) != "1":
+        return _FEATURE_SKIP
+    try:
+        evaluated = _eval_static_tool_value(tool_node, env)
+    except _NonStaticAst:
+        return _DYNAMIC_TOOL
+    if evaluated is None:
+        return _NO_TOOL
+    if recover_missing_dependency is not None:
+        _check_unconditional_imports(tree, recover_missing_dependency)
+    return evaluated
+
+
+def _eval_static_tool_value(tool_node: ast.AST, env: dict[str, object]):
+    if isinstance(tool_node, ast.Dict):
+        return _eval_static_ast(tool_node, env)
+    val = _eval_static_ast(tool_node, env)
+    return val
 
 
 class ActionRegistry:
@@ -145,6 +425,7 @@ class ActionRegistry:
     ):
         self._actions = actions          # name -> ActionRecord, VALID entries only
         self._all_records: list[ActionRecord] = []
+        self.dynamic_fallback_files: list[str] = []
         self._logger = logger
         self._audit_log = audit_log
         self._context_provider = context_provider
@@ -474,7 +755,16 @@ def _call_handler(fn: Callable, parameters: dict, ctx: dict) -> str:
 
 def _validate(module, filename: str) -> ActionRecord:
     """Returns an ActionRecord; .valid=False + .error set on any problem. Never raises."""
-    tool = getattr(module, "TOOL", None)
+    return _validate_tool_dict(getattr(module, "TOOL", None), filename)
+
+
+def _validate_tool_dict(
+    tool,
+    filename: str,
+    *,
+    lazy_spec: tuple[str, Path] | None = None,
+) -> ActionRecord:
+    """Validate a TOOL dict, optionally keeping handler lazy until first invocation."""
     if not isinstance(tool, dict):
         return ActionRecord(name=Path(filename).stem, file=filename,
                             error="No module-level TOOL dict (not a discoverable action).")
@@ -494,8 +784,9 @@ def _validate(module, filename: str) -> ActionRecord:
         return ActionRecord(name=name, file=filename,
                             error="TOOL['parameters'] must be a dict with \"type\": \"OBJECT\".")
 
-    handler = tool.get("handler")
-    if not callable(handler):
+    raw_handler = tool.get("handler")
+    is_lazy_static = raw_handler is _STATIC_HANDLER_PRESENT and lazy_spec is not None
+    if not is_lazy_static and not callable(raw_handler):
         return ActionRecord(name=name, file=filename,
                             error="TOOL['handler'] missing or not callable.")
 
@@ -535,18 +826,27 @@ def _validate(module, filename: str) -> ActionRecord:
     except ValueError as exc:
         capability_contract_error = str(exc)
 
-    return ActionRecord(name=name, description=description.strip(), parameters=parameters,
-                        handler=handler, file=filename, valid=True, error="",
-                        risk_class=risk_class,
-                        risk_class_declared="risk_class" in tool,
-                        capabilities=capabilities,
-                        capabilities_declared="capabilities" in tool,
-                        capabilities_error=capabilities_error,
-                        capability_contract=capability_contract,
-                        capability_contract_error=capability_contract_error,
-                        confirmation_managed=confirmation_managed,
-                        behavior=_opt_upper(tool.get("behavior"), _BEHAVIORS),
-                        scheduling=_opt_upper(tool.get("scheduling"), _SCHEDULING))
+    module_name, module_path = lazy_spec if is_lazy_static else ("", None)
+    return ActionRecord(
+        name=name,
+        description=description.strip(),
+        parameters=parameters,
+        handler=None if is_lazy_static else raw_handler,
+        file=filename,
+        valid=True,
+        error="",
+        risk_class=risk_class,
+        risk_class_declared="risk_class" in tool,
+        capabilities=capabilities,
+        capabilities_declared="capabilities" in tool,
+        capabilities_error=capabilities_error,
+        capability_contract=capability_contract,
+        capability_contract_error=capability_contract_error,
+        confirmation_managed=confirmation_managed,
+        module_path=module_path,
+        module_name=module_name,
+        _loaded=not is_lazy_static,
+    )
 
 
 def discover_actions(
@@ -559,13 +859,15 @@ def discover_actions(
     Scans actions_dir for *.py files (skips files starting with '_'). A file is
     only treated as an action if it exposes a module-level TOOL dict; files
     without one (shared helpers, capture-only modules) are silently ignored.
-    Import/validation errors and name collisions are logged and the file is
-    skipped — they NEVER raise out of this function.
+    Uses static AST extraction for standard actions so modules are imported
+    lazily on first invocation; dynamic TOOL definitions fall back safely to
+    eager import. Import/validation errors and name collisions never raise out.
     """
     reserved = reserved_names or set()
     actions_dir.mkdir(parents=True, exist_ok=True)
     valid: dict[str, ActionRecord] = {}
     all_records: list[ActionRecord] = []
+    dynamic_fallbacks: list[str] = []
 
     files = sorted(actions_dir.glob("*.py"), key=lambda p: p.name)  # deterministic order
     for path in files:
@@ -577,36 +879,36 @@ def discover_actions(
             # same objects the rest of the app holds.
             module = sys.modules.get(module_name)
             if module is None:
-                def import_action_module(
-                    module_name: str = module_name,
-                    path: Path = path,
-                ):
-                    spec = importlib.util.spec_from_file_location(module_name, path)
-                    if spec is None or spec.loader is None:
-                        raise ImportError("could not build import spec")
-                    loaded_module = importlib.util.module_from_spec(spec)
-                    sys.modules[module_name] = loaded_module
+                static_tool = _extract_static_tool(
+                    path, recover_missing_dependency=recover_missing_dependency,
+                )
+                if static_tool is _NO_TOOL or static_tool is _FEATURE_SKIP:
+                    continue
+                if static_tool is not _DYNAMIC_TOOL:
+                    rec = _validate_tool_dict(
+                        static_tool, path.name, lazy_spec=(module_name, path),
+                    )
+                else:
+                    dynamic_fallbacks.append(path.name)
                     try:
-                        spec.loader.exec_module(loaded_module)
-                    except Exception:
-                        sys.modules.pop(module_name, None)
-                        raise
-                    return loaded_module
-
-                try:
-                    module = import_action_module()
-                except ModuleNotFoundError as exc:
-                    if recover_missing_dependency is None or not recover_missing_dependency(exc):
-                        raise
-                    module = import_action_module()
-
-            if getattr(module, "TOOL", None) is None:
-                continue   # not an action file — a helper/capture-only module
-            feature_flag = getattr(module, "FEATURE_FLAG", None)
-            if feature_flag and os.environ.get(feature_flag) != "1":
-                continue
-
-            rec = _validate(module, path.name)
+                        module = _import_action_module(module_name, path)
+                    except ModuleNotFoundError as exc:
+                        if recover_missing_dependency is None or not recover_missing_dependency(exc):
+                            raise
+                        module = _import_action_module(module_name, path)
+                    if getattr(module, "TOOL", None) is None:
+                        continue
+                    feature_flag = getattr(module, "FEATURE_FLAG", None)
+                    if feature_flag and os.environ.get(feature_flag) != "1":
+                        continue
+                    rec = _validate(module, path.name)
+            else:
+                if getattr(module, "TOOL", None) is None:
+                    continue   # not an action file — a helper/capture-only module
+                feature_flag = getattr(module, "FEATURE_FLAG", None)
+                if feature_flag and os.environ.get(feature_flag) != "1":
+                    continue
+                rec = _validate(module, path.name)
 
             if rec.valid and rec.name in reserved:
                 rec = ActionRecord(name=rec.name, file=path.name,
@@ -631,6 +933,7 @@ def discover_actions(
 
     registry = ActionRegistry(valid, logger)
     registry._all_records = all_records
+    registry.dynamic_fallback_files = dynamic_fallbacks
     logger(f"Action discovery complete: {len(valid)} active.")
     if os.environ.get("JARVIS_LOG_LEGACY") != "1" and os.environ.get("JARVIS_LOG_DIAGNOSTIC", "1") == "1":
         logging.getLogger(__name__).info("Caricate %d azioni", len(valid),

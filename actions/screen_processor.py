@@ -400,6 +400,7 @@ class _VisionSession:
         self._ready_evt:  threading.Event                     = threading.Event()
         self._player                                           = None
         self._lock:       threading.Lock                       = threading.Lock()
+        self._background_tasks: set[asyncio.Task]              = set()
 
     def start(self, player=None, timeout: float = 25.0) -> None:
         with self._lock:
@@ -540,7 +541,9 @@ class _VisionSession:
                                 self._player.stop_camera_stream()
                             except Exception:
                                 pass
-                        asyncio.create_task(_deferred_close())
+                        task = asyncio.create_task(_deferred_close())
+                        self._background_tasks.add(task)
+                        task.add_done_callback(self._background_tasks.discard)
 
         except Exception as e:
             print(f"[Vision] ⚠️  Recv error: {e}")

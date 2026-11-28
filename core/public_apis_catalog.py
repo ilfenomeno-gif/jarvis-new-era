@@ -8,10 +8,13 @@ import threading
 from collections.abc import Callable
 from importlib.util import find_spec
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from core.connectors import ConnectorError, ConnectorRegistry
 from core.mcp_transport import stdio_invoker
-from plugins._gev_mcp_client import McpStdioClient
+
+if TYPE_CHECKING:
+    from plugins._gev_mcp_client import McpStdioClient
 
 CONNECTOR_ID = "public-apis"
 READ_SCOPE = "catalog.read"
@@ -27,8 +30,12 @@ class PublicApisCatalog:
         connectors: ConnectorRegistry,
         project_dir: Path,
         logger: Callable[[str], None] | None = None,
-        client_factory: Callable[..., McpStdioClient] = McpStdioClient,
+        client_factory: Callable[..., McpStdioClient] | None = None,
     ) -> None:
+        if client_factory is None:
+            from plugins._gev_mcp_client import McpStdioClient
+
+            client_factory = McpStdioClient
         self._connectors = connectors
         self._project_dir = Path(project_dir)
         self._logger = logger or (lambda _message: None)
