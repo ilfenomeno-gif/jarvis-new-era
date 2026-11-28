@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -365,3 +366,188 @@ def test_web_search_canonicalization_dedup_fallback_and_sources(monkeypatch):
     assert failed["provider"] == "none"
     assert failed["results"] == []
     assert failed["error"]
+
+
+# ---------------------------------------------------------------------------
+# BATCH 4 — MCP retries/circuit breaker, Connector health, DPAPI & destructive gate
+# ---------------------------------------------------------------------------
+
+
+def test_http_mcp_invoker_retries_503_and_trips_circuit_breaker():
+    import requests
+
+    from core.mcp_transport import CircuitBreaker, HttpMcpInvoker, McpTransportError
+
+    class FakeResponse:
+        def __init__(self, status_code: int, body: dict | str, headers: dict | None = None):
+            self.status_code = status_code
+            self._body = body
+            self.headers = headers or {}
+            self.text = body if isinstance(body, str) else json.dumps(body)
+
+        def iter_lines(self, decode_unicode: bool = True):
+            return iter(self.text.splitlines())
+
+        def close(self):
+            pass
+
+    calls = {"n": 0}
+    sleeps: list[float] = []
+
+    class FakeSession:
+        def post(self, url, json=None, headers=None, timeout=None, stream=True):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise requests.Timeout("timed out")
+            if calls["n"] == 2:
+                return FakeResponse(503, "temporarily busy", headers={"Retry-After": "0.1"})
+            return FakeResponse(
+                200,
+                {
+                    "jsonrpc": "2.0",
+                    "id": json.get("id") if isinstance(json, dict) else None,
+                    "result": {"content": [{"type": "text", "text": "ok"}]},
+                },
+            )
+
+    breaker = CircuitBreaker(failure_threshold=2, recovery_timeout_sec=30.0)
+    inv = HttpMcpInvoker(
+        "https://mcp.example.com/rpc",
+        token_getter=lambda: "super-secret-oauth-tok",
+        session=FakeSession(),
+        max_retries=2,
+        backoff_base_sec=0.05,
+        circuit_breaker=breaker,
+        sleep_fn=sleeps.append,
+    )
+    res = inv("srv.echo", {"x": 1})
+    assert "ok" in res or "Done" in res
+    assert calls["n"] == 5
+    assert len(sleeps) == 2
+
+    # Now fail until circuit opens and verify secret redaction + fast failure
+    class FailingSession:
+        def post(self, url, json=None, headers=None, timeout=None, stream=True):
+            calls["n"] += 1
+            return FakeResponse(500, "err for super-secret-oauth-tok")
+
+    inv._http = FailingSession()
+    inv._max_retries = 0
+    with pytest.raises(McpTransportError) as e1:
+        inv._post({"jsonrpc": "2.0", "id": 9, "method": "ping", "params": {}})
+    assert "super-secret-oauth-tok" not in str(e1.value)
+    with pytest.raises(McpTransportError):
+        inv._post({"jsonrpc": "2.0", "id": 10, "method": "ping", "params": {}})
+    assert breaker.state == "open"
+    before = calls["n"]
+    hc = inv.health_check()
+    assert hc["state"] == "unreachable"
+    assert hc["circuit"] == "open"
+    assert calls["n"] == before  # fast-fail without network call
+
+
+def test_connectors_health_check_dpapi_and_mcp_destructive_block(tmp_path):
+    from core.action_loader import ActionRecord, ActionRegistry
+    from core.audit_log import AuditLog
+    from core.connectors import (
+        ConnectorDescriptor,
+        ConnectorRegistry,
+        resolve_oauth_client_secret,
+    )
+    from core.mcp_server import McpServer
+    from core.secret_store import SecretStore
+
+    class XorBackend:
+        def protect(self, data: bytes) -> bytes:
+            return bytes(b ^ 0x33 for b in data)
+
+        def unprotect(self, data: bytes) -> bytes:
+            return bytes(b ^ 0x33 for b in data)
+
+    store = SecretStore(tmp_path / "secrets.json", XorBackend())
+    store.set("connector:gh:client_secret", "dpapi-client-secret")
+    assert resolve_oauth_client_secret(store, "connector:gh", "UNUSED_ENV") == "dpapi-client-secret"
+
+    reg = ConnectorRegistry(
+        tmp_path / "conn_state.json",
+        store,
+        AuditLog(tmp_path / "audit.jsonl"),
+    )
+    d_ready = ConnectorDescriptor(
+        id="local-ok", name="Local OK", type="local-mcp", transport="stdio",
+        auth="none", scopes=["r"], tool_refs={"local.ping": "r"},
+    )
+    d_missing = ConnectorDescriptor(
+        id="oauth-need", name="OAuth Need", type="remote-mcp", transport="streamable-http",
+        auth="oauth2", endpoint="https://api.example.com/mcp", scopes=["r"],
+    )
+
+    def local_invoker(_ref, _args):
+        return "pong"
+
+    local_invoker.health_check = lambda: {
+        "state": "ready", "latency_ms": 1.5, "last_error": "", "circuit": "closed",
+    }
+    reg.register(d_ready, invoker=local_invoker)
+    reg.register(d_missing)
+    report = {item["id"]: item for item in reg.health_check()}
+    assert report["local-ok"]["state"] == "ready"
+    assert report["oauth-need"]["state"] == "missing_auth"
+    assert "dpapi-client-secret" not in json.dumps(report)
+
+    # McpServer must exclude both destructive risk_class and destructive capabilities.effects
+    actions = ActionRegistry({}, logger=lambda _m: None)
+    actions._actions["safe_read"] = ActionRecord(
+        name="safe_read", description="read", parameters={"type": "OBJECT", "properties": {}},
+        risk_class="read", handler=lambda p: "ok", valid=True,
+    )
+    actions._actions["nuke_tool"] = ActionRecord(
+        name="nuke_tool", description="nuke", parameters={"type": "OBJECT", "properties": {}},
+        risk_class="destructive", handler=lambda p: "boom", valid=True,
+    )
+    actions._actions["masked_destructive"] = ActionRecord(
+        name="masked_destructive", description="masked", parameters={"type": "OBJECT", "properties": {}},
+        risk_class="write", handler=lambda p: "boom",
+        capabilities=SimpleNamespace(effects=("destructive",)), valid=True,
+    )
+    mcp = McpServer(actions, allow_write=True)
+    names = {t["name"] for t in mcp.tools()}
+    assert names == {"safe_read"}
+
+
+def test_tool_server_health_endpoint(tmp_path, monkeypatch):
+    import urllib.request
+
+    from core import tool_server
+    from core.secret_store import SecretStore
+
+    class MemBackend:
+        def protect(self, d):
+            return d
+
+        def unprotect(self, d):
+            return d
+
+    store = SecretStore(tmp_path / "secrets.json", MemBackend())
+    store.set(tool_server.TOKEN_SECRET_NAME, "health-tok")
+    rt = SimpleNamespace(
+        secrets=store,
+        audit=SimpleNamespace(record=lambda **kw: None),
+        connectors=SimpleNamespace(health_check=lambda: [{"id": "demo", "state": "ready"}]),
+    )
+    monkeypatch.setattr(tool_server, "get_runtime", lambda: rt)
+    srv = tool_server.serve("127.0.0.1", 0)
+    port = srv.server_address[1]
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/health",
+            headers={"X-JARVIS-TOKEN": "health-tok", "Host": f"127.0.0.1:{port}"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        assert payload["ok"] is True
+        assert payload["tools_count"] > 0
+        assert payload["connectors_health"] == [{"id": "demo", "state": "ready"}]
+    finally:
+        srv.shutdown()
+        srv.server_close()

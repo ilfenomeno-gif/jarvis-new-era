@@ -242,6 +242,36 @@ class PublicApisCatalog:
                 matches.append(details)
         return json.dumps(matches, ensure_ascii=False, indent=2)
 
+    def health_check(self) -> dict[str, object]:
+        """Return unified health status and error details for the Public APIs catalog."""
+        import time
+
+        t0 = time.perf_counter()
+        with self._lock:
+            status = self._status
+            message = self._message
+            client = self._client
+        running = client is not None and bool(getattr(client, "is_running", True))
+        if status == "active" and running:
+            state = "ready"
+            last_error = ""
+        elif status == "error":
+            state = "degraded"
+            last_error = message
+        elif status == "starting":
+            state = "degraded"
+            last_error = "activation in progress"
+        else:
+            state = "unreachable"
+            last_error = message
+        return {
+            "id": CONNECTOR_ID,
+            "state": state,
+            "status": status,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "last_error": str(last_error)[:300],
+        }
+
     def stop(self) -> None:
         with self._lock:
             self._stopping = True

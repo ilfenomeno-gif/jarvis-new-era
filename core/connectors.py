@@ -680,6 +680,58 @@ class ConnectorRegistry:
                            arguments=arguments, outcome="ok")
         return result
 
+    def health_check(self, connector_id: str | None = None) -> list[dict]:
+        """Return unified readiness & latency diagnostics without leaking secrets."""
+        descriptors = (
+            [self.get(connector_id)]
+            if connector_id is not None
+            else list(self._descriptors.values())
+        )
+        reports: list[dict] = []
+        for d in descriptors:
+            t0 = time.perf_counter()
+            status_val = self.status(d.id)
+            entry: dict[str, object] = {
+                "id": d.id,
+                "name": d.name,
+                "transport": d.transport,
+                "state": "ready",
+                "latency_ms": 0.0,
+                "last_error": "",
+                "circuit": "closed",
+            }
+            if d.auth != "none" and status_val in {"disconnected", "expired"}:
+                entry["state"] = "missing_auth"
+                entry["last_error"] = f"{d.name} requires authentication."
+            elif d.id in self._errors:
+                entry["state"] = "degraded"
+                entry["last_error"] = str(self._errors[d.id])[:300]
+            else:
+                inv = self._invokers.get(d.id)
+                probe = getattr(inv, "health_check", None) if inv is not None else None
+                if callable(probe):
+                    try:
+                        hc = probe()
+                        if isinstance(hc, dict):
+                            entry["state"] = hc.get("state", "ready")
+                            entry["last_error"] = str(hc.get("last_error", ""))[:300]
+                            entry["circuit"] = str(hc.get("circuit", "closed"))
+                            if hc.get("latency_ms") is not None:
+                                entry["latency_ms"] = hc["latency_ms"]
+                    except Exception as exc:
+                        entry["state"] = "unreachable"
+                        entry["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
+                elif inv is None and d.transport in {"api", "stdio"}:
+                    entry["state"] = "unreachable"
+                    entry["last_error"] = "no transport attached"
+                elif d.transport == "streamable-http" and not d.endpoint:
+                    entry["state"] = "degraded"
+                    entry["last_error"] = "missing endpoint"
+            if entry["latency_ms"] == 0.0:
+                entry["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            reports.append(entry)
+        return reports
+
     # -- UI projection (read-only) --
     def view(self) -> list[dict]:
         return [

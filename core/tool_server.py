@@ -98,6 +98,17 @@ class _Handler(BaseHTTPRequestHandler):
                 for d in registry.get_tool_declarations() if d["name"] in exposed
             ]
             return self._json(200, {"tools": tools})
+        if self.path.rstrip("/") == "/health":
+            if not self._authorized():
+                return self._json(401, {"error": "unauthorized"})
+            _, exposed = _exposed_actions()
+            connectors = getattr(get_runtime(), "connectors", None)
+            hc_fn = getattr(connectors, "health_check", None) if connectors is not None else None
+            health = hc_fn() if callable(hc_fn) else []
+            return self._json(
+                200,
+                {"ok": True, "tools_count": len(exposed), "connectors_health": health},
+            )
         return self._json(404, {"error": "not found"})
 
     def do_POST(self):  # noqa: N802
