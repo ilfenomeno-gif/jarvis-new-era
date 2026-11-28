@@ -5,14 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import sys
 import time
 import traceback
 from contextlib import suppress
 
-
-def _main():
-    return sys.modules["main"]
+from runtime import get_main_module as _main
 
 
 def _fn_response(fc, response: dict):

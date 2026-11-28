@@ -6,16 +6,13 @@ import asyncio
 import logging
 import math
 import re
-import sys
 import threading
 import time
 import traceback
 from contextlib import suppress
 from datetime import datetime
 
-
-def _main():
-    return sys.modules["main"]
+from runtime import get_main_module as _main
 
 
 def _init_listen_gates(live) -> tuple[bool, object | None, object | None]:

@@ -6,17 +6,14 @@ import asyncio
 import json
 import logging
 import os
-import sys
 import time
 import traceback
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
+from runtime import get_main_module as _main
+
 DEFAULT_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
-
-
-def _main():
-    return sys.modules["main"]
 
 
 def resolve_live_model(config_path: Path | None = None) -> str:

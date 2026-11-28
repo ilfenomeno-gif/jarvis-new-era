@@ -5475,10 +5475,6 @@ def main(argv=None):
         shutdown_runtime()
         runner_thread.join(timeout=6.0)
 
-if __name__ == "__main__":
-    main()
-
-
 _LAZY_MODULE_ATTRS: dict[str, tuple[str, str | None]] = {
     "np": ("numpy", None),
     "sd": ("sounddevice", None),
@@ -5528,3 +5524,7 @@ def __getattr__(name: str):
 
 def _lazy(name: str):
     return globals()[name] if name in globals() else __getattr__(name)
+
+
+if __name__ == "__main__":
+    main()
