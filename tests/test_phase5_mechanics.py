@@ -305,3 +305,63 @@ def test_terminal_exec_structured_payload_cwd_and_timeout(tmp_path):
     assert out.return_code == 0
     assert out.policy_decision == "allowed"
     assert out.cwd == str(sub.resolve())
+
+
+# ---------------------------------------------------------------------------
+# BATCH 3 — Web search canonicalization, deduplication & verifiable sources
+# ---------------------------------------------------------------------------
+
+
+def test_web_search_canonicalization_dedup_fallback_and_sources(monkeypatch):
+    from actions import web_search
+
+    assert (
+        web_search.canonicalize_url("https://Example.COM/docs?utm_source=x&q=1&fbclid=abc#frag")
+        == "https://example.com/docs?q=1"
+    )
+    assert web_search.canonicalize_url("javascript:alert(1)") is None
+    assert web_search.canonicalize_url("file:///etc/passwd") is None
+
+    raw = [
+        {"title": "Docs [v1]", "url": "https://example.com/docs?utm_campaign=a", "body": "First"},
+        {"title": "Docs dup", "url": "https://EXAMPLE.com/docs?gclid=99", "body": "Duplicate"},
+        {"title": "Bad", "url": "javascript:void(0)", "body": "Unsafe"},
+        {"title": "Python Release", "url": "https://www.python.org/downloads/", "body": "Official"},
+    ]
+    norm = web_search.normalize_search_results("python docs", raw, provider="ddg")
+    assert len(norm["results"]) == 2
+    assert norm["results"][0]["domain"] == "example.com"
+    assert norm["results"][0]["fetched_at"]
+
+    md = web_search.format_verifiable_sources(norm["results"])
+    assert "**Fonti verificabili:**" in md
+    assert "[Docs v1 (example.com)](https://example.com/docs)" in md
+    assert "[Python Release (www.python.org)](https://www.python.org/downloads/)" in md
+
+    # Ordered fallback: Gemini fails -> DDG succeeds cleanly with sources
+    monkeypatch.setattr(
+        web_search,
+        "_gemini_search_with_sources",
+        lambda _q: (_ for _ in ()).throw(RuntimeError("429 quota exhausted")),
+    )
+    monkeypatch.setattr(
+        web_search,
+        "_ddg_search",
+        lambda _q, max_results=6: [
+            {"title": "FastAPI Docs", "href": "https://fastapi.tiangolo.com/?utm_source=test", "body": "Guide"}
+        ],
+    )
+    text_out = web_search.web_search({"query": "fastapi docs"})
+    assert "**Fonti verificabili:**" in text_out
+    assert "[FastAPI Docs (fastapi.tiangolo.com)](https://fastapi.tiangolo.com)" in text_out
+
+    struct = json.loads(web_search.web_search({"query": "fastapi docs", "structured": True}))
+    assert struct["provider"] == "ddg"
+    assert len(struct["results"]) == 1
+
+    # Graceful total network failure returns structured error instead of crashing
+    monkeypatch.setattr(web_search, "_ddg_search", lambda _q, max_results=6: [])
+    failed = web_search.search_web_structured("offline test")
+    assert failed["provider"] == "none"
+    assert failed["results"] == []
+    assert failed["error"]
