@@ -219,3 +219,89 @@ def test_tool_dispatcher_vision_busy_resets_on_timeout(monkeypatch):
             )
         )
     assert live._vision_busy is False
+
+
+# ---------------------------------------------------------------------------
+# BATCH 2 — Python syntax/verify/fix loop & terminal structured diagnostics
+# ---------------------------------------------------------------------------
+
+
+def test_dev_agent_verify_and_fix_python_cycle(tmp_path, monkeypatch):
+    from actions import dev_agent
+
+    proj = tmp_path / "sample_proj"
+    proj.mkdir()
+    script = proj / "main.py"
+    script.write_text("def greet(:\n    return 1\n", encoding="utf-8")
+
+    monkeypatch.setattr(dev_agent, "_docker_sandbox_available", lambda _img: False)
+
+    blocked = dev_agent.verify_and_fix_python_project(
+        proj, ["main.py"], "python main.py", confirm_run=False,
+    )
+    assert blocked["ok"] is False
+    assert blocked["syntax_ok"] is False
+    assert blocked["syntax_errors"][0]["line"] == 1
+
+    # Valid syntax still fails closed when confirm_run=False
+    script.write_text("print('hi')\n", encoding="utf-8")
+    blocked_exec = dev_agent.verify_and_fix_python_project(
+        proj, ["main.py"], "python main.py", confirm_run=False,
+    )
+    assert blocked_exec["ok"] is False
+    assert "explicit user confirmation" in blocked_exec["error"]
+
+    # Broken -> syntax fix -> runtime error -> runtime fix -> success
+    script.write_text("def run():\n    return 1 / 0\nprint(run())\n", encoding="utf-8")
+    stages: list[str] = []
+
+    def fixer(*, attempt: int, stage: str, errors: list, traceback_summary: str) -> None:
+        stages.append(stage)
+        script.write_text("print('phase5-python-ok')\n", encoding="utf-8")
+
+    fixed = dev_agent.verify_and_fix_python_project(
+        proj, ["main.py"], "python main.py",
+        fix_callback=fixer, max_attempts=3, confirm_run=True,
+    )
+    assert fixed["ok"] is True
+    assert fixed["syntax_ok"] is True
+    assert fixed["exit_code"] == 0
+    assert "phase5-python-ok" in fixed["stdout"]
+    assert fixed["files_written"] == ["main.py"]
+    assert stages == ["runtime"]
+
+
+def test_terminal_exec_structured_payload_cwd_and_timeout(tmp_path):
+    from actions import terminal_exec
+    from core.terminal_agent import CommandBlocked, TerminalAgent
+
+    sub = tmp_path / "workdir"
+    sub.mkdir()
+    old_cwd = terminal_exec.get_session_cwd()
+    try:
+        resolved = terminal_exec.set_session_cwd(sub)
+        assert resolved == sub.resolve()
+        res = terminal_exec.run("echo hello-phase5", timeout=5)
+        assert res["ok"] is True
+        assert res["exit_code"] == 0
+        assert res["policy_decision"] == "allowed"
+        assert res["truncated"] is False
+        assert res["duration_ms"] >= 0.0
+        assert res["cwd"] == str(sub.resolve())
+        assert "hello-phase5" in res["stdout"]
+    finally:
+        terminal_exec.set_session_cwd(None)
+        assert terminal_exec.get_session_cwd() == old_cwd
+
+    blocked = terminal_exec.run("rm -rf /")
+    assert blocked["ok"] is False
+    assert blocked["policy_decision"] == "blocked"
+    assert blocked["reason"]
+
+    agent = TerminalAgent(database_path=tmp_path / "term.db")
+    with pytest.raises(CommandBlocked, match="Hard-blocked"):
+        agent.execute("rm -rf /")
+    out = agent.execute("echo ok-agent", cwd=sub)
+    assert out.return_code == 0
+    assert out.policy_decision == "allowed"
+    assert out.cwd == str(sub.resolve())

@@ -30,7 +30,10 @@ OVERRIDE_TOKEN = "AUTORIZZO OVERRIDE"
 class OverrideRequired(PermissionError):
     def __init__(self, result: PolicyResult) -> None:
         self.result = result
-        super().__init__(f"Command blocked by policy: {result.reason}")
+        super().__init__(
+            f"Command requires OTP override ({result.reason}). "
+            f"Issue challenge and reply: AUTORIZZO OVERRIDE <OTP>: {result.command}"
+        )
 
 
 class CommandBlocked(PermissionError):
@@ -47,6 +50,10 @@ class CommandResult:
     return_code: int
     stdout: str
     stderr: str
+    duration_ms: float = 0.0
+    cwd: str = ""
+    truncated: bool = False
+    policy_decision: str = "allowed"
 
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
@@ -136,18 +143,37 @@ class TerminalAgent:
             return (sys.executable, "-c", script, *argv[1:])
         return argv
 
-    def _run(self, result: PolicyResult) -> CommandResult:
+    def _run(
+        self,
+        result: PolicyResult,
+        *,
+        cwd: str | Path | None = None,
+        policy_decision: str = "allowed",
+    ) -> CommandResult:
+        from core.guardrails import resolve_safe_path
+
+        resolved_cwd: Path | None = None
+        if cwd is not None:
+            resolved_cwd = resolve_safe_path(cwd)
+            if not resolved_cwd.is_dir():
+                raise TerminalExecutionError(f"Invalid working directory: {resolved_cwd}")
+        t0 = time.perf_counter()
+        run_kwargs: dict = {
+            "shell": False,
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": self.timeout_seconds,
+            "check": False,
+        }
+        if resolved_cwd is not None:
+            run_kwargs["cwd"] = str(resolved_cwd)
         try:
             with trusted_internal_subprocess():
                 completed = self.runner(
                     self._argv_for_execution(result.argv),
-                    shell=False,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=self.timeout_seconds,
-                    check=False,
+                    **run_kwargs,
                 )
         except subprocess.TimeoutExpired:
             raise TerminalExecutionError(
@@ -161,20 +187,32 @@ class TerminalAgent:
             raise TerminalExecutionError(
                 f"Command execution failed ({type(exc).__name__})."
             ) from None
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        max_bytes = int(getattr(self.guard.policy, "max_output_bytes", 8000) or 8000)
+        raw_out = completed.stdout or ""
+        raw_err = completed.stderr or ""
+        truncated = (
+            len(raw_out.encode("utf-8", errors="replace")) > max_bytes
+            or len(raw_err.encode("utf-8", errors="replace")) > max_bytes
+        )
         return CommandResult(
             command=result.command,
             return_code=completed.returncode,
-            stdout=completed.stdout or "",
-            stderr=completed.stderr or "",
+            stdout=raw_out,
+            stderr=raw_err,
+            duration_ms=duration_ms,
+            cwd=str(resolved_cwd) if resolved_cwd is not None else "",
+            truncated=truncated,
+            policy_decision=policy_decision,
         )
 
-    def execute(self, command: str) -> CommandResult:
+    def execute(self, command: str, *, cwd: str | Path | None = None) -> CommandResult:
         result = self.guard.inspect(command)
         if result.requires_override:
             raise OverrideRequired(result)
         if result.blocked or not result.allowed:
-            raise CommandBlocked(result.reason)
-        return self._run(result)
+            raise CommandBlocked(f"Hard-blocked by policy (no override): {result.reason}")
+        return self._run(result, cwd=cwd, policy_decision="allowed")
 
     def execute_visible(self, command: str) -> int:
         """Launch one allowlisted command in a new visible Windows console."""

@@ -1,3 +1,4 @@
+import ast
 import json
 import os
 import re
@@ -417,11 +418,93 @@ def _run_project(
     *,
     confirm_run: bool = False,
 ) -> str:
+    res = run_project_structured(
+        run_command, project_dir, timeout=timeout, confirm_run=confirm_run,
+    )
+    if res["runner"] == "blocked":
+        return res["error"]
+    if res.get("error") == "timeout":
+        return f"Timed out after {timeout}s — long-running app (server/GUI) is likely working."
+    if res.get("error"):
+        return res["error"]
+    parts = []
+    if res["stdout"].strip():
+        parts.append(f"STDOUT:\n{res['stdout'].strip()}")
+    if res["stderr"].strip():
+        parts.append(f"STDERR:\n{res['stderr'].strip()}")
+    return "\n\n".join(parts) if parts else "Ran with no output."
+
+
+def check_python_syntax(
+    project_dir: Path,
+    files: list[str] | None = None,
+) -> dict:
+    """Validate Python syntax via ast.parse across project files safely."""
+    base = Path(project_dir).resolve(strict=False)
+    if files is None:
+        rel_files = [
+            str(p.relative_to(base)).replace("\\", "/")
+            for p in sorted(base.rglob("*.py"))
+            if ".venv" not in p.parts and "__pycache__" not in p.parts and ".git" not in p.parts
+        ]
+    else:
+        rel_files = list(files)
+
+    errors: list[dict] = []
+    for rel in rel_files:
+        if not rel.endswith(".py"):
+            continue
+        target = _resolve_project_file(base, rel)
+        if not target.is_file():
+            continue
+        try:
+            source = target.read_text(encoding="utf-8", errors="replace")
+            ast.parse(source, filename=rel)
+        except SyntaxError as exc:
+            errors.append({
+                "file": rel,
+                "line": int(exc.lineno or 1),
+                "message": str(exc.msg or exc),
+            })
+    return {"syntax_ok": len(errors) == 0, "errors": errors}
+
+
+def summarize_traceback(output: str) -> str:
+    """Extract exception type/message and last traceback frame cleanly."""
+    if not output or not output.strip():
+        return ""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    frames = re.findall(r'File ["\']([^"\']+)["\'],\s+line\s+(\d+)', output)
+    last_frame = f"{Path(frames[-1][0]).name}:{frames[-1][1]}" if frames else ""
+    exc_line = ""
+    for line in reversed(lines):
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Warning)\b", line):
+            exc_line = line
+            break
+    if not exc_line:
+        exc_line = lines[-1]
+    summary = f"{exc_line} @ {last_frame}" if last_frame else exc_line
+    return summary[:400]
+
+
+def run_project_structured(
+    run_command: str,
+    project_dir: Path,
+    timeout: int = 30,
+    *,
+    confirm_run: bool = False,
+) -> dict:
+    """Run project in Docker sandbox or confirmed isolated project venv."""
     print(f"[DevAgent] 🚀 Running: {run_command}")
+    base = Path(project_dir).resolve(strict=False)
     try:
         parts = shlex.split(run_command, posix=(os.name != "nt"))
         if not parts:
-            return "Invalid empty run command."
+            return {
+                "ok": False, "exit_code": None, "stdout": "", "stderr": "",
+                "traceback_summary": "", "runner": "error", "project_dir": str(base),
+                "error": "Invalid empty run command.",
+            }
 
         image = os.environ.get("JARVIS_DEV_AGENT_DOCKER_IMAGE", "jarvis-sandbox:latest").strip()
         if (
@@ -430,22 +513,41 @@ def _run_project(
             and parts[1].endswith(".py")
             and _docker_sandbox_available(image)
         ):
-            entry = _resolve_project_file(project_dir, parts[1])
+            entry = _resolve_project_file(base, parts[1])
             if entry.is_file():
                 sandboxed_out = _run_in_docker_sandbox(entry, image, timeout)
                 if sandboxed_out is not None:
-                    return sandboxed_out
+                    tb = summarize_traceback(sandboxed_out)
+                    return {
+                        "ok": not bool(tb) and "Timed out after" not in sandboxed_out,
+                        "exit_code": 0 if not tb else 1,
+                        "stdout": sandboxed_out,
+                        "stderr": "",
+                        "traceback_summary": tb,
+                        "runner": "docker",
+                        "project_dir": str(base),
+                        "error": "",
+                    }
 
         if not confirm_run:
-            return (
-                "Execution blocked: running LLM-generated code on the host requires "
-                "explicit user confirmation (confirmed=True) or an isolated Docker sandbox."
-            )
+            return {
+                "ok": False,
+                "exit_code": None,
+                "stdout": "",
+                "stderr": "",
+                "traceback_summary": "",
+                "runner": "blocked",
+                "project_dir": str(base),
+                "error": (
+                    "Execution blocked: running LLM-generated code on the host requires "
+                    "explicit user confirmation (confirmed=True) or an isolated Docker sandbox."
+                ),
+            }
 
         from core.guardrails import trusted_internal_subprocess
 
         if parts[0].lower() in {"python", "python3"}:
-            venv_dir = Path(project_dir).resolve(strict=False) / ".venv"
+            venv_dir = base / ".venv"
             venv_py = venv_dir / ("Scripts" if os.name == "nt" else "bin") / ("python.exe" if os.name == "nt" else "python")
             parts[0] = str(venv_py) if venv_py.exists() else _get_python_exe()
 
@@ -456,26 +558,122 @@ def _run_project(
                 encoding="utf-8", errors="replace",
                 timeout=timeout,
                 shell=False,
-                cwd=str(project_dir)
+                cwd=str(base),
             )
 
         stdout = result.stdout.strip()
         stderr = result.stderr.strip()
-
-        combined_parts = []
-        if stdout:
-            combined_parts.append(f"STDOUT:\n{stdout}")
-        if stderr:
-            combined_parts.append(f"STDERR:\n{stderr}")
-
-        return "\n\n".join(combined_parts) if combined_parts else "Ran with no output."
-
+        tb = summarize_traceback(stderr or stdout) if result.returncode != 0 else ""
+        return {
+            "ok": result.returncode == 0,
+            "exit_code": int(result.returncode),
+            "stdout": stdout,
+            "stderr": stderr,
+            "traceback_summary": tb,
+            "runner": "venv",
+            "project_dir": str(base),
+            "error": "",
+        }
     except subprocess.TimeoutExpired:
-        return f"Timed out after {timeout}s — long-running app (server/GUI) is likely working."
-    except FileNotFoundError as e:
-        return f"Command not found: {e}"
-    except Exception as e:
-        return f"Run error: {e}"
+        return {
+            "ok": False, "exit_code": None, "stdout": "", "stderr": "",
+            "traceback_summary": f"TimeoutExpired after {timeout}s",
+            "runner": "venv", "project_dir": str(base), "error": "timeout",
+        }
+    except FileNotFoundError as exc:
+        return {
+            "ok": False, "exit_code": None, "stdout": "", "stderr": "",
+            "traceback_summary": str(exc),
+            "runner": "error", "project_dir": str(base), "error": f"Command not found: {exc}",
+        }
+    except Exception as exc:
+        return {
+            "ok": False, "exit_code": None, "stdout": "", "stderr": "",
+            "traceback_summary": str(exc),
+            "runner": "error", "project_dir": str(base), "error": f"Run error: {exc}",
+        }
+
+
+def verify_and_fix_python_project(
+    project_dir: Path,
+    files: list[str],
+    run_command: str,
+    *,
+    fix_callback=None,
+    max_attempts: int = 3,
+    timeout: int = 30,
+    confirm_run: bool = False,
+) -> dict:
+    """Run AST syntax check + isolated execution with bounded auto-fix retries."""
+    base = Path(project_dir).resolve(strict=False)
+    written = []
+    for rel in files:
+        target = _resolve_project_file(base, rel)
+        if target.exists():
+            written.append(rel)
+
+    attempts = 0
+    last_syntax = {"syntax_ok": True, "errors": []}
+    last_run: dict = {
+        "ok": False, "exit_code": None, "stdout": "", "stderr": "",
+        "traceback_summary": "", "runner": "none", "error": "",
+    }
+    max_runs = max(1, int(max_attempts))
+    for attempt in range(1, max_runs + 1):
+        attempts = attempt
+        last_syntax = check_python_syntax(base, files)
+        if not last_syntax["syntax_ok"]:
+            summary = "; ".join(
+                f"{e['file']}:{e['line']} {e['message']}" for e in last_syntax["errors"]
+            )
+            last_run = {
+                "ok": False,
+                "exit_code": 2,
+                "stdout": "",
+                "stderr": summary,
+                "traceback_summary": summary,
+                "runner": "ast_check",
+                "project_dir": str(base),
+                "error": "syntax_error",
+            }
+            if fix_callback is not None and attempt < max_runs:
+                fix_callback(
+                    attempt=attempt,
+                    stage="syntax",
+                    errors=last_syntax["errors"],
+                    traceback_summary=summary,
+                )
+                continue
+            break
+
+        last_run = run_project_structured(
+            run_command, base, timeout=timeout, confirm_run=confirm_run,
+        )
+        if last_run["ok"]:
+            break
+        if fix_callback is not None and attempt < max_runs and last_run.get("runner") != "blocked":
+            fix_callback(
+                attempt=attempt,
+                stage="runtime",
+                errors=[],
+                traceback_summary=last_run.get("traceback_summary") or last_run.get("stderr", ""),
+            )
+            continue
+        break
+
+    return {
+        "ok": bool(last_run.get("ok")),
+        "files_written": written,
+        "syntax_ok": bool(last_syntax["syntax_ok"]),
+        "syntax_errors": list(last_syntax["errors"]),
+        "exit_code": last_run.get("exit_code"),
+        "stdout": last_run.get("stdout", ""),
+        "stderr": last_run.get("stderr", ""),
+        "traceback_summary": last_run.get("traceback_summary", ""),
+        "error": last_run.get("error", ""),
+        "attempts": attempts,
+        "project_dir": str(base),
+    }
 
 def _try_auto_install(
     error_output: str, project_dir: Path, *, confirm_install: bool = False
@@ -685,20 +883,28 @@ def _build_project(
     auto_installs = 0  
 
     for attempt in range(1, MAX_FIX_ATTEMPTS + 1):
-        log(f"Running project (attempt {attempt}/{MAX_FIX_ATTEMPTS})...")
-        last_output = _run_project(
-            run_command, project_dir, timeout, confirm_run=confirm_install,
-        )
-        log(f"Output preview: {last_output[:150]}")
-
-        if not _has_error(last_output, run_command):
-            msg = (
-                f"Project '{proj_name}' is working, sir. "
-                f"Built in {attempt} attempt{'s' if attempt > 1 else ''}. "
-                f"Saved to: {project_dir}"
+        syntax = check_python_syntax(project_dir, list(file_codes.keys()))
+        if not syntax["syntax_ok"]:
+            last_output = "\n".join(
+                f"File \"{e['file']}\", line {e['line']}\nSyntaxError: {e['message']}"
+                for e in syntax["errors"]
             )
-            if speak: speak(msg)
-            return f"{msg}\n\nOutput:\n{last_output}"
+            log("Syntax check failed before execution; repairing...")
+        else:
+            log(f"Running project (attempt {attempt}/{MAX_FIX_ATTEMPTS})...")
+            last_output = _run_project(
+                run_command, project_dir, timeout, confirm_run=confirm_install,
+            )
+            log(f"Output preview: {last_output[:150]}")
+
+            if not _has_error(last_output, run_command):
+                msg = (
+                    f"Project '{proj_name}' is working, sir. "
+                    f"Built in {attempt} attempt{'s' if attempt > 1 else ''}. "
+                    f"Saved to: {project_dir}"
+                )
+                if speak: speak(msg)
+                return f"{msg}\n\nOutput:\n{last_output}"
 
         if attempt == MAX_FIX_ATTEMPTS:
             break

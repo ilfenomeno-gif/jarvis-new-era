@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,31 @@ from core.terminal_guard import TerminalGuard, load_policy
 
 _active_lock = threading.Lock()
 _active_processes: dict[str, subprocess.Popen] = {}
+_session_cwd_lock = threading.Lock()
+_session_cwd: Path | None = None
 _BASE_DIR = Path(__file__).resolve().parents[1]
+
+
+def set_session_cwd(path: str | Path | None) -> Path:
+    """Set or reset the validated session working directory."""
+    global _session_cwd
+    if path is None:
+        with _session_cwd_lock:
+            _session_cwd = None
+        return Path.cwd()
+    safe_dir = resolve_safe_path(path)
+    if not safe_dir.is_dir():
+        raise NotADirectoryError(f"cwd is not an existing directory: {safe_dir}")
+    with _session_cwd_lock:
+        _session_cwd = safe_dir
+    return safe_dir
+
+
+def get_session_cwd() -> Path:
+    with _session_cwd_lock:
+        if _session_cwd is not None:
+            return _session_cwd
+    return Path.cwd()
 
 
 def _policy_options() -> tuple[dict, list[str], list[str]]:
@@ -123,24 +148,54 @@ def _run_confirmed(
     timeout: float,
     max_output_bytes: int,
 ) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    safe_command = redact_sensitive(command)
+    cwd_text = str(cwd or get_session_cwd())
+
+    def _elapsed_ms() -> float:
+        return round((time.perf_counter() - t0) * 1000.0, 2)
+
     result = guard.inspect(command)
     if result.blocked and not result.requires_override or not result.argv:
         message = result.reason or "Command is blocked by terminal policy."
-        _emit("blocked", command=command, reason=message, cwd=cwd or os.getcwd())
+        _emit("blocked", command=safe_command, reason=message, cwd=cwd_text)
         _audit(command, "blocked", message)
-        return {"ok": False, "error": "blocked", "reason": message}
+        return {
+            "ok": False,
+            "error": "blocked",
+            "reason": message,
+            "command": safe_command,
+            "cwd": cwd_text,
+            "exit_code": None,
+            "duration_ms": _elapsed_ms(),
+            "stdout": "",
+            "stderr": "",
+            "truncated": False,
+            "policy_decision": "blocked",
+        }
     try:
-        working_directory = resolve_safe_path(cwd) if cwd else Path.cwd()
+        working_directory = resolve_safe_path(cwd) if cwd else get_session_cwd()
         if not working_directory.is_dir():
             raise NotADirectoryError("cwd must be an existing directory.")
     except (OSError, TypeError, ValueError, PermissionError) as exc:
         message = f"Invalid working directory: {exc}"
-        _emit("error", command=command, reason=message, cwd=cwd or os.getcwd())
+        _emit("error", command=safe_command, reason=message, cwd=cwd_text)
         _audit(command, "failed", message)
-        return {"ok": False, "error": "invalid_cwd", "reason": message}
+        return {
+            "ok": False,
+            "error": "invalid_cwd",
+            "reason": message,
+            "command": safe_command,
+            "cwd": cwd_text,
+            "exit_code": None,
+            "duration_ms": _elapsed_ms(),
+            "stdout": "",
+            "stderr": "",
+            "truncated": False,
+            "policy_decision": "error",
+        }
 
     execution_id = uuid.uuid4().hex
-    safe_command = redact_sensitive(command)
     _emit("start", command=safe_command, cwd=str(working_directory), status="running")
     _audit(command, "started")
     from core.guardrails import trusted_internal_subprocess
@@ -196,6 +251,12 @@ def _run_confirmed(
             t_err.join(timeout=2.0)
             output = _truncate_bytes(out_box["data"], max_output_bytes)
             error = _truncate_bytes(err_box["data"], max_output_bytes)
+            truncated = bool(
+                out_box.get("overflow")
+                or err_box.get("overflow")
+                or output != out_box["data"]
+                or error != err_box["data"]
+            )
             reason = f"Command exceeded the {timeout:g}-second timeout."
             _emit(
                 "timeout",
@@ -207,9 +268,28 @@ def _run_confirmed(
                 returncode=process.returncode,
             )
             _audit(command, "timeout", reason)
-            return {"ok": False, "error": "timeout", "stdout": output, "stderr": error, "returncode": process.returncode}
+            return {
+                "ok": False,
+                "error": "timeout",
+                "reason": reason,
+                "command": safe_command,
+                "cwd": str(working_directory),
+                "stdout": output,
+                "stderr": error,
+                "returncode": process.returncode,
+                "exit_code": process.returncode,
+                "duration_ms": _elapsed_ms(),
+                "truncated": truncated,
+                "policy_decision": "allowed",
+            }
         output = _truncate_bytes(stdout or "", max_output_bytes)
         error = _truncate_bytes(stderr or "", max_output_bytes)
+        truncated = bool(
+            out_box.get("overflow")
+            or err_box.get("overflow")
+            or output != (stdout or "")
+            or error != (stderr or "")
+        )
         _emit(
             "output",
             command=safe_command,
@@ -222,16 +302,33 @@ def _run_confirmed(
         _audit(command, "completed" if process.returncode == 0 else "failed", error)
         return {
             "ok": process.returncode == 0,
+            "command": safe_command,
             "stdout": output,
             "stderr": error,
             "returncode": process.returncode,
+            "exit_code": process.returncode,
             "cwd": str(working_directory),
+            "duration_ms": _elapsed_ms(),
+            "truncated": truncated,
+            "policy_decision": "allowed",
         }
     except OSError as exc:
         reason = f"Command could not be started ({type(exc).__name__}): {exc}"
         _emit("error", command=safe_command, cwd=str(working_directory), reason=reason)
         _audit(command, "failed", reason)
-        return {"ok": False, "error": "execution_error", "reason": reason}
+        return {
+            "ok": False,
+            "error": "execution_error",
+            "reason": reason,
+            "command": safe_command,
+            "cwd": str(working_directory),
+            "exit_code": None,
+            "duration_ms": _elapsed_ms(),
+            "stdout": "",
+            "stderr": "",
+            "truncated": False,
+            "policy_decision": "error",
+        }
     finally:
         with _active_lock:
             _active_processes.pop(execution_id, None)
@@ -245,10 +342,11 @@ def run(
     command: str | None = None,
     cwd: str | None = None,
     force: bool = False,
+    timeout: float | None = None,
     **_context: Any,
 ) -> dict[str, Any]:
     if parameters is not None and not isinstance(parameters, (dict, str)):
-        return {"ok": False, "error": "invalid_parameters"}
+        return {"ok": False, "error": "invalid_parameters", "policy_decision": "error"}
     if isinstance(parameters, str):
         command = parameters
         values: dict[str, Any] = {}
@@ -257,28 +355,79 @@ def run(
     command = command if command is not None else values.get("command")
     cwd = cwd if cwd is not None else values.get("cwd")
     force = force or values.get("force", False)
+    if timeout is None:
+        timeout = values.get("timeout")
+    cwd_display = str(cwd or get_session_cwd())
     if not isinstance(command, str) or not command.strip():
-        return {"ok": False, "error": "invalid_command", "reason": "command must be non-empty text."}
+        return {
+            "ok": False,
+            "error": "invalid_command",
+            "reason": "command must be non-empty text.",
+            "command": "",
+            "cwd": cwd_display,
+            "exit_code": None,
+            "duration_ms": 0.0,
+            "stdout": "",
+            "stderr": "",
+            "truncated": False,
+            "policy_decision": "error",
+        }
+    safe_cmd = redact_sensitive(command)
     if force is True:
-        _emit("blocked", command=command, reason="force cannot bypass user confirmation.")
-        return {"ok": False, "error": "blocked", "reason": "force cannot bypass user confirmation."}
+        reason = "force cannot bypass user confirmation."
+        _emit("blocked", command=safe_cmd, reason=reason)
+        return {
+            "ok": False, "error": "blocked", "reason": reason, "command": safe_cmd,
+            "cwd": cwd_display, "exit_code": None, "duration_ms": 0.0,
+            "stdout": "", "stderr": "", "truncated": False, "policy_decision": "blocked",
+        }
     if force is not False and force is not None:
-        return {"ok": False, "error": "invalid_force", "reason": "force must be a boolean."}
+        return {
+            "ok": False, "error": "invalid_force", "reason": "force must be a boolean.",
+            "command": safe_cmd, "cwd": cwd_display, "exit_code": None,
+            "duration_ms": 0.0, "stdout": "", "stderr": "", "truncated": False,
+            "policy_decision": "error",
+        }
     if cwd is not None and not isinstance(cwd, str):
-        return {"ok": False, "error": "invalid_cwd", "reason": "cwd must be text or null."}
+        return {
+            "ok": False, "error": "invalid_cwd", "reason": "cwd must be text or null.",
+            "command": safe_cmd, "cwd": cwd_display, "exit_code": None,
+            "duration_ms": 0.0, "stdout": "", "stderr": "", "truncated": False,
+            "policy_decision": "error",
+        }
 
     options, required, denied = _policy_options()
+    eff_timeout = float(options["timeout_seconds"])
+    if timeout is not None:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < float(timeout) <= 120:
+            return {
+                "ok": False, "error": "invalid_timeout",
+                "reason": "timeout must be > 0 and <= 120 seconds.",
+                "command": safe_cmd, "cwd": cwd_display, "exit_code": None,
+                "duration_ms": 0.0, "stdout": "", "stderr": "", "truncated": False,
+                "policy_decision": "error",
+            }
+        eff_timeout = float(timeout)
+
     guard = terminal_agent.guard if terminal_agent is not None else TerminalGuard()
     decision = guard.inspect(command)
     if _matches_deny(command, denied):
-        reason = "Command matches the terminal deny-list."
-        _emit("blocked", command=command, reason=reason, cwd=cwd or os.getcwd())
+        reason = "Command matches the terminal deny-list (cannot be overridden)."
+        _emit("blocked", command=safe_cmd, reason=reason, cwd=cwd_display)
         _audit(command, "blocked", reason)
-        return {"ok": False, "error": "blocked", "reason": reason}
+        return {
+            "ok": False, "error": "blocked", "reason": reason, "command": safe_cmd,
+            "cwd": cwd_display, "exit_code": None, "duration_ms": 0.0,
+            "stdout": "", "stderr": "", "truncated": False, "policy_decision": "blocked",
+        }
     if decision.blocked and not decision.requires_override:
-        _emit("blocked", command=command, reason=decision.reason, cwd=cwd or os.getcwd())
+        _emit("blocked", command=safe_cmd, reason=decision.reason, cwd=cwd_display)
         _audit(command, "blocked", decision.reason)
-        return {"ok": False, "error": "blocked", "reason": decision.reason}
+        return {
+            "ok": False, "error": "blocked", "reason": decision.reason, "command": safe_cmd,
+            "cwd": cwd_display, "exit_code": None, "duration_ms": 0.0,
+            "stdout": "", "stderr": "", "truncated": False, "policy_decision": "blocked",
+        }
 
     if decision.requires_override or _requires_confirmation(command, required):
         from core import confirm
@@ -286,9 +435,14 @@ def run(
         active_confirmation = confirm.pending_title()
         if active_confirmation:
             reason = f"Another confirmation is already pending: {active_confirmation}"
-            _emit("blocked", command=command, reason=reason, cwd=cwd or os.getcwd())
+            _emit("blocked", command=safe_cmd, reason=reason, cwd=cwd_display)
             _audit(command, "blocked", reason)
-            return {"ok": False, "error": "confirmation_pending", "reason": reason}
+            return {
+                "ok": False, "error": "confirmation_pending", "reason": reason,
+                "command": safe_cmd, "cwd": cwd_display, "exit_code": None,
+                "duration_ms": 0.0, "stdout": "", "stderr": "", "truncated": False,
+                "policy_decision": "override_required",
+            }
 
         key = f"terminal-exec-{uuid.uuid4().hex}"
         message = confirm.request(
@@ -299,26 +453,37 @@ def run(
                 command,
                 cwd,
                 guard,
-                options["timeout_seconds"],
+                eff_timeout,
                 options["max_output_bytes"],
             ).get("stdout", ""),
             on_cancel=lambda: _emit(
                 "cancelled",
-                command=redact_sensitive(command),
-                cwd=cwd or os.getcwd(),
+                command=safe_cmd,
+                cwd=cwd_display,
             ),
         )
         if "[CONFIRMATION_PENDING]" not in message:
-            _emit("blocked", command=command, reason=message, cwd=cwd or os.getcwd())
+            _emit("blocked", command=safe_cmd, reason=message, cwd=cwd_display)
             _audit(command, "blocked", message)
-            return {"ok": False, "error": "confirmation_unavailable", "reason": message}
-        return {"ok": False, "pending": True, "confirm_key": key}
+            return {
+                "ok": False, "error": "confirmation_unavailable", "reason": message,
+                "command": safe_cmd, "cwd": cwd_display, "exit_code": None,
+                "duration_ms": 0.0, "stdout": "", "stderr": "", "truncated": False,
+                "policy_decision": "override_required",
+            }
+        return {
+            "ok": False, "pending": True, "confirm_key": key,
+            "reason": "Confirmation required by terminal policy before execution.",
+            "command": safe_cmd, "cwd": cwd_display, "exit_code": None,
+            "duration_ms": 0.0, "stdout": "", "stderr": "", "truncated": False,
+            "policy_decision": "override_required",
+        }
 
     return _run_confirmed(
         command,
         cwd,
         guard,
-        options["timeout_seconds"],
+        eff_timeout,
         options["max_output_bytes"],
     )
 

@@ -1,6 +1,7 @@
 """Generate Python locally; use Docker or a restricted numeric interpreter."""
 from __future__ import annotations
 
+import ast
 import logging
 import re
 import subprocess
@@ -26,6 +27,29 @@ OVERLOADED_MESSAGE = "Signore, il servizio AI è momentaneamente sovraccarico. R
 
 class CoderServiceOverloaded(RuntimeError):
     pass
+
+
+def check_syntax(code: str) -> tuple[bool, str]:
+    """Validate Python source syntax without executing it."""
+    try:
+        ast.parse(code)
+        return True, ""
+    except SyntaxError as exc:
+        return False, f"SyntaxError (line {exc.lineno or 1}): {exc.msg}"
+
+
+def summarize_traceback(output: str) -> str:
+    """Return concise exception + last file:line summary from stderr/stdout."""
+    lines = [line.strip() for line in (output or "").splitlines() if line.strip()]
+    if not lines:
+        return ""
+    frames = re.findall(r'File ["\']([^"\']+)["\'],\s+line\s+(\d+)', output)
+    loc = f"{Path(frames[-1][0]).name}:{frames[-1][1]}" if frames else ""
+    exc_line = next(
+        (line for line in reversed(lines) if re.match(r"^[A-Za-z_]\w*(?:Error|Exception)\b", line)),
+        lines[-1],
+    )
+    return (f"{exc_line} @ {loc}" if loc else exc_line)[:400]
 
 
 def _is_overloaded(exc: Exception) -> bool:
