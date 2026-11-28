@@ -14,6 +14,7 @@ import webbrowser
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from playwright.async_api import (
     async_playwright,
@@ -35,10 +36,26 @@ def _normalize_url(url: str) -> str:
         return "about:blank"
     if "://" in url:
         return url
+    # Reject scheme-like prefixes such as javascript:, data:, file:, vbscript:
+    head = url.split(":", 1)[0].lower()
+    if ":" in url and head.isalpha():
+        return url
     # No dot at all → assume .com  (e.g. "instagram" → "instagram.com")
     if "." not in url:
         url = url + ".com"
     return "https://" + url
+
+
+def _validate_navigation_url(url: str) -> str:
+    """Normalize and enforce http:// or https:// navigation URLs only."""
+    normalized = _normalize_url(url)
+    parsed = urlsplit(normalized)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(
+            f"Blocked unsafe URL scheme ({scheme or 'missing'}): only http/https are allowed."
+        )
+    return normalized
 
 
 def _user_agent() -> str:
@@ -371,16 +388,12 @@ _WIN_EXE_HINTS: dict[str, str] = {"chrome": "chrome", "edge": "msedge"}
 
 
 def _open_native(url: str, browser_name: Optional[str]) -> str:
-    """
-    Kullanıcının GERÇEK tarayıcısını normal şekilde açar — kendi profili,
-    giriş yapılmış hesapları ve eklentileriyle. Otomasyon bağlanmaz, bu yüzden
-    about:blank sekmesi veya boş profil ASLA görünmez.
-    url boş ise tarayıcı URL'siz başlatılır (kendi açılış sayfası /
-    oturum geri yükleme ile) — tıpkı kullanıcının kendisi açmış gibi.
-    Windows / macOS / Linux üçünde de çalışır.
-    """
-    url = _normalize_url(url) if url and url.strip() else ""
-    if url == "about:blank":
+    if url and url.strip():
+        try:
+            url = _validate_navigation_url(url)
+        except ValueError as exc:
+            return f"Blocked unsafe URL: {exc}"
+    else:
         url = ""
 
     name = None
@@ -710,8 +723,10 @@ class _BrowserSession:
         return self._page
 
     async def go_to(self, url: str) -> str:
-
-        url      = _normalize_url(url)
+        try:
+            url = _validate_navigation_url(url)
+        except ValueError as exc:
+            return f"Blocked unsafe URL: {exc}"
         page     = await self._get_page()
         prev_url = page.url
 
@@ -871,7 +886,231 @@ class _BrowserSession:
                 continue
         return f"Could not find input: '{description}'"
 
+    @staticmethod
+    async def _page_title(page: Page) -> str:
+        try:
+            title = page.title()
+            if asyncio.iscoroutine(title):
+                return str(await title)
+            return str(title or "")
+        except Exception:
+            return ""
+
+    async def _action_result(
+        self,
+        ok: bool,
+        page: Page | None,
+        *,
+        matched_selector: str = "",
+        error: str = "",
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "ok": bool(ok),
+            "url_after": str(getattr(page, "url", "") or "") if page else "",
+            "title_after": await self._page_title(page) if page else "",
+            "matched_selector": matched_selector,
+            "error": error,
+        }
+        if extra:
+            payload.update(extra)
+        return payload
+
+    async def _resolve_locator(
+        self,
+        page: Page,
+        *,
+        selector: str | None = None,
+        text: str | None = None,
+        role: str | None = None,
+        label: str | None = None,
+        placeholder: str | None = None,
+        timeout_ms: int = 8_000,
+    ) -> tuple[Any | None, str]:
+        """Try semantic locators first, then CSS/XPath, waiting for visible state."""
+        attempts: list[tuple[str, Any]] = []
+        if role and text:
+            attempts.append((f"role={role}[name={text!r}]", page.get_by_role(role, name=text)))
+        if label:
+            attempts.append((f"label={label!r}", page.get_by_label(label, exact=False)))
+        if placeholder:
+            attempts.append(
+                (f"placeholder={placeholder!r}", page.get_by_placeholder(placeholder, exact=False))
+            )
+        if text and not role:
+            for r in ("button", "link", "menuitem", "tab"):
+                attempts.append((f"role={r}[name={text!r}]", page.get_by_role(r, name=text)))
+            attempts.append((f"text={text!r}", page.get_by_text(text, exact=False)))
+        if selector:
+            attempts.append((f"selector={selector}", page.locator(selector)))
+
+        per_try = max(300, int(timeout_ms // max(1, len(attempts))))
+        for desc, raw_loc in attempts:
+            try:
+                loc = raw_loc.first
+                if hasattr(loc, "count") and await loc.count() == 0:
+                    continue
+                if hasattr(loc, "wait_for"):
+                    await loc.wait_for(state="visible", timeout=per_try)
+                return loc, desc
+            except Exception:
+                continue
+        return None, ""
+
+    async def click_structured(
+        self,
+        selector: str | None = None,
+        text: str | None = None,
+        *,
+        role: str | None = None,
+        label: str | None = None,
+        timeout_ms: int = 8_000,
+    ) -> dict[str, Any]:
+        page = await self._get_page()
+        try:
+            loc, matched = await self._resolve_locator(
+                page, selector=selector, text=text, role=role, label=label, timeout_ms=timeout_ms,
+            )
+            if loc is None:
+                return await self._action_result(
+                    False, page, error="Element not found or not visible before timeout.",
+                )
+            if hasattr(loc, "scroll_into_view_if_needed"):
+                await loc.scroll_into_view_if_needed()
+            await loc.click(timeout=timeout_ms)
+            return await self._action_result(True, page, matched_selector=matched)
+        except Exception as exc:
+            return await self._action_result(False, page, error=f"Click error: {exc}")
+
+    async def scroll_structured(
+        self,
+        direction: str = "down",
+        amount: int = 500,
+        *,
+        mode: str = "pixels",
+        target: str | None = None,
+        timeout_ms: int = 8_000,
+    ) -> dict[str, Any]:
+        page = await self._get_page()
+        dir_norm = direction.lower().strip()
+        sign = -1 if dir_norm in {"up", "left"} else 1
+        try:
+            if mode == "element" or target:
+                loc, matched = await self._resolve_locator(
+                    page, selector=target, text=target, timeout_ms=timeout_ms,
+                )
+                if loc is None:
+                    return await self._action_result(
+                        False, page, error=f"Scroll target not found: {target}",
+                    )
+                await loc.scroll_into_view_if_needed()
+                return await self._action_result(True, page, matched_selector=matched)
+            if mode == "page":
+                delta = sign * int(await page.evaluate("() => Math.max(window.innerHeight * 0.85, 300)"))
+            else:
+                delta = sign * abs(int(amount))
+            await page.mouse.wheel(0, delta)
+            return await self._action_result(
+                True, page, matched_selector=f"viewport:{mode}:{delta}",
+            )
+        except Exception as exc:
+            return await self._action_result(False, page, error=f"Scroll error: {exc}")
+
+    async def fill_form_structured(
+        self,
+        fields: dict,
+        *,
+        verify: bool = True,
+        timeout_ms: int = 8_000,
+    ) -> dict[str, Any]:
+        page = await self._get_page()
+        filled: list[str] = []
+        failed: dict[str, str] = {}
+        matched_list: list[str] = []
+        for field_key, raw_val in (fields or {}).items():
+            target_val = str(raw_val)
+            loc, matched = await self._resolve_locator(
+                page,
+                selector=field_key if any(c in field_key for c in "#.[>=") else None,
+                label=field_key,
+                placeholder=field_key,
+                timeout_ms=timeout_ms,
+            )
+            if loc is None:
+                loc, matched = await self._resolve_locator(
+                    page, selector=field_key, timeout_ms=timeout_ms,
+                )
+            if loc is None:
+                failed[field_key] = "field not found"
+                continue
+            try:
+                if hasattr(loc, "scroll_into_view_if_needed"):
+                    await loc.scroll_into_view_if_needed()
+                if hasattr(loc, "fill"):
+                    await loc.fill(target_val)
+                else:
+                    await loc.clear()
+                    await loc.type(target_val, delay=30)
+                if verify and hasattr(loc, "input_value"):
+                    actual = await loc.input_value()
+                    if actual != target_val:
+                        failed[field_key] = f"value mismatch: got {actual!r}"
+                        continue
+                filled.append(field_key)
+                matched_list.append(matched)
+            except Exception as exc:
+                failed[field_key] = str(exc)
+        return await self._action_result(
+            ok=len(filled) > 0 and not failed,
+            page=page,
+            matched_selector=", ".join(matched_list),
+            error="" if not failed else f"Failed fields: {', '.join(failed)}",
+            extra={"filled": filled, "failed": failed},
+        )
+
+    async def extract_dom(self, max_bytes: int = 16_000) -> dict[str, Any]:
+        page = await self._get_page()
+        cap = max(512, min(int(max_bytes), 64_000))
+        try:
+            raw = await page.evaluate(
+                """() => ({
+                    url: location.href,
+                    title: document.title || '',
+                    text_excerpt: (document.body ? document.body.innerText : '').slice(0, 4000),
+                    links: Array.from(document.querySelectorAll('a[href]')).slice(0, 30).map(a => ({
+                        text: (a.innerText || a.getAttribute('aria-label') || '').trim().slice(0, 80),
+                        href: a.href
+                    })),
+                    buttons: Array.from(document.querySelectorAll('button,input[type=submit],[role=button]')).slice(0, 25).map(b => (
+                        b.innerText || b.value || b.getAttribute('aria-label') || ''
+                    ).trim().slice(0, 80)),
+                    inputs: Array.from(document.querySelectorAll('input,textarea,select')).slice(0, 25).map(i => ({
+                        name: i.name || i.id || '',
+                        type: i.type || i.tagName.toLowerCase(),
+                        placeholder: i.placeholder || ''
+                    }))
+                })"""
+            )
+            snapshot = dict(raw or {})
+        except Exception as exc:
+            return await self._action_result(False, page, error=f"extract_dom error: {exc}")
+
+        encoded = json.dumps(snapshot, ensure_ascii=False).encode("utf-8")
+        if len(encoded) > cap:
+            text_val = str(snapshot.get("text_excerpt", ""))
+            while len(encoded) > cap and len(text_val) > 0:
+                text_val = text_val[: max(0, len(text_val) // 2)]
+                snapshot["text_excerpt"] = text_val
+                encoded = json.dumps(snapshot, ensure_ascii=False).encode("utf-8")
+            if len(encoded) > cap:
+                snapshot["links"] = snapshot.get("links", [])[:5]
+                snapshot["buttons"] = snapshot.get("buttons", [])[:5]
+                snapshot["inputs"] = snapshot.get("inputs", [])[:5]
+        return await self._action_result(True, page, extra={"dom": snapshot})
+
     async def new_tab(self, url: str = "") -> str:
+        if url and url.strip():
+            url = _validate_navigation_url(url)
         page = await self._get_page()
         ctx  = page.context
         new  = await ctx.new_page()
@@ -1204,14 +1443,51 @@ def browser_control(
                 print(f"[Browser] Could not resume last page ({last}): {e}")
 
         if action == "click":
-            result = sess.run(sess.click(params.get("selector"), params.get("text")))
+            if params.get("structured"):
+                result = json.dumps(
+                    sess.run(
+                        sess.click_structured(
+                            params.get("selector"),
+                            params.get("text"),
+                            role=params.get("role"),
+                            label=params.get("label"),
+                        )
+                    ),
+                    ensure_ascii=False,
+                )
+            else:
+                result = sess.run(sess.click(params.get("selector"), params.get("text")))
         elif action == "type":
             result = sess.run(sess.type_text(
                 params.get("selector"), params.get("text", ""), params.get("clear_first", True)))
         elif action == "scroll":
-            result = sess.run(sess.scroll(params.get("direction", "down"), int(params.get("amount", 500))))
+            if params.get("structured"):
+                result = json.dumps(
+                    sess.run(
+                        sess.scroll_structured(
+                            params.get("direction", "down"),
+                            int(params.get("amount", 500)),
+                            mode=params.get("mode", "pixels"),
+                            target=params.get("target"),
+                        )
+                    ),
+                    ensure_ascii=False,
+                )
+            else:
+                result = sess.run(sess.scroll(params.get("direction", "down"), int(params.get("amount", 500))))
         elif action == "fill_form":
-            result = sess.run(sess.fill_form(params.get("fields", {})))
+            if params.get("structured"):
+                result = json.dumps(
+                    sess.run(sess.fill_form_structured(params.get("fields", {}))),
+                    ensure_ascii=False,
+                )
+            else:
+                result = sess.run(sess.fill_form(params.get("fields", {})))
+        elif action == "extract_dom":
+            result = json.dumps(
+                sess.run(sess.extract_dom(int(params.get("max_bytes", 16_000)))),
+                ensure_ascii=False,
+            )
         elif action == "smart_click":
             result = sess.run(sess.smart_click(params.get("description", "")))
         elif action == "smart_type":

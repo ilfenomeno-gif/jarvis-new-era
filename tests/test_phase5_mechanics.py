@@ -1,0 +1,221 @@
+"""Phase 5 regression tests for the 6 core operational mechanics."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+
+
+# ---------------------------------------------------------------------------
+# BATCH 1 — Screen reading & Chrome semantic automation
+# ---------------------------------------------------------------------------
+
+
+def test_screen_processor_structured_context_and_cache(monkeypatch):
+    from actions import screen_processor
+
+    screen_processor.clear_frame_cache()
+    calls = {"grab": 0}
+    rgb = bytes([120, 130, 140]) * (40 * 20)
+
+    def fake_grab(mode="screen"):
+        calls["grab"] += 1
+        return (
+            rgb,
+            (40, 20),
+            {"left": 0, "top": 0, "width": 40, "height": 20},
+            {"title": "VS Code", "box": [0, 0, 40, 20]},
+        )
+
+    monkeypatch.setattr(screen_processor, "_grab_screen_shot", fake_grab)
+    monkeypatch.setattr(screen_processor, "_TESSERACT", True)
+    monkeypatch.setattr(
+        screen_processor,
+        "_extract_ocr_from_image",
+        lambda _img, _mon, min_confidence=45.0: [
+            screen_processor.OCRText("Submit", 92.0, (5, 5, 20, 10)),
+        ],
+    )
+
+    first = screen_processor.capture_screen_context(mode="active_window")
+    assert first["ok"] is True
+    assert first["cached"] is False
+    assert first["active_window"]["title"] == "VS Code"
+    assert first["resolution"] == {"width": 40, "height": 20}
+    assert first["ocr_text"] == "Submit"
+    assert first["timestamp"]
+    assert first["image_bytes"]
+
+    second = screen_processor.capture_screen_context(mode="active_window")
+    assert second["cached"] is True
+    assert calls["grab"] == 2  # hash comparison avoids re-running OCR/compression
+
+
+def test_screen_processor_camera_releases_handle_on_error(monkeypatch):
+    from actions import screen_processor
+
+    released = {"count": 0}
+
+    class FakeCap:
+        def isOpened(self):
+            return True
+
+        def read(self):
+            raise RuntimeError("camera read failure")
+
+        def release(self):
+            released["count"] += 1
+
+    monkeypatch.setattr(screen_processor, "_CV2", True)
+    monkeypatch.setattr(screen_processor, "_get_camera_index", lambda: 0)
+    monkeypatch.setattr(screen_processor, "_cv2_backend", lambda: 0)
+    monkeypatch.setattr(screen_processor.cv2, "VideoCapture", lambda idx, be: FakeCap())
+
+    with pytest.raises(RuntimeError, match="camera read failure"):
+        screen_processor._capture_camera()
+    assert released["count"] == 1
+
+
+def test_browser_control_url_safety_blocks_dangerous_schemes(monkeypatch):
+    from actions import browser_control
+
+    assert browser_control._validate_navigation_url("example.com") == "https://example.com"
+    assert browser_control._validate_navigation_url("http://localhost:8000") == "http://localhost:8000"
+
+    for bad in ("file:///C:/Windows/win.ini", "javascript:alert(1)", "data:text/html,hi", "chrome://settings"):
+        with pytest.raises(ValueError, match="Blocked unsafe URL"):
+            browser_control._validate_navigation_url(bad)
+        res = browser_control._open_native(bad, None)
+        assert res.startswith("Blocked unsafe URL")
+
+
+def test_browser_control_structured_click_scroll_fill_and_extract_dom():
+    from actions import browser_control
+
+    events: list[tuple] = []
+
+    class FakeLocator:
+        def __init__(self, name: str, initial: str = ""):
+            self.name = name
+            self.value = initial
+
+        @property
+        def first(self):
+            return self
+
+        async def count(self):
+            return 1
+
+        async def wait_for(self, state="visible", timeout=8000):
+            events.append(("wait_for", self.name, state))
+
+        async def scroll_into_view_if_needed(self):
+            events.append(("scroll_into_view", self.name))
+
+        async def click(self, timeout=8000):
+            events.append(("click", self.name))
+
+        async def fill(self, val: str):
+            self.value = val
+            events.append(("fill", self.name, val))
+
+        async def input_value(self):
+            return self.value
+
+    class FakeMouse:
+        async def wheel(self, dx: int, dy: int):
+            events.append(("wheel", dx, dy))
+
+    class FakePage:
+        url = "https://example.com/form"
+        mouse = FakeMouse()
+
+        async def title(self):
+            return "Example Form"
+
+        def get_by_role(self, role: str, name: str = ""):
+            return FakeLocator(f"role={role}:{name}")
+
+        def get_by_label(self, label: str, exact: bool = False):
+            return FakeLocator(f"label={label}")
+
+        def get_by_placeholder(self, placeholder: str, exact: bool = False):
+            return FakeLocator(f"placeholder={placeholder}")
+
+        def get_by_text(self, text: str, exact: bool = False):
+            return FakeLocator(f"text={text}")
+
+        def locator(self, sel: str):
+            return FakeLocator(f"css={sel}")
+
+        async def evaluate(self, script: str):
+            if "innerHeight" in script:
+                return 850
+            return {
+                "url": self.url,
+                "title": "Example Form",
+                "text_excerpt": "X" * 3500,
+                "links": [{"text": "Docs", "href": "https://example.com/docs"}],
+                "buttons": ["Save"],
+                "inputs": [{"name": "email", "type": "email", "placeholder": "Email"}],
+            }
+
+    sess = browser_control._BrowserSession("chrome")
+    page = FakePage()
+
+    async def _fake_get_page():
+        return page
+
+    sess._get_page = _fake_get_page  # type: ignore[method-assign]
+
+    click_res = asyncio.run(sess.click_structured(role="button", text="Save"))
+    assert click_res["ok"] is True
+    assert click_res["url_after"] == "https://example.com/form"
+    assert click_res["title_after"] == "Example Form"
+    assert ("scroll_into_view", "role=button:Save") in events
+
+    scroll_res = asyncio.run(sess.scroll_structured(direction="down", mode="page"))
+    assert scroll_res["ok"] is True
+    assert ("wheel", 0, 850) in events
+
+    fill_res = asyncio.run(sess.fill_form_structured({"Email": "ada@example.com"}, verify=True))
+    assert fill_res["ok"] is True
+    assert fill_res["filled"] == ["Email"]
+    assert fill_res["failed"] == {}
+
+    dom_res = asyncio.run(sess.extract_dom(max_bytes=1200))
+    assert dom_res["ok"] is True
+    assert len(json.dumps(dom_res["dom"], ensure_ascii=False).encode("utf-8")) <= 1200
+
+
+def test_tool_dispatcher_vision_busy_resets_on_timeout(monkeypatch):
+    from types import SimpleNamespace
+
+    from runtime import tool_dispatcher
+
+    live = SimpleNamespace(
+        _vision_busy=False,
+        _vision_last_time=0.0,
+        _vision_cam_active=False,
+        _pending_vision=None,
+        ui=SimpleNamespace(start_camera_stream=lambda: None),
+    )
+
+    def timeout_capture():
+        raise TimeoutError("capture timeout")
+
+    monkeypatch.setattr(
+        "runtime.tool_dispatcher._main",
+        lambda: SimpleNamespace(
+            _lazy=lambda name: timeout_capture if name == "_capture_screen" else None
+        ),
+    )
+    with pytest.raises(TimeoutError, match="capture timeout"):
+        asyncio.run(
+            tool_dispatcher._handle_screen_process(
+                live, SimpleNamespace(id="t1"), {"angle": "screen"}, lambda _t: None, None,
+            )
+        )
+    assert live._vision_busy is False

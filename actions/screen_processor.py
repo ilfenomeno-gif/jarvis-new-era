@@ -2,16 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from dataclasses import dataclass
+from datetime import UTC, datetime
+import hashlib
 import io
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import sys
 import threading
 import time
-from pathlib import Path
-from dataclasses import dataclass
 from typing import Optional
 
 import numpy as np
@@ -139,14 +141,31 @@ _SYSTEM_PROMPT = (
     "Address the user as 'sir' depending on the language they used."
 )
 
+_FRAME_CACHE_TTL_SEC = 0.75
+_frame_cache_lock = threading.Lock()
+_frame_cache: dict[tuple[str, int, bool], dict] = {}
 
-def _compress(img_bytes: bytes, source_format: str = "PNG") -> tuple[bytes, str]:
+
+def clear_frame_cache() -> None:
+    """Clear the short-lived screen capture frame cache."""
+    with _frame_cache_lock:
+        _frame_cache.clear()
+
+
+def _compress(
+    img_bytes: bytes,
+    source_format: str = "PNG",
+    *,
+    max_width: int = _IMG_MAX_W,
+    max_height: int = _IMG_MAX_H,
+) -> tuple[bytes, str]:
     if not _PIL:
         return img_bytes, f"image/{source_format.lower()}"
 
     try:
         img = PIL.Image.open(io.BytesIO(img_bytes)).convert("RGB")
-        img.thumbnail((_IMG_MAX_W, _IMG_MAX_H), PIL.Image.BILINEAR)
+        resampling = getattr(PIL.Image, "Resampling", PIL.Image).LANCZOS
+        img.thumbnail((max_width, max_height), resampling)
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=_JPEG_Q, optimize=False)
         return buf.getvalue(), "image/jpeg"
@@ -250,11 +269,34 @@ def _capture_screen_image():
     return PIL.Image.frombytes("RGB", shot.size, shot.rgb), target
 
 
-def read_screen_text(min_confidence: float = 45.0) -> list[OCRText]:
-    """Return visible text and bounding boxes without sending the screen away."""
+def _get_active_window_info() -> dict | None:
+    """Return active window title and bounds when available, without raising."""
+    try:
+        import pygetwindow
+
+        win = pygetwindow.getActiveWindow()
+        if win is None:
+            return None
+        return {
+            "title": str(getattr(win, "title", "") or ""),
+            "box": [
+                int(getattr(win, "left", 0)),
+                int(getattr(win, "top", 0)),
+                int(getattr(win, "width", 0)),
+                int(getattr(win, "height", 0)),
+            ],
+        }
+    except Exception:
+        return None
+
+
+def _extract_ocr_from_image(
+    image,
+    monitor: dict,
+    min_confidence: float = 45.0,
+) -> list[OCRText]:
     if not _TESSERACT:
         return []
-    image, monitor = _capture_screen_image()
     data = pytesseract.image_to_data(image, output_type=_TESSERACT_OUTPUT.DICT)
     results: list[OCRText] = []
     for index, raw_text in enumerate(data.get("text", [])):
@@ -273,6 +315,116 @@ def read_screen_text(min_confidence: float = 45.0) -> list[OCRText]:
         )
         results.append(OCRText(text, confidence, box))
     return results
+
+
+def _grab_screen_shot(mode: str = "screen") -> tuple[bytes, tuple[int, int], dict, dict | None]:
+    """Capture screen/active window pixels via mss, returning (rgb, size, target, win_info)."""
+    if mode not in {"screen", "active_window"}:
+        raise ValueError(f"Modalità di cattura non supportata: {mode!r}.")
+    if not _MSS:
+        raise RuntimeError("mss is not installed. Run: pip install mss")
+
+    active_info = _get_active_window_info()
+    window = None
+    if mode == "active_window":
+        try:
+            import pygetwindow
+        except ImportError as exc:
+            raise RuntimeError("pygetwindow è necessario per catturare la finestra attiva.") from exc
+        window = pygetwindow.getActiveWindow()
+        if window is None or window.isMinimized or window.width <= 0 or window.height <= 0:
+            raise RuntimeError("Nessuna finestra attiva visibile da catturare.")
+
+    with mss.mss() as sct:
+        if window is None:
+            target = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+        else:
+            desktop = sct.monitors[0]
+            left = max(window.left, desktop["left"])
+            top = max(window.top, desktop["top"])
+            right = min(window.left + window.width, desktop["left"] + desktop["width"])
+            bottom = min(window.top + window.height, desktop["top"] + desktop["height"])
+            if right <= left or bottom <= top:
+                raise RuntimeError("La finestra attiva è fuori dallo schermo visibile.")
+            target = {"left": left, "top": top, "width": right - left, "height": bottom - top}
+        shot = sct.grab(target)
+        return bytes(shot.rgb), (int(shot.size[0]), int(shot.size[1])), dict(target), active_info
+
+
+def capture_screen_context(
+    mode: str = "screen",
+    *,
+    include_ocr: bool = True,
+    min_confidence: float = 45.0,
+    max_width: int = _IMG_MAX_W,
+    use_cache: bool = True,
+) -> dict:
+    """Capture screen/window with LANCZOS downscaling, frame cache, and structured context."""
+    rgb_bytes, (orig_w, orig_h), monitor, active_info = _grab_screen_shot(mode)
+    frame_hash = hashlib.sha256(rgb_bytes).hexdigest()
+    cache_key = (mode, int(max_width), bool(include_ocr))
+    now_mono = time.monotonic()
+
+    if use_cache:
+        with _frame_cache_lock:
+            entry = _frame_cache.get(cache_key)
+            if (
+                entry is not None
+                and entry["hash"] == frame_hash
+                and (now_mono - entry["ts"]) <= _FRAME_CACHE_TTL_SEC
+            ):
+                return {
+                    **entry["payload"],
+                    "cached": True,
+                    "timestamp": datetime.now(UTC).isoformat(timespec="milliseconds"),
+                }
+
+    ocr_items: list[OCRText] = []
+    if _PIL:
+        pil_img = PIL.Image.frombytes("RGB", (orig_w, orig_h), rgb_bytes)
+        if include_ocr and _TESSERACT:
+            ocr_items = _extract_ocr_from_image(pil_img, monitor, min_confidence=min_confidence)
+        max_h = max(1, round(orig_h * max_width / max(1, orig_w))) if orig_w > max_width else orig_h
+        resampling = getattr(PIL.Image, "Resampling", PIL.Image).LANCZOS
+        resized = pil_img.copy()
+        resized.thumbnail((max_width, max_h), resampling)
+        buf = io.BytesIO()
+        resized.save(buf, format="JPEG", quality=_JPEG_Q, optimize=False)
+        image_bytes, mime_type = buf.getvalue(), "image/jpeg"
+    else:
+        if not _MSS:
+            raise RuntimeError("mss is not installed.")
+        image_bytes = mss.tools.to_png(rgb_bytes, (orig_w, orig_h))
+        mime_type = "image/png"
+
+    ocr_text = " ".join(item.text for item in ocr_items)
+    payload = {
+        "ok": True,
+        "mode": mode,
+        "active_window": active_info,
+        "resolution": {"width": orig_w, "height": orig_h},
+        "ocr_text": ocr_text,
+        "ocr_items": [
+            {"text": item.text, "confidence": item.confidence, "box": list(item.box)}
+            for item in ocr_items
+        ],
+        "image_bytes": image_bytes,
+        "mime_type": mime_type,
+        "cached": False,
+        "timestamp": datetime.now(UTC).isoformat(timespec="milliseconds"),
+    }
+    if use_cache:
+        with _frame_cache_lock:
+            _frame_cache[cache_key] = {"hash": frame_hash, "ts": now_mono, "payload": payload}
+    return payload
+
+
+def read_screen_text(min_confidence: float = 45.0) -> list[OCRText]:
+    """Return visible text and bounding boxes without sending the screen away."""
+    if not _TESSERACT:
+        return []
+    image, monitor = _capture_screen_image()
+    return _extract_ocr_from_image(image, monitor, min_confidence=min_confidence)
 
 
 def find_text(target: str, min_confidence: float = 45.0) -> OCRText | None:
@@ -368,13 +520,15 @@ def _capture_camera() -> tuple[bytes, str]:
     cap     = cv2.VideoCapture(index, backend)
 
     if not cap.isOpened():
+        cap.release()
         raise RuntimeError(f"Camera index {index} could not be opened.")
 
-    for _ in range(10):
-        cap.read()
-
-    ret, frame = cap.read()
-    cap.release()
+    try:
+        for _ in range(10):
+            cap.read()
+        ret, frame = cap.read()
+    finally:
+        cap.release()
 
     if not ret or frame is None:
         raise RuntimeError("Camera returned no frame.")
@@ -382,7 +536,8 @@ def _capture_camera() -> tuple[bytes, str]:
     if _PIL:
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         img = PIL.Image.fromarray(rgb)
-        img.thumbnail((_IMG_MAX_W, _IMG_MAX_H), PIL.Image.BILINEAR)
+        resampling = getattr(PIL.Image, "Resampling", PIL.Image).LANCZOS
+        img.thumbnail((_IMG_MAX_W, _IMG_MAX_H), resampling)
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=_JPEG_Q)
         return buf.getvalue(), "image/jpeg"
