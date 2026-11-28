@@ -1,18 +1,24 @@
-"""Guarded, non-shell terminal execution and one-command user overrides."""
+"""Guarded, non-shell terminal execution and ephemeral single-use OTP overrides."""
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 import re
+import secrets
 import subprocess
 import sys
+import threading
+import time
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
 from datetime import UTC, datetime
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
+from core.guardrails import trusted_internal_subprocess
 from core.internal_workflow import default_database_path
 from core.phone_channel import PhoneMessage
 from core.sqlite_utils import open_sqlite
@@ -50,6 +56,11 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds")
 
 
+def _command_digest(command: str) -> str:
+    normalized = " ".join(command.strip().split())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
 class TerminalAgent:
     def __init__(
         self,
@@ -71,6 +82,8 @@ class TerminalAgent:
         )
         self.runner = runner
         self.timeout_seconds = float(timeout_seconds)
+        self._challenge_lock = threading.Lock()
+        self._override_challenges: dict[str, tuple[str, float]] = {}
         self._initialize()
 
     @contextmanager
@@ -125,16 +138,17 @@ class TerminalAgent:
 
     def _run(self, result: PolicyResult) -> CommandResult:
         try:
-            completed = self.runner(
-                self._argv_for_execution(result.argv),
-                shell=False,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=self.timeout_seconds,
-                check=False,
-            )
+            with trusted_internal_subprocess():
+                completed = self.runner(
+                    self._argv_for_execution(result.argv),
+                    shell=False,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=self.timeout_seconds,
+                    check=False,
+                )
         except subprocess.TimeoutExpired:
             raise TerminalExecutionError(
                 f"Command exceeded the {self.timeout_seconds:g}-second execution limit."
@@ -177,17 +191,57 @@ class TerminalAgent:
         if creation_flag is None:
             raise TerminalExecutionError("Windows console creation is unavailable.")
         try:
-            process = subprocess.Popen(
-                self._argv_for_execution(result.argv),
-                shell=False,
-                creationflags=creation_flag,
-                close_fds=True,
-            )
+            with trusted_internal_subprocess():
+                process = subprocess.Popen(
+                    self._argv_for_execution(result.argv),
+                    shell=False,
+                    creationflags=creation_flag,
+                    close_fds=True,
+                )
         except OSError as exc:
             raise TerminalExecutionError(
                 f"Command could not be started ({type(exc).__name__})."
             ) from None
         return int(process.pid)
+
+    def issue_override_challenge(self, command: str, *, ttl_seconds: float = 120.0) -> str:
+        """Issue a single-use cryptographic OTP bound to one exact command."""
+        result = self.guard.inspect(command)
+        if result.blocked and not result.requires_override:
+            raise CommandBlocked(result.reason)
+        if not result.requires_override:
+            raise ValueError("Override challenge is only valid for an overrideable command.")
+        token = secrets.token_urlsafe(12)
+        expires_at = time.monotonic() + max(1.0, float(ttl_seconds))
+        digest = _command_digest(command)
+        with self._challenge_lock:
+            now = time.monotonic()
+            self._override_challenges = {
+                k: v for k, v in self._override_challenges.items() if v[1] > now
+            }
+            self._override_challenges[token] = (digest, expires_at)
+        return token
+
+    def _consume_override_token(self, command: str, token: str) -> bool:
+        if not isinstance(token, str) or not token.strip() or token.strip() == OVERRIDE_TOKEN:
+            return False
+        candidate = token.strip()
+        expected_digest = _command_digest(command)
+        now = time.monotonic()
+        with self._challenge_lock:
+            matched_key = None
+            for stored_tok, (digest, expires_at) in list(self._override_challenges.items()):
+                if expires_at <= now:
+                    self._override_challenges.pop(stored_tok, None)
+                    continue
+                if hmac.compare_digest(candidate, stored_tok) and hmac.compare_digest(
+                    expected_digest, digest
+                ):
+                    matched_key = stored_tok
+            if matched_key is None:
+                return False
+            self._override_challenges.pop(matched_key, None)
+            return True
 
     def execute_with_override(
         self,
@@ -196,8 +250,6 @@ class TerminalAgent:
         *,
         user_id: str | None = None,
     ) -> CommandResult:
-        if not isinstance(token, str) or token.strip() != OVERRIDE_TOKEN:
-            raise PermissionError("A valid explicit override token is required.")
         result = self.guard.inspect(command)
         if result.blocked and not result.requires_override:
             raise CommandBlocked(result.reason)
@@ -205,6 +257,8 @@ class TerminalAgent:
             raise ValueError("Override is only valid for a command blocked by policy.")
         if not result.argv:
             raise CommandBlocked("Malformed commands cannot be overridden.")
+        if not self._consume_override_token(command, token):
+            raise PermissionError("A valid explicit override token is required.")
         safe_user_id = str(user_id or "")[:200]
         override_id = uuid.uuid4().hex
         started = datetime.now(UTC)
@@ -260,20 +314,21 @@ class TerminalAgent:
 
     def handle_phone_override(self, message: PhoneMessage) -> str:
         match = re.match(
-            rf"^\s*{re.escape(OVERRIDE_TOKEN)}\s*:\s*(.+?)\s*$",
+            rf"^\s*{re.escape(OVERRIDE_TOKEN)}\s+([A-Za-z0-9_-]{{8,64}})\s*:\s*(.+?)\s*$",
             message.text,
             re.IGNORECASE | re.DOTALL,
         )
         if match is None:
             return (
-                "Formato richiesto: AUTORIZZO OVERRIDE: <comando bloccato>. "
-                "L'autorizzazione vale per un solo comando."
+                "Formato richiesto: AUTORIZZO OVERRIDE <codice>: <comando>. "
+                "L'autorizzazione OTP vale per un solo comando."
             )
-        command = match.group(1).strip()
+        token = match.group(1).strip()
+        command = match.group(2).strip()
         try:
             result = self.execute_with_override(
                 command,
-                OVERRIDE_TOKEN,
+                token,
                 user_id=message.sender_id,
             )
         except (CommandBlocked, OverrideRequired, PermissionError, ValueError) as exc:

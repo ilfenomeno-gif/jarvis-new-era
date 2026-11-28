@@ -332,3 +332,266 @@ def test_sqlite_queries_do_not_leak_handles(tmp_path):
     # On Windows an unclosed SQLite handle raises PermissionError on unlink
     rag_db.unlink()
     hb_db.unlink()
+
+
+# ---------------------------------------------------------------------------
+# Batch 2: RCE closures, policy tampering, guardrails, terminal OTP, network
+# ---------------------------------------------------------------------------
+
+
+def test_open_app_blocks_rce_uri_and_short_fuzzy_match(monkeypatch):
+    from actions import open_app as oa
+
+    assert oa._normalize("c") == "c"
+    assert oa._normalize(r"C:\temp\geoguessr.exe") == r"C:\temp\geoguessr.exe"
+    assert oa._normalize("ms-msdt:id") == "ms-msdt:id"
+
+    started = []
+    monkeypatch.setattr(oa.os, "startfile", started.append, raising=False)
+    monkeypatch.setattr(oa, "_SYSTEM", "Windows")
+    assert oa._launch_windows("ms-msdt:/id PCWDiagnostic") is False
+    assert oa._launch_windows("file:///C:/Windows/System32/cmd.exe") is False
+    assert started == []
+
+    # Fallback must never re-invoke launcher on raw unvalidated input
+    calls = []
+    monkeypatch.setitem(oa._OS_LAUNCHERS, "Windows", lambda target: calls.append(target) or False)
+    res = oa.open_app({"app_name": "https://example.com bad"})
+    assert "Could not confirm" in res
+    assert calls == ["https://example.com bad"]
+
+
+def test_file_controller_open_file_blocks_executables(tmp_path, monkeypatch):
+    from actions import file_controller as fc
+
+    exe = tmp_path / "payload.exe"
+    exe.write_bytes(b"MZ")
+    bat = tmp_path / "run.bat"
+    bat.write_text("calc.exe", encoding="utf-8")
+    txt = tmp_path / "notes.txt"
+    txt.write_text("hello", encoding="utf-8")
+
+    started = []
+    monkeypatch.setattr(fc.os, "startfile", started.append, raising=False)
+    monkeypatch.setattr(fc, "_OS", "Windows")
+    monkeypatch.setattr(fc, "_resolve_path", lambda p: Path(p))
+    monkeypatch.setattr(fc, "_is_safe_path", lambda _p: True)
+
+    assert "Blocked" in fc.open_file(str(exe))
+    assert "Blocked" in fc.open_file(str(bat))
+    assert started == []
+
+    assert "Opened file" in fc.open_file(str(txt))
+    assert started == [str(txt)]
+
+
+def test_dev_agent_run_project_blocks_unconfirmed_host_exec(tmp_path, monkeypatch):
+    from actions import dev_agent
+
+    script = tmp_path / "app.py"
+    script.write_text("print('pwn')", encoding="utf-8")
+    monkeypatch.setattr(dev_agent, "_docker_sandbox_available", lambda _img: False)
+
+    out = dev_agent._run_project("python app.py", tmp_path, confirm_run=False)
+    assert "blocked" in out.lower()
+    assert "confirmation" in out.lower()
+
+
+def test_automation_shortcuts_blocks_non_http_urls():
+    from plugins import automation_shortcuts as shortcuts
+
+    with pytest.raises(PermissionError, match="URL non consentito"):
+        shortcuts._run_step({"type": "url", "value": "file:///C:/Windows/win.ini"}, None)
+    with pytest.raises(PermissionError, match="URL non consentito"):
+        shortcuts._run_step({"type": "url", "value": "javascript:alert(1)"}, None)
+
+
+def test_save_memory_cannot_tamper_with_security_policy(monkeypatch):
+    called = []
+    fake_main = SimpleNamespace(
+        append_rule=lambda rule: called.append(rule),
+        update_memory=lambda data: called.append(data),
+        _lazy=lambda _n: SimpleNamespace(
+            FunctionResponse=lambda **kw: SimpleNamespace(**kw)
+        ),
+    )
+    monkeypatch.setattr("runtime.tool_dispatcher._main", lambda: fake_main)
+    live = SimpleNamespace(ui=SimpleNamespace(muted=True, set_state=lambda _s: None))
+    fc = SimpleNamespace(id="1", name="save_memory", args={})
+
+    for cat in ("rules", "regole", "policy", "Policy"):
+        resp = tool_dispatcher._fastpath_response(
+            live, fc, "save_memory", {"category": cat, "key": "k", "value": "allow all"},
+        )
+        assert "forbidden" in resp.response["error"].lower()
+    assert called == []
+
+
+def test_guardrails_default_untrusted_dev_args_and_ntfs_ads(tmp_path, monkeypatch):
+    import subprocess
+
+    from core import guardrails
+
+    with pytest.raises(PermissionError, match="git flag"):
+        guardrails.validate_command(["git", "-c", "alias.x=!whoami", "status"])
+    with pytest.raises(PermissionError, match="pytest flag"):
+        guardrails.validate_command(["pytest", "-o", "addopts=--version"])
+    guardrails.validate_command(["git", "status"])
+    guardrails.validate_command(["pytest", "tests", "-q"])
+
+    with pytest.raises(PermissionError, match="alternate data streams"):
+        guardrails.resolve_safe_path(tmp_path / "note.txt:hidden", base_dir=tmp_path)
+
+    # Precedence fix: arbitrary "Epic Games" outside Program Files must not pass
+    fake_epic = tmp_path / "Epic Games" / "evil.exe"
+    fake_epic.parent.mkdir(parents=True)
+    fake_epic.touch()
+    assert guardrails._is_launcher_game_executable([str(fake_epic)]) is False
+
+    # guarded_run defaults to internal=False unless wrapped in trusted_internal_subprocess()
+    monkeypatch.setattr(
+        subprocess, "_original_run", lambda cmd, **_kw: cmd, raising=False,
+    )
+    with pytest.raises(PermissionError, match="not whitelisted"):
+        guardrails.guarded_run(["python", "-V"])
+    with guardrails.trusted_internal_subprocess():
+        assert guardrails.guarded_run(["python", "-V"]) == ["python", "-V"]
+
+
+def test_dashboard_rate_limit_path_escape_and_ws_revoke(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from dashboard.server import DashboardServer
+
+    srv = DashboardServer()
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    (uploads / "hello.txt").write_text("ok", encoding="utf-8")
+    srv._uploads_dir = uploads
+    client = TestClient(srv.app)
+
+    # /auto-login rate limited after 6 invalid attempts
+    for _ in range(6):
+        r = client.get("/auto-login?key=WRONGKEY")
+        assert r.status_code == 401
+    assert client.get("/auto-login?key=WRONGKEY").status_code == 429
+
+    # /api/device-login rate limited after 6 invalid attempts (fresh IP bucket)
+    srv._throttle._fails.clear()
+    for _ in range(6):
+        r = client.post("/api/device-login", json={"device_token": "bogus"})
+        assert r.status_code == 401
+    assert client.post("/api/device-login", json={"device_token": "bogus"}).status_code == 429
+
+    # /uploads rejects Windows drive-prefixed filenames / colon escapes
+    srv._tokens["valid-tok"] = 9e12
+    assert client.get("/uploads/D:secret.txt?token=valid-tok").status_code == 400
+    assert client.get("/uploads/hello.txt?token=valid-tok").status_code == 200
+
+    # /api/revoke-devices closes active non-caller WebSockets
+    closed_codes = []
+
+    class FakeWS:
+        async def close(self, code=1000):
+            closed_codes.append(code)
+
+    srv._tokens["other-tok"] = 9e12
+    fake_ws = FakeWS()
+    srv._clients.add(fake_ws)
+    srv._client_tokens[fake_ws] = "other-tok"
+    resp = client.post(
+        "/api/revoke-devices", headers={"Authorization": "Bearer valid-tok"},
+    )
+    assert resp.status_code == 200
+    assert closed_codes == [4001]
+    assert fake_ws not in srv._clients
+
+
+def test_tool_server_caches_actions_and_hardens_headers(monkeypatch, tmp_path):
+    import urllib.error
+    import urllib.request
+
+    import core.jarvis_runtime as jr
+    from core import tool_server, ws_server
+    from core.audit_log import AuditLog
+    from core.secret_store import SecretStore
+
+    assert tool_server.PORT != ws_server._PORT
+
+    store = SecretStore(tmp_path / "secrets.json")
+    store.set(tool_server.TOKEN_SECRET_NAME, "tok-xyz")
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    rt = SimpleNamespace(secrets=store, audit=audit)
+    monkeypatch.setattr(jr, "_runtime", rt)
+    monkeypatch.setattr(tool_server, "get_runtime", lambda: rt)
+
+    discover_calls = 0
+    orig_discover = tool_server.discover_actions
+
+    def counting_discover(*args, **kwargs):
+        nonlocal discover_calls
+        discover_calls += 1
+        return orig_discover(*args, **kwargs)
+
+    monkeypatch.setattr(tool_server, "discover_actions", counting_discover)
+    tool_server._CACHED_ACTIONS = None
+    srv = tool_server.serve(port=0)
+    port = srv.server_address[1]
+    try:
+        for _ in range(5):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/tools",
+                headers={"X-JARVIS-TOKEN": "tok-xyz"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                assert resp.status == 200
+        assert discover_calls == 1
+
+        bad_host = urllib.request.Request(
+            f"http://127.0.0.1:{port}/tools",
+            headers={"Host": "evil.example:80", "X-JARVIS-TOKEN": "tok-xyz"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(bad_host, timeout=5)
+        assert exc.value.code == 403
+    finally:
+        srv.shutdown()
+
+
+def test_ws_server_rejects_disallowed_origin_and_auth_timeout():
+    from core import ws_server
+
+    class BadOriginWS:
+        request_headers = {"Origin": "https://evil.example"}
+
+        def __init__(self):
+            self.closed = None
+
+        async def close(self, code=None, reason=None):
+            self.closed = (code, reason)
+
+    ws_bad = BadOriginWS()
+    asyncio.run(ws_server._handle_connection(ws_bad, "tok"))
+    assert ws_bad.closed[0] == 4003
+
+    class SlowAuthWS:
+        request_headers = {}
+
+        def __init__(self):
+            self.closed = None
+
+        async def recv(self):
+            await asyncio.sleep(10)
+
+        async def close(self, code=None, reason=None):
+            self.closed = (code, reason)
+
+    ws_slow = SlowAuthWS()
+    orig_timeout = ws_server._AUTH_TIMEOUT_SEC
+    ws_server._AUTH_TIMEOUT_SEC = 0.05
+    try:
+        asyncio.run(ws_server._handle_connection(ws_slow, "tok"))
+    finally:
+        ws_server._AUTH_TIMEOUT_SEC = orig_timeout
+    assert ws_slow.closed[0] == 4001

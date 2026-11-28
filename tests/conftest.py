@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import gc
 import os
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +12,17 @@ import pytest
 # Select Qt's headless backend before test modules import any Qt bindings.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu --log-level=3")
+
+
+@pytest.fixture(scope="module", autouse=True)
+def flush_qt_gc_on_main_thread():
+    yield
+    qt_widgets = sys.modules.get("PyQt6.QtWidgets")
+    if qt_widgets is not None:
+        app = qt_widgets.QApplication.instance()
+        if app is not None:
+            app.processEvents()
+            gc.collect()
 
 
 @pytest.fixture(autouse=True)
@@ -22,6 +35,15 @@ def reset_sounddevice_defaults():
     reset()
     yield
     reset()
+
+
+@pytest.fixture(autouse=True)
+def restore_subprocess_guards():
+    orig_run = getattr(subprocess, "_original_run", subprocess.run)
+    orig_popen = getattr(subprocess, "_original_popen", subprocess.Popen)
+    yield
+    subprocess.run = orig_run
+    subprocess.Popen = orig_popen
 
 
 @dataclass

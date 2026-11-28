@@ -6,8 +6,10 @@ import json
 import os
 import subprocess
 import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
+
+from core.guardrails import trusted_internal_subprocess
 
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
@@ -62,19 +64,20 @@ class McpStdioClient:
             if os.name == "nt"
             else {}
         )
-        self._process = self._popen(
-            self._command,
-            cwd=self._cwd,
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            **creation_options,
-        )
+        with trusted_internal_subprocess():
+            self._process = self._popen(
+                self._command,
+                cwd=self._cwd,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                **creation_options,
+            )
         self._failure = None
         try:
             if self._process_started is not None:

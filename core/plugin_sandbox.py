@@ -177,14 +177,17 @@ def run_sandboxed(
         "player_available": False,
     }).encode("utf-8")
 
-    proc = subprocess.Popen(
-        [python or sys.executable, str(_WORKER)],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=_build_sandbox_env(),
-        cwd=str(_PROJECT_ROOT),
-    )
+    from core.guardrails import trusted_internal_subprocess
+
+    with trusted_internal_subprocess():
+        proc = subprocess.Popen(
+            [python or sys.executable, str(_WORKER)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=_build_sandbox_env(),
+            cwd=str(_PROJECT_ROOT),
+        )
     job_handle = _attach_win32_kill_on_close_job(proc)
     stdout_box: dict = {"data": "", "overflow": False}
     stderr_box: dict = {"data": "", "overflow": False}

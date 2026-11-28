@@ -141,8 +141,11 @@ def _run_confirmed(
     safe_command = redact_sensitive(command)
     _emit("start", command=safe_command, cwd=str(working_directory), status="running")
     _audit(command, "started")
+    from core.guardrails import trusted_internal_subprocess
+
     try:
-        process = subprocess.Popen(
+        with trusted_internal_subprocess():
+            process = subprocess.Popen(
             _command_argv(result.argv),
             cwd=working_directory,
             shell=False,

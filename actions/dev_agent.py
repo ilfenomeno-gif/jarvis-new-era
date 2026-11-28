@@ -349,25 +349,115 @@ def _open_vscode(project_dir: Path) -> bool:
             continue
     return False
 
-def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:
+def _docker_sandbox_available(image: str) -> bool:
+    docker_bin = shutil.which("docker")
+    if not docker_bin:
+        return False
+    try:
+        res = subprocess.run(
+            [docker_bin, "image", "inspect", image],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _run_in_docker_sandbox(
+    entry_file: Path, image: str, timeout: int,
+) -> str | None:
+    import uuid
+
+    from core.guardrails import trusted_internal_subprocess
+
+    name = f"jarvis-sandbox-{uuid.uuid4().hex}"
+    create_cmd = [
+        "docker", "create", "--name", name, "--pull=never", "--network=none",
+        "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "--pids-limit=32", "--memory=256m", "--cpus=0.5", "--user=65534:65534",
+        "--tmpfs=/tmp:rw,noexec,nosuid,size=16m", "-i", image, "python", "-I", "-",
+    ]
+    script_text = entry_file.read_text(encoding="utf-8", errors="replace")
+    try:
+        with trusted_internal_subprocess():
+            created = subprocess.run(
+                create_cmd, capture_output=True, text=True, timeout=15, check=False,
+            )
+            if created.returncode != 0:
+                return None
+            try:
+                started = subprocess.run(
+                    ["docker", "start", "-a", "-i", name],
+                    input=script_text,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout,
+                    check=False,
+                )
+                parts = []
+                if started.stdout.strip():
+                    parts.append(f"STDOUT:\n{started.stdout.strip()}")
+                if started.stderr.strip():
+                    parts.append(f"STDERR:\n{started.stderr.strip()}")
+                return "\n\n".join(parts) if parts else "Ran with no output."
+            finally:
+                subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=10, check=False)
+    except subprocess.TimeoutExpired:
+        return f"Timed out after {timeout}s — sandboxed run terminated."
+    except Exception:
+        return None
+
+
+def _run_project(
+    run_command: str,
+    project_dir: Path,
+    timeout: int = 30,
+    *,
+    confirm_run: bool = False,
+) -> str:
     print(f"[DevAgent] 🚀 Running: {run_command}")
     try:
         parts = shlex.split(run_command, posix=(os.name != "nt"))
         if not parts:
             return "Invalid empty run command."
+
+        image = os.environ.get("JARVIS_DEV_AGENT_DOCKER_IMAGE", "jarvis-sandbox:latest").strip()
+        if (
+            parts[0].lower() in {"python", "python3"}
+            and len(parts) == 2
+            and parts[1].endswith(".py")
+            and _docker_sandbox_available(image)
+        ):
+            entry = _resolve_project_file(project_dir, parts[1])
+            if entry.is_file():
+                sandboxed_out = _run_in_docker_sandbox(entry, image, timeout)
+                if sandboxed_out is not None:
+                    return sandboxed_out
+
+        if not confirm_run:
+            return (
+                "Execution blocked: running LLM-generated code on the host requires "
+                "explicit user confirmation (confirmed=True) or an isolated Docker sandbox."
+            )
+
+        from core.guardrails import trusted_internal_subprocess
+
         if parts[0].lower() in {"python", "python3"}:
             venv_dir = Path(project_dir).resolve(strict=False) / ".venv"
             venv_py = venv_dir / ("Scripts" if os.name == "nt" else "bin") / ("python.exe" if os.name == "nt" else "python")
             parts[0] = str(venv_py) if venv_py.exists() else _get_python_exe()
 
-        result = subprocess.run(
-            parts,
-            capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
-            timeout=timeout,
-            shell=False,
-            cwd=str(project_dir)
-        )
+        with trusted_internal_subprocess():
+            result = subprocess.run(
+                parts,
+                capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+                timeout=timeout,
+                shell=False,
+                cwd=str(project_dir)
+            )
 
         stdout = result.stdout.strip()
         stderr = result.stderr.strip()
@@ -596,7 +686,9 @@ def _build_project(
 
     for attempt in range(1, MAX_FIX_ATTEMPTS + 1):
         log(f"Running project (attempt {attempt}/{MAX_FIX_ATTEMPTS})...")
-        last_output = _run_project(run_command, project_dir, timeout)
+        last_output = _run_project(
+            run_command, project_dir, timeout, confirm_run=confirm_install,
+        )
         log(f"Output preview: {last_output[:150]}")
 
         if not _has_error(last_output, run_command):

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from core.cancel_signal import CancelSignal
+from core.guardrails import trusted_internal_subprocess
 from core.research_engine import local_summarize
 
 _LOG = logging.getLogger(__name__)
@@ -242,10 +243,11 @@ class LocalMathSandbox:
                 filename = Path(file.name)
                 file.write(code)
             try:
-                result = subprocess.run(
-                    [sys.executable, "-I", "-S", str(Path(__file__).with_name("safe_calculator.py")), str(filename)],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
-                )
+                with trusted_internal_subprocess():
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-S", str(Path(__file__).with_name("safe_calculator.py")), str(filename)],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+                    )
             except subprocess.TimeoutExpired as exc:
                 raise SandboxError("Tempo di esecuzione del calcolo locale scaduto") from exc
             except OSError as exc:

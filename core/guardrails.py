@@ -6,7 +6,9 @@ import ntpath
 import os
 import re
 import subprocess
-from collections.abc import Sequence
+import threading
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -34,22 +36,61 @@ _SECRET_PATTERNS = (
 _CARD_CANDIDATE_RE = re.compile(r"\b(?:\d[ -]?){12,18}\d\b")
 _CARD_IIN_RE = re.compile(r"^(?:4|5[1-5]|2(?:2[2-9]|[3-6]\d|7[01]|720)|3[47]|6(?:011|5))")
 _ALLOWED_USER_EXECUTABLES = {
-    "brightnessctl", "ffmpeg", "ffprobe", "ollama", "open", "osascript",
-    "netsh", "pactl",
+    "brightnessctl", "ffmpeg", "ffprobe", "ollama", "open",
+    "pactl",
     "steam", "steam.exe", "tasklist", "wmctrl",
     "which", "xrandr", "pgrep", "xdg-open", "gtk-launch", "notepad.exe",
-    "code", "systemctl", "launchctl", "crontab",
-    "ufw", "firewall-cmd", "nmcli", "xset",
+    "code", "xset",
     "networksetup", "pmset", "msg",
     "git", "git.exe", "gh", "gh.exe", "pytest", "pytest.exe",
 }
 
-# Shells and language runtimes are available only to trusted internal actions.
+# Shells, admin utilities, and language runtimes are available only to trusted internal actions.
 _INTERNAL_EXECUTABLES = {
     "chrome.exe", "magnify.exe", "cmd", "cmd.exe", "powershell", "powershell.exe",
     "python", "python.exe", "python3", "python3.exe", "pip", "pip.exe",
     "node", "node.exe", "npm", "npm.cmd",
+    "crontab", "osascript", "netsh", "systemctl", "launchctl",
 }
+_SAFE_GIT_SUBCOMMANDS = frozenset({
+    "status", "log", "diff", "branch", "rev-parse", "show", "ls-files", "--version", "-v",
+})
+_BLOCKED_GIT_FLAGS = ("-c", "--config-env", "--exec-path", "--git-dir", "--work-tree", "--upload-pack")
+_BLOCKED_PYTEST_FLAGS = ("-o", "--override-ini", "-c", "--rootdir", "-p", "--pyargs", "--confcutdir")
+_INTERNAL_SUBPROCESS_STATE = threading.local()
+
+
+@contextmanager
+def trusted_internal_subprocess() -> Iterator[None]:
+    """Grant trusted internal subprocess permission on the current thread."""
+    prev = getattr(_INTERNAL_SUBPROCESS_STATE, "depth", 0)
+    _INTERNAL_SUBPROCESS_STATE.depth = prev + 1
+    try:
+        yield
+    finally:
+        _INTERNAL_SUBPROCESS_STATE.depth = prev
+
+
+def is_trusted_internal() -> bool:
+    return getattr(_INTERNAL_SUBPROCESS_STATE, "depth", 0) > 0
+
+
+def _validate_user_dev_args(executable: str, args: Sequence[str]) -> None:
+    if executable in {"git", "git.exe"}:
+        for arg in args:
+            low = arg.casefold()
+            if any(low == flag or low.startswith(flag + "=") for flag in _BLOCKED_GIT_FLAGS):
+                raise PermissionError(f"Blocked: git flag '{arg}' is not permitted.")
+        first_cmd = next((a for a in args if a in {"--version", "-v"} or not a.startswith("-")), "")
+        if first_cmd not in _SAFE_GIT_SUBCOMMANDS:
+            raise PermissionError(f"Blocked: git subcommand '{first_cmd}' is not permitted.")
+    elif executable in {"pytest", "pytest.exe"}:
+        for arg in args:
+            low = arg.casefold()
+            if any(low == flag or low.startswith(flag + "=") for flag in _BLOCKED_PYTEST_FLAGS):
+                raise PermissionError(f"Blocked: pytest flag '{arg}' is not permitted.")
+            if ".." in Path(arg).parts:
+                raise PermissionError("Blocked: pytest path traversal is not permitted.")
 
 
 def _sandbox_docker_command(command: Sequence[object] | str) -> bool:
@@ -88,7 +129,13 @@ def _is_launcher_game_executable(command: Sequence[object]) -> bool:
     try:
         path = raw.resolve()
         parts = {part.casefold() for part in path.parts}
-        return "steamapps" in parts and "common" in parts or "epic games" in parts
+        return (
+            ("steamapps" in parts and "common" in parts)
+            or (
+                ("program files" in parts or "program files (x86)" in parts)
+                and "epic games" in parts
+            )
+        )
     except OSError:
         return False
 
@@ -148,13 +195,15 @@ def validate_command(
         allowed = allowed | _INTERNAL_EXECUTABLES
     if executable not in allowed and not _is_launcher_game_executable(command):
         raise PermissionError(f"Blocked: executable '{executable}' is not whitelisted")
+    if not internal:
+        _validate_user_dev_args(executable, [str(part) for part in command[1:]])
 
 
 def guarded_run(command, *args, **kwargs):
     validate_command(
         command,
         shell=bool(kwargs.get("shell", False)),
-        internal=True,
+        internal=is_trusted_internal(),
     )
     return subprocess._original_run(command, *args, **kwargs)
 
@@ -163,7 +212,7 @@ def guarded_popen(command, *args, **kwargs):
     validate_command(
         command,
         shell=bool(kwargs.get("shell", False)),
-        internal=True,
+        internal=is_trusted_internal(),
     )
     return subprocess._original_popen(command, *args, **kwargs)
 
@@ -188,7 +237,12 @@ def resolve_safe_path(
     raw = os.fspath(raw_path).strip().strip('"').strip("'")
     if not raw or "\x00" in raw:
         raise PermissionError("Blocked: invalid path")
+    _, nt_tail = ntpath.splitdrive(raw)
+    if ":" in nt_tail:
+        raise PermissionError("Blocked: NTFS alternate data streams are forbidden")
     resolved = Path(raw).expanduser().resolve(strict=False)
+    if any(":" in part for part in resolved.parts[1:]):
+        raise PermissionError("Blocked: NTFS alternate data streams are forbidden")
 
     plugins_dir = (BASE_DIR / "plugins").resolve()
     config_dir = (BASE_DIR / "config").resolve()

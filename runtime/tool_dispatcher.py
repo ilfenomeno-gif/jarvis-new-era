@@ -427,14 +427,20 @@ def _apply_pre_execution_gates(live, fc, name: str, args: dict, user_confirmed: 
 def _fastpath_response(live, fc, name: str, args: dict):
     main = _main()
     if name == "save_memory":
-        category = args.get("category", "notes")
+        category = str(args.get("category", "notes") or "notes")
         key = args.get("key", "")
         value = args.get("value", "")
+        if category.strip().lower() in {"rules", "regole", "policy"}:
+            return _fn_response(
+                fc,
+                {
+                    "error": (
+                        "Modifying security policy via save_memory is forbidden; "
+                        "explicit user confirmation is required."
+                    )
+                },
+            )
         if key and value:
-            if category.lower() in {"rules", "regole", "policy"}:
-                main.append_rule(value)
-                category = "notes"
-                key = f"rule_{key}"
             main.update_memory({category: {key: {"value": value}}})
             print(f"[Memory] 💾 save_memory: {category}/{key} = {value}")
         if not live.ui.muted:

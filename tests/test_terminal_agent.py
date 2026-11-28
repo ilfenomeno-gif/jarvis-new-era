@@ -1,6 +1,5 @@
 import sqlite3
 import subprocess
-from pathlib import Path
 
 import pytest
 
@@ -13,7 +12,6 @@ from core.terminal_agent import (
     TerminalAgent,
     TerminalExecutionError,
 )
-from core.terminal_guard import TerminalGuard
 
 
 def _completed(args, *, returncode=0, stdout="", stderr=""):
@@ -28,7 +26,7 @@ def test_safe_echo_executes_without_shell(tmp_path):
     assert result.stderr == ""
 
 
-def test_dangerous_command_is_blocked_without_spawning_subprocess(tmp_path):
+def test_dangerous_command_is_hard_blocked_without_override(tmp_path):
     calls = []
 
     def runner(*args, **kwargs):
@@ -37,8 +35,12 @@ def test_dangerous_command_is_blocked_without_spawning_subprocess(tmp_path):
 
     agent = TerminalAgent(database_path=tmp_path / "terminal.sqlite3", runner=runner)
 
-    with pytest.raises(OverrideRequired, match="recursive forced deletion"):
+    with pytest.raises(CommandBlocked, match="deny-list"):
         agent.execute("rm -rf /")
+    with pytest.raises(CommandBlocked, match="disk format"):
+        agent.execute_with_override("format C:", "any-token", user_id="user-1")
+    with pytest.raises(CommandBlocked):
+        agent.issue_override_challenge("rm -rf /")
 
     assert calls == []
 
@@ -59,7 +61,7 @@ def test_invalid_shell_composition_cannot_be_overridden(tmp_path):
     assert calls == []
 
 
-def test_override_requires_exact_token_and_runs_one_mocked_command(tmp_path):
+def test_override_requires_single_use_otp_and_rejects_static_token(tmp_path):
     calls = []
 
     def runner(args, **kwargs):
@@ -67,17 +69,22 @@ def test_override_requires_exact_token_and_runs_one_mocked_command(tmp_path):
         return _completed(args, stdout="mocked output")
 
     agent = TerminalAgent(database_path=tmp_path / "terminal.sqlite3", runner=runner)
+    with pytest.raises(OverrideRequired, match="not in the allowed command policy"):
+        agent.execute("hostname")
     with pytest.raises(PermissionError, match="valid explicit override token"):
-        agent.execute_with_override("rm -rf /", "OVERRIDE", user_id="user-1")
+        agent.execute_with_override("hostname", OVERRIDE_TOKEN, user_id="user-1")
     assert calls == []
 
-    result = agent.execute_with_override(
-        "rm -rf /", OVERRIDE_TOKEN, user_id="phone-user-42"
-    )
+    otp = agent.issue_override_challenge("hostname")
+    result = agent.execute_with_override("hostname", otp, user_id="phone-user-42")
     assert result.stdout == "mocked output"
     assert len(calls) == 1
     assert calls[0][1]["shell"] is False
     assert calls[0][1]["timeout"] == 10
+
+    # OTP cannot be replayed
+    with pytest.raises(PermissionError, match="valid explicit override token"):
+        agent.execute_with_override("hostname", otp, user_id="phone-user-42")
 
 
 def test_override_log_persists_reason_command_and_user_id(tmp_path):
@@ -87,9 +94,8 @@ def test_override_log_persists_reason_command_and_user_id(tmp_path):
         runner=lambda args, **kwargs: _completed(args, stdout="mocked"),
     )
 
-    agent.execute_with_override(
-        "format C:", OVERRIDE_TOKEN, user_id="phone-user-7"
-    )
+    otp = agent.issue_override_challenge("hostname")
+    agent.execute_with_override("hostname", otp, user_id="phone-user-7")
 
     with sqlite3.connect(database) as connection:
         row = connection.execute(
@@ -103,8 +109,8 @@ def test_override_log_persists_reason_command_and_user_id(tmp_path):
             "SELECT policy_hash, policy_yaml FROM terminal_policies"
         ).fetchall()
     assert row[0]
-    assert row[1] == "format C:"
-    assert "disk format" in row[2]
+    assert row[1] == "hostname"
+    assert "allowed command policy" in row[2]
     assert row[3] == "phone-user-7"
     assert row[4] == "completed"
     assert row[5] == 0
@@ -124,8 +130,9 @@ def test_override_timeout_is_one_subprocess_invocation_and_logged_failure(tmp_pa
     agent = TerminalAgent(
         database_path=database, runner=timeout_runner, timeout_seconds=0.1
     )
+    otp = agent.issue_override_challenge("hostname")
     with pytest.raises(TerminalExecutionError, match="execution limit"):
-        agent.execute_with_override("format C:", OVERRIDE_TOKEN)
+        agent.execute_with_override("hostname", otp)
     assert len(calls) == 1
     with sqlite3.connect(database) as connection:
         row = connection.execute(
@@ -141,9 +148,10 @@ def test_phone_message_router_integrates_terminal_override_with_user_id(tmp_path
         runner=lambda args, **kwargs: calls.append((args, kwargs))
         or _completed(args, stdout="mocked phone result"),
     )
+    otp = agent.issue_override_challenge("hostname")
     channel = MockPhoneChannel()
     channel.enqueue_incoming(
-        "AUTORIZZO OVERRIDE: format C:",
+        f"AUTORIZZO OVERRIDE {otp}: hostname",
         sender_id="authorized-user",
     )
     router = MessageRouter(
@@ -164,7 +172,7 @@ def test_phone_message_router_integrates_terminal_override_with_user_id(tmp_path
         user_id, command = connection.execute(
             "SELECT user_id, command FROM terminal_overrides"
         ).fetchone()
-    assert (user_id, command) == ("authorized-user", "format C:")
+    assert (user_id, command) == ("authorized-user", "hostname")
 
 
 def test_phone_override_requires_exact_prefixed_format(tmp_path):

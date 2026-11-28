@@ -46,9 +46,12 @@ def open_chrome_url(
     chrome = Path(executable_path) if executable_path else find_chrome_executable()
     if not chrome.is_file():
         raise FileNotFoundError(f"Chrome executable does not exist: {chrome}")
-    return subprocess.Popen(
-        [str(chrome), normalized_url],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    from core.guardrails import trusted_internal_subprocess
+
+    with trusted_internal_subprocess():
+        return subprocess.Popen(
+            [str(chrome), normalized_url],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )

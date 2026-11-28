@@ -15,17 +15,21 @@ import threading
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import websockets
 
 from core.gemini_chat import ask_gemini
 from core.logging_config import install_redaction_filter
+from core.secret_store import SecretStore
 
 _BASE_DIR = Path(__file__).resolve().parent.parent
 _CONFIG_PATH = _BASE_DIR / "config" / "api_keys.json"
+_WS_SECRET_NAME = "ws:token"
 _LOG_PATH = _BASE_DIR / "logs" / "ws_server.log"
 _HOST = "127.0.0.1"
-_PORT = 8766
+_PORT = int(os.environ.get("JARVIS_WS_PORT", "8766"))
+_AUTH_TIMEOUT_SEC = 5.0
 _LOG_MAX_BYTES = 1_000_000
 _LOG_BACKUP_COUNT = 3
 
@@ -75,22 +79,28 @@ def _configure_logging() -> None:
 def _load_or_create_token() -> str:
     try:
         with _TOKEN_LOCK:
+            store = SecretStore(_CONFIG_PATH.parent / "secrets.json")
+            stored = store.get(_WS_SECRET_NAME)
+            if isinstance(stored, str) and stored:
+                return stored
+
+            config: dict[str, Any] = {}
+            legacy_token: str | None = None
             if _CONFIG_PATH.is_file():
                 config = json.loads(_CONFIG_PATH.read_text(encoding="utf-8"))
-            else:
-                config = {}
-            if not isinstance(config, dict):
-                raise ValueError("config root must be a JSON object")
+                if not isinstance(config, dict):
+                    raise ValueError("config root must be a JSON object")
+                candidate = config.get("ws_token")
+                if isinstance(candidate, str) and candidate:
+                    legacy_token = candidate
 
-            token = config.get("ws_token")
-            if isinstance(token, str) and token:
-                return token
-
-            token = secrets.token_urlsafe(32)
-            config["ws_token"] = token
-            _atomic_write_json(_CONFIG_PATH, config)
+            token = legacy_token or secrets.token_urlsafe(32)
+            store.set(_WS_SECRET_NAME, token)
+            if "ws_token" in config:
+                config.pop("ws_token", None)
+                _atomic_write_json(_CONFIG_PATH, config)
             return token
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, json.JSONDecodeError, Exception) as exc:
         raise RuntimeError(f"Could not load or persist WebSocket token: {exc}") from exc
 
 
@@ -216,9 +226,27 @@ async def _dispatch_message(websocket, message: dict[str, Any], plugin_registry)
     await _send_status(websocket, "error", "unsupported message type")
 
 
+def _origin_allowed(websocket) -> bool:
+    headers = (
+        getattr(getattr(websocket, "request", None), "headers", None)
+        or getattr(websocket, "request_headers", None)
+    )
+    if not headers:
+        return True
+    origin = headers.get("Origin") or headers.get("origin")
+    if not origin:
+        return True
+    host = (urlparse(origin).hostname or "").casefold()
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
 async def _handle_connection(websocket, token: str, plugin_registry=None) -> None:
+    if not _origin_allowed(websocket):
+        _LOGGER.warning("Rejected WebSocket connection from disallowed Origin")
+        await websocket.close(code=4003, reason="forbidden origin")
+        return
     try:
-        first_message = await websocket.recv()
+        first_message = await asyncio.wait_for(websocket.recv(), timeout=_AUTH_TIMEOUT_SEC)
         auth = _decode_message(first_message)
     except Exception as exc:
         _LOGGER.warning("WebSocket connection failed authentication parsing: %s", exc)

@@ -29,8 +29,8 @@ def test_destructive_commands_are_blocked_and_require_override(command, reason):
 
     assert not result.allowed
     assert result.blocked
-    assert result.requires_override
-    assert reason in result.reason
+    assert not result.requires_override
+    assert reason in result.reason or "deny-list" in result.reason
 
 
 def test_unknown_executable_requires_explicit_override():
@@ -66,7 +66,9 @@ def test_policy_is_loaded_from_yaml_and_invalid_policy_is_rejected(tmp_path):
     guard = TerminalGuard(policy_path)
 
     assert guard.inspect("echo hello").allowed
-    assert guard.inspect("echo blocked").requires_override
+    blocked_res = guard.inspect("echo blocked")
+    assert blocked_res.blocked
+    assert not blocked_res.requires_override
 
     policy_path.write_text("version: 1\nblocked_patterns: [", encoding="utf-8")
     with pytest.raises(TerminalPolicyError, match="Invalid terminal policy YAML"):

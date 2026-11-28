@@ -18,7 +18,7 @@ from typing import Any
 from core.audit_log import AuditLog
 from core.browser_automation import BrowserAutomation
 from core.clipboard import copy_selection, paste_into
-from core.guardrails import redact_sensitive
+from core.guardrails import redact_sensitive, trusted_internal_subprocess
 from core.memory_store import MemoryStore
 from core.terminal_agent import (
     OVERRIDE_TOKEN,
@@ -445,17 +445,18 @@ class ComputerLoop:
     ) -> subprocess.CompletedProcess[str]:
         safe_command = redact_sensitive(command)
         try:
-            completed = subprocess.run(
-                command,
-                cwd=cwd,
-                shell=False,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=self.timeout_seconds,
-                check=False,
-            )
+            with trusted_internal_subprocess():
+                completed = subprocess.run(
+                    command,
+                    cwd=cwd,
+                    shell=False,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=self.timeout_seconds,
+                    check=False,
+                )
         except subprocess.TimeoutExpired as exc:
             self.audit_log.record(
                 tool="computer_loop",

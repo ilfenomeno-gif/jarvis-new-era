@@ -163,8 +163,6 @@ from memory.memory_manager import (
 )
 from ui import JarvisUI
 
-install_subprocess_guards()
-
 def get_base_dir():
     if getattr(sys, "frozen", False):
         return Path(sys.executable).parent
@@ -5381,6 +5379,7 @@ def main(argv=None):
     from core.chromium_logging import configure_chromium_logging
     from core.logging_config import configure_logging, setup_logging
 
+    install_subprocess_guards()
     configure_chromium_logging()
     if os.environ.get("JARVIS_LOG_LEGACY") == "1" or os.environ.get("JARVIS_LOG_DIAGNOSTIC", "1") != "1":
         configure_logging()

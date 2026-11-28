@@ -9,6 +9,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from core.guardrails import trusted_internal_subprocess
 from core.sidecar_runtime import JsonRpcSidecar, SidecarError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,14 +29,15 @@ def smoke(command: list[str], implementation: str, timeout: float = 15.0) -> Non
     environment = os.environ.copy()
     environment["JARVIS_POLYGLOT_TOKEN"] = token
     environment["JARVIS_SIDECAR_PORT"] = str(port)
-    process = subprocess.Popen(
-        command,
-        cwd=ROOT,
-        env=environment,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    with trusted_internal_subprocess():
+        process = subprocess.Popen(
+            command,
+            cwd=ROOT,
+            env=environment,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
     client = JsonRpcSidecar("127.0.0.1", port, token, timeout_seconds=1.0)
     deadline = time.monotonic() + timeout
     last_error: SidecarError | None = None
