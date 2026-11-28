@@ -9,7 +9,6 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Any
 
@@ -306,48 +305,12 @@ class SystemPulse:
 
     @classmethod
     def _read_gpu(cls) -> dict[str, float | None]:
-        result = {
-            "gpu_percent": None,
-            "gpu_memory_percent": None,
-            "gpu_memory_used_bytes": None,
-            "gpu_memory_total_bytes": None,
-        }
-        try:
-            import pynvml
+        from core.hw_metrics import read_gpu_vram_stats
 
-            initialized = False
-            try:
-                pynvml.nvmlInit()
-                initialized = True
-                handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-                utilization = pynvml.nvmlDeviceGetUtilizationRates(handle)
-                memory = pynvml.nvmlDeviceGetMemoryInfo(handle)
-                result["gpu_percent"] = cls._valid_percent(utilization.gpu)
-                used = cls._valid_number(memory.used)
-                total = cls._valid_number(memory.total)
-                result["gpu_memory_used_bytes"] = int(used) if used is not None else None
-                result["gpu_memory_total_bytes"] = int(total) if total is not None else None
-                if used is not None and total:
-                    result["gpu_memory_percent"] = min(used / total * 100.0, 100.0)
-            finally:
-                if initialized:
-                    with suppress(Exception):
-                        pynvml.nvmlShutdown()
-        except Exception:
-            with suppress(Exception):
-                import GPUtil
-
-                devices = GPUtil.getGPUs()
-                if devices:
-                    device = devices[0]
-                    result["gpu_percent"] = cls._valid_percent(device.load * 100.0)
-                    used = cls._valid_number(device.memoryUsed * 1024**2)
-                    total = cls._valid_number(device.memoryTotal * 1024**2)
-                    result["gpu_memory_used_bytes"] = int(used) if used is not None else None
-                    result["gpu_memory_total_bytes"] = int(total) if total is not None else None
-                    if used is not None and total:
-                        result["gpu_memory_percent"] = min(used / total * 100.0, 100.0)
-        return result
+        return read_gpu_vram_stats(
+            valid_percent=cls._valid_percent,
+            valid_number=cls._valid_number,
+        )
 
     def _read_network(self, now: float) -> tuple[float | None, float | None]:
         try:

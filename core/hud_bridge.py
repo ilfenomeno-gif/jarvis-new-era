@@ -449,20 +449,11 @@ class HudBridge:
                     if last_net is not None and now > last_t:
                         s["net"] = max(0.0, (total - last_net) / (now - last_t))
                     last_net, last_t = total, now
-                temperatures = getattr(psutil, "sensors_temperatures", None)
-                if temperatures is not None:
-                    try:
-                        readings = temperatures()
-                        values = [
-                            entry.current
-                            for entries in readings.values()
-                            for entry in entries
-                            if entry.current is not None
-                        ]
-                        if values:
-                            s["temperature"] = max(values)
-                    except (OSError, psutil.Error):
-                        pass
+                from core.hw_metrics import read_max_temperature_celsius
+
+                temp = read_max_temperature_celsius(psutil_mod=psutil)
+                if temp is not None:
+                    s["temperature"] = temp
             g = self._read_gpu()
             if g is not None:
                 s["gpu"] = g
