@@ -45,8 +45,3 @@ public-apis-mcp==0.1.0
 openai
 python-docx
 pdfplumber
-
-# Testing
-pytest
-pytest-isolated>=0.7,<1
-pytest-mock

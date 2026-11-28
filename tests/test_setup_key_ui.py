@@ -70,7 +70,7 @@ def test_plaintext_fallback_raises_visible_warning(config_dir, monkeypatch):
 
     assert warnings == [True]
     assert window._ready is True
-    assert json.loads((config_dir / "api_keys.json").read_text())["gemini_api_key"] == "secret-key"
+    assert not (config_dir / "api_keys.json").exists()
 
 
 def test_warning_dialog_names_the_file(monkeypatch):

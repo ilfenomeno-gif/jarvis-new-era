@@ -101,11 +101,13 @@ def _audit(command: str, outcome: str, detail: str = "") -> None:
 def kill_active() -> bool:
     with _active_lock:
         processes = list(_active_processes.values())
+        _active_processes.clear()
+    killed = False
     for process in processes:
         if process.poll() is None:
             process.kill()
-            return True
-    return False
+            killed = True
+    return killed
 
 
 def _command_argv(argv: tuple[str, ...]) -> tuple[str, ...]:
@@ -142,28 +144,58 @@ def _run_confirmed(
     _emit("start", command=safe_command, cwd=str(working_directory), status="running")
     _audit(command, "started")
     from core.guardrails import trusted_internal_subprocess
+    from core.plugin_sandbox import (
+        _attach_win32_kill_on_close_job,
+        _close_win32_job,
+        _read_bounded,
+    )
 
+    job_handle: int | None = None
     try:
         with trusted_internal_subprocess():
             process = subprocess.Popen(
-            _command_argv(result.argv),
-            cwd=working_directory,
-            shell=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+                _command_argv(result.argv),
+                cwd=working_directory,
+                shell=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        job_handle = _attach_win32_kill_on_close_job(process)
+        cap_bytes = max_output_bytes + 64
+        out_box: dict[str, Any] = {"data": "", "overflow": False}
+        err_box: dict[str, Any] = {"data": "", "overflow": False}
+        t_out = threading.Thread(
+            target=_read_bounded,
+            args=(process.stdout, cap_bytes, out_box),
+            kwargs={"drain_excess": True},
+            daemon=True,
         )
+        t_err = threading.Thread(
+            target=_read_bounded,
+            args=(process.stderr, cap_bytes, err_box),
+            kwargs={"drain_excess": True},
+            daemon=True,
+        )
+        t_out.start()
+        t_err.start()
         with _active_lock:
             _active_processes[execution_id] = process
         try:
-            stdout, stderr = process.communicate(timeout=timeout)
+            process.wait(timeout=timeout)
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
+            stdout = out_box["data"]
+            stderr = err_box["data"]
         except subprocess.TimeoutExpired:
             process.kill()
-            stdout, stderr = process.communicate()
-            output = _truncate_bytes(stdout or "", max_output_bytes)
-            error = _truncate_bytes(stderr or "", max_output_bytes)
+            try:
+                process.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
+            output = _truncate_bytes(out_box["data"], max_output_bytes)
+            error = _truncate_bytes(err_box["data"], max_output_bytes)
             reason = f"Command exceeded the {timeout:g}-second timeout."
             _emit(
                 "timeout",
@@ -203,6 +235,7 @@ def _run_confirmed(
     finally:
         with _active_lock:
             _active_processes.pop(execution_id, None)
+        _close_win32_job(job_handle)
 
 
 def run(

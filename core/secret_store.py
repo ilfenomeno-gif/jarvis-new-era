@@ -9,8 +9,12 @@ there is deliberately no plain-text fallback.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
+import os
 import sys
+import tempfile
+import threading
 from pathlib import Path
 from typing import Protocol
 
@@ -61,6 +65,7 @@ class SecretStore:
     def __init__(self, path: Path, backend: SecretBackend | None = None) -> None:
         self._path = Path(path)
         self._backend = backend if backend is not None else DpapiBackend()
+        self._lock = threading.RLock()
 
     def _load(self) -> dict[str, str]:
         if not self._path.exists():
@@ -73,18 +78,37 @@ class SecretStore:
 
     def _save(self, data: dict[str, str]) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+        payload = json.dumps(data, indent=2, sort_keys=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self._path.parent),
+            prefix=self._path.name + ".",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, self._path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            raise
 
     def set(self, key: str, value: str) -> None:
         if not key:
             raise ValueError("Secret key must not be empty.")
         token = self._backend.protect(value.encode("utf-8"))
-        data = self._load()
-        data[key] = base64.b64encode(token).decode("ascii")
-        self._save(data)
+        encoded = base64.b64encode(token).decode("ascii")
+        with self._lock:
+            data = self._load()
+            data[key] = encoded
+            self._save(data)
 
     def get(self, key: str) -> str | None:
-        encoded = self._load().get(key)
+        with self._lock:
+            encoded = self._load().get(key)
         if encoded is None:
             return None
         try:
@@ -93,12 +117,14 @@ class SecretStore:
             return None
 
     def delete(self, key: str) -> bool:
-        data = self._load()
-        if key not in data:
-            return False
-        del data[key]
-        self._save(data)
-        return True
+        with self._lock:
+            data = self._load()
+            if key not in data:
+                return False
+            del data[key]
+            self._save(data)
+            return True
 
     def keys(self) -> list[str]:
-        return sorted(self._load())
+        with self._lock:
+            return sorted(self._load())

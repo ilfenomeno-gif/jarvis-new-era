@@ -20,6 +20,7 @@ import socket
 import string
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 _DEPS_OK = False
@@ -349,6 +350,8 @@ _DEVICE_TTL_SECONDS = 7 * 86400
 _LOGIN_MAX_TRIES   = 6
 _LOGIN_WINDOW      = 300.0      # seconds the counter looks back over
 _LOGIN_LOCKOUT     = 300.0      # seconds an address waits after using them up
+_MAX_AES_CACHE     = 256
+_MAX_THROTTLE_IPS  = 1024
 
 
 class _Throttle:
@@ -361,22 +364,43 @@ class _Throttle:
     """
 
     def __init__(self):
-        self._fails: dict[str, list[float]] = {}
+        self._fails: OrderedDict[str, list[float]] = OrderedDict()
         self._lock = threading.Lock()
+
+    def _prune_stale_locked(self, now: float) -> None:
+        stale = [
+            ip
+            for ip, times in self._fails.items()
+            if not any(now - t < _LOGIN_WINDOW for t in times)
+        ]
+        for ip in stale:
+            self._fails.pop(ip, None)
 
     def blocked_for(self, who: str) -> float:
         """Seconds this address must wait, or 0."""
         now = time.time()
         with self._lock:
             tries = [t for t in self._fails.get(who, []) if now - t < _LOGIN_WINDOW]
+            if not tries:
+                self._fails.pop(who, None)
+                return 0.0
             self._fails[who] = tries
+            self._fails.move_to_end(who)
             if len(tries) < _LOGIN_MAX_TRIES:
                 return 0.0
             return max(0.0, _LOGIN_LOCKOUT - (now - tries[-1]))
 
     def record_failure(self, who: str) -> None:
+        now = time.time()
         with self._lock:
-            self._fails.setdefault(who, []).append(time.time())
+            tries = [t for t in self._fails.get(who, []) if now - t < _LOGIN_WINDOW]
+            tries.append(now)
+            self._fails[who] = tries
+            self._fails.move_to_end(who)
+            if len(self._fails) > _MAX_THROTTLE_IPS:
+                self._prune_stale_locked(now)
+                while len(self._fails) > _MAX_THROTTLE_IPS:
+                    self._fails.popitem(last=False)
 
     def clear(self, who: str) -> None:
         with self._lock:
@@ -397,7 +421,8 @@ class DashboardServer:
         # and `_auth` sweeps as it reads so nothing has to run a timer.
         self._tokens: dict[str, float]    = {}
         self._token_keys: dict[str, str]  = {}   # auth_token → session_key
-        self._aes_cache:  dict[str, bytes]= {}   # session_key → AES bytes
+        self._aes_cache: OrderedDict[str, bytes] = OrderedDict()   # session_key → AES bytes
+        self._aes_lock                    = threading.Lock()
         self._clients: set[WebSocket]     = set()
         self._client_tokens: dict[WebSocket, str] = {}
         self._phone_audio_clients: dict[WebSocket, str] = {}
@@ -485,9 +510,52 @@ class DashboardServer:
         return f"{self._ip}:{PORT}"
 
     def _aes_key(self, session_key: str) -> bytes:
-        if session_key not in self._aes_cache:
-            self._aes_cache[session_key] = _derive_key(session_key)
-        return self._aes_cache[session_key]
+        lock = getattr(self, "_aes_lock", None)
+        if lock is not None:
+            with lock:
+                cached = self._aes_cache.get(session_key)
+                if cached is not None:
+                    self._aes_cache.move_to_end(session_key)
+                    return cached
+        elif session_key in self._aes_cache:
+            return self._aes_cache[session_key]
+        derived = _derive_key(session_key)
+        if lock is not None:
+            with lock:
+                self._aes_cache[session_key] = derived
+                if isinstance(self._aes_cache, OrderedDict):
+                    self._aes_cache.move_to_end(session_key)
+                    while len(self._aes_cache) > _MAX_AES_CACHE:
+                        self._aes_cache.popitem(last=False)
+        else:
+            self._aes_cache[session_key] = derived
+        return derived
+
+    async def _aes_key_async(self, session_key: str) -> bytes:
+        lock = getattr(self, "_aes_lock", None)
+        if lock is not None:
+            with lock:
+                cached = self._aes_cache.get(session_key)
+                if cached is not None:
+                    self._aes_cache.move_to_end(session_key)
+                    return cached
+        return await asyncio.to_thread(self._aes_key, session_key)
+
+    def _sweep_expired(self, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        expired_toks = [
+            tok for tok, issued in self._tokens.items()
+            if now - issued > _TOKEN_TTL_SECONDS
+        ]
+        for tok in expired_toks:
+            self._tokens.pop(tok, None)
+            self._token_keys.pop(tok, None)
+        expired_devs = [
+            dev for dev, sess in self._device_sessions.items()
+            if now - float(sess.get("issued_at", now)) > _DEVICE_TTL_SECONDS
+        ]
+        for dev in expired_devs:
+            self._device_sessions.pop(dev, None)
 
     def _decrypt(self, token: str, enc_b64: str) -> str | None:
         sk = self._token_keys.get(token)
@@ -495,6 +563,16 @@ class DashboardServer:
             return None
         try:
             return _decrypt(self._aes_key(sk), enc_b64)
+        except Exception:
+            return None
+
+    async def _decrypt_async(self, token: str, enc_b64: str) -> str | None:
+        sk = self._token_keys.get(token)
+        if not sk:
+            return None
+        try:
+            aes_key = await self._aes_key_async(sk)
+            return _decrypt(aes_key, enc_b64)
         except Exception:
             return None
 
@@ -618,10 +696,11 @@ class DashboardServer:
             if entered in self._pending_keys and self._pending_keys[entered] > now:
                 self._throttle.clear(who)
                 del self._pending_keys[entered]          # one-time use
+                self._sweep_expired(now)
                 tok = secrets.token_urlsafe(32)
                 self._tokens[tok] = time.time()
                 self._token_keys[tok] = entered
-                self._aes_key(entered)                   # pre-derive & cache
+                await self._aes_key_async(entered)       # pre-derive & cache off-loop
                 if self._connect_callback:
                     self._connect_callback()
                 self._spawn_task(self.broadcast(
@@ -659,11 +738,12 @@ class DashboardServer:
 
             self._throttle.clear(who)
             del self._pending_keys[key]
+            self._sweep_expired(now)
             tok     = secrets.token_urlsafe(32)
             dev_tok = secrets.token_urlsafe(32)
             self._tokens[tok] = time.time()
             self._token_keys[tok] = key
-            self._aes_key(key)
+            await self._aes_key_async(key)
             self._device_sessions[dev_tok] = {"session_key": key, "issued_at": now}
 
             if self._connect_callback:
@@ -713,11 +793,12 @@ class DashboardServer:
                 self._throttle.record_failure(who)
                 return JSONResponse({"ok": False}, status_code=401)
             self._throttle.clear(who)
+            self._sweep_expired(now)
             session_key = sess["session_key"]
             tok = secrets.token_urlsafe(32)
             self._tokens[tok] = now
             self._token_keys[tok] = session_key
-            self._aes_key(session_key)
+            await self._aes_key_async(session_key)
             if self._connect_callback:
                 self._connect_callback()
             self._spawn_task(self.broadcast(
@@ -760,7 +841,7 @@ class DashboardServer:
             enc   = body.get("enc", "")
             if not isinstance(enc, str) or not enc:
                 return JSONResponse({"error": "Encrypted payload required"}, status_code=400)
-            text = self._decrypt(token, enc)
+            text = await self._decrypt_async(token, enc)
             if text is None:
                 return JSONResponse({"error": "Decryption failed"}, status_code=400)
             if text:
@@ -933,7 +1014,7 @@ class DashboardServer:
                         if not isinstance(enc, str) or not enc:
                             await websocket.send_json({"type": "error", "text": "Encrypted payload required."})
                             continue
-                        t = self._decrypt(tok, enc)
+                        t = await self._decrypt_async(tok, enc)
                         if t is None:
                             await websocket.send_json({"type": "error", "text": "Decryption failed."})
                             continue
@@ -996,14 +1077,17 @@ class DashboardServer:
 
         # Only make a certificate if HTTPS was actually asked for. Generating
         # one nobody uses just leaves a private key on disk.
-        try:
-            import json as _json
-            with open(BASE_DIR / "config" / "api_keys.json",
-                      encoding="utf-8") as f:
-                if _json.load(f).get("dashboard_https"):
-                    _ensure_certs()
-        except Exception:
-            pass
+        def _maybe_ensure_certs() -> None:
+            try:
+                import json as _json
+                with open(BASE_DIR / "config" / "api_keys.json",
+                          encoding="utf-8") as f:
+                    if _json.load(f).get("dashboard_https"):
+                        _ensure_certs()
+            except Exception:
+                pass
+
+        await asyncio.to_thread(_maybe_ensure_certs)
 
         use_ssl  = self._ssl_enabled()
         ssl_key  = BASE_DIR / "config" / "certs" / "jarvis.key"

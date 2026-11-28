@@ -1,11 +1,12 @@
+import contextlib
 import json
-import re
-from datetime import datetime
-from threading import Lock
-from pathlib import Path
-import sys
 import os
+import re
+import sys
 import tempfile
+from datetime import datetime
+from pathlib import Path
+from threading import RLock
 
 from core.guardrails import redact_sensitive
 
@@ -18,10 +19,10 @@ def get_base_dir() -> Path:
 
 BASE_DIR         = get_base_dir()
 MEMORY_PATH      = BASE_DIR / "memory" / "long_term.json"
-_lock            = Lock()
+_lock            = RLock()
 MAX_VALUE_LENGTH = 380
 USER_PROFILE_PATH = BASE_DIR / "config" / "user_profile.json"
-_profile_lock = Lock()
+_profile_lock = RLock()
 
 
 def load_user_profile() -> dict:
@@ -148,15 +149,22 @@ def set_trim_notifier(fn) -> None:
 
 
 def _trim_to_limit(memory: dict) -> dict:
-    if len(json.dumps(memory, ensure_ascii=False)) <= MEMORY_MAX_CHARS:
+    total_len = len(json.dumps(memory, ensure_ascii=False))
+    if total_len <= MEMORY_MAX_CHARS:
         return memory
     entries = _all_entries(memory)
     entries.sort(key=lambda t: t[2].get("updated", "0000-00-00"))
     dropped = []
-    for cat, key, _ in entries:
-        if len(json.dumps(memory, ensure_ascii=False)) <= MEMORY_MAX_CHARS:
-            break
+    for cat, key, entry in entries:
+        if total_len <= MEMORY_MAX_CHARS:
+            total_len = len(json.dumps(memory, ensure_ascii=False))
+            if total_len <= MEMORY_MAX_CHARS:
+                break
+        item_cost = len(json.dumps(key, ensure_ascii=False)) + len(
+            json.dumps(entry, ensure_ascii=False)
+        ) + 4
         del memory[cat][key]
+        total_len = max(0, total_len - item_cost)
         dropped.append(f"{cat}/{key}")
         print(f"[Memory] 🗑️  Trimmed {cat}/{key}")
     if dropped and _trim_notifier:
@@ -169,17 +177,31 @@ def _trim_to_limit(memory: dict) -> dict:
             pass
     return memory
 
+
 def save_memory(memory: dict) -> None:
     if not isinstance(memory, dict):
         return
     memory = redact_sensitive(memory)
     memory = _trim_to_limit(memory)
     MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(memory, indent=2, ensure_ascii=False)
     with _lock:
-        MEMORY_PATH.write_text(
-            json.dumps(memory, indent=2, ensure_ascii=False),
-            encoding="utf-8",
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(MEMORY_PATH.parent),
+            prefix=MEMORY_PATH.name + ".",
+            suffix=".tmp",
         )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, MEMORY_PATH)
+        except Exception:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            raise
 
 
 def _truncate_value(val: str) -> str:
@@ -212,13 +234,14 @@ def _recursive_update(target: dict, updates: dict) -> bool:
 
 
 def update_memory(memory_update: dict) -> dict:
-    if not isinstance(memory_update, dict) or not memory_update:
-        return load_memory()
-    memory = load_memory()
-    if _recursive_update(memory, memory_update):
-        save_memory(memory)
-        print(f"[Memory] 💾 Saved: {list(memory_update.keys())}")
-    return memory
+    with _lock:
+        if not isinstance(memory_update, dict) or not memory_update:
+            return load_memory()
+        memory = load_memory()
+        if _recursive_update(memory, memory_update):
+            save_memory(memory)
+            print(f"[Memory] 💾 Saved: {list(memory_update.keys())}")
+        return memory
 
 def _entry_value(entry) -> str:
     """Accept both the {'value': ..., 'updated': ...} shape and a bare string,

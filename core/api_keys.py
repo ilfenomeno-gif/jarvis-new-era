@@ -11,7 +11,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-from core.secret_store import SecretStore
+from core.secret_store import SecretBackendError, SecretStore
 
 SECRET_NAME = "gemini_api_key"
 _BASE = Path(__file__).resolve().parents[1]
@@ -65,9 +65,7 @@ def gemini_api_key(config_dir: Path | None = None) -> str:
 
 def save_gemini_key(config_dir: Path, key: str, os_name: str,
                     store: SecretStore | None = None) -> bool:
-    """Persist the key from the setup screen. Returns True when it went into the
-    SecretStore; False when no secure backend exists and it was written to
-    api_keys.json as before."""
+    """Persist the key into the encrypted SecretStore. Fails closed if unavailable."""
     config_dir = Path(config_dir)
     path = config_dir / "api_keys.json"
     with _API_KEYS_LOCK:
@@ -78,17 +76,19 @@ def save_gemini_key(config_dir: Path, key: str, os_name: str,
                 data = {}
         except Exception:
             data = {}
-        data["os_system"] = os_name
-        secured = False
         try:
-            store = store or SecretStore(config_dir / "secrets.json")
-            store.set(SECRET_NAME, key)
-            secured = store.get(SECRET_NAME) == key
-        except Exception:
-            secured = False
-        data["gemini_api_key"] = "" if secured else key
+            active_store = store or SecretStore(config_dir / "secrets.json")
+            active_store.set(SECRET_NAME, key)
+            if active_store.get(SECRET_NAME) != key:
+                raise SecretBackendError("SecretStore verification read-back mismatch.")
+        except SecretBackendError:
+            raise
+        except Exception as exc:
+            raise SecretBackendError(f"SecretStore unavailable: {exc}") from exc
+        data["os_system"] = os_name
+        data["gemini_api_key"] = ""
         _atomic_write_json(path, data)
-        return secured
+        return True
 
 
 def migrate(config_dir: Path | None = None, store: SecretStore | None = None,

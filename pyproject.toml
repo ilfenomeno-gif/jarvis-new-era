@@ -7,7 +7,7 @@ name = "jarvis-vii"
 version = "0.1.0"
 description = "JARVIS VII — assistente agentico multimodale (visione + LLM + automazione desktop)"
 requires-python = ">=3.11"
-readme = "README.md"
+readme = "readme.md"
 license = { text = "Proprietary" }
 authors = [{ name = "PC" }]
 
@@ -57,6 +57,9 @@ dependencies = [
     "openai",
     "python-docx",
     "pdfplumber",
+    "pydantic",
+    "python-dotenv",
+    "openpyxl",
 ]
 
 [project.optional-dependencies]
@@ -83,13 +86,20 @@ py-modules = ["main", "ui"]
 where = ["."]
 include = [
     "actions*",
+    "adapters*",
     "agents*",
+    "capabilities*",
+    "connectors*",
     "core*",
     "dashboard*",
+    "kernel*",
     "memory*",
+    "orchestrator*",
     "plugins*",
     "providers*",
     "runtime*",
+    "server*",
+    "sidecars*",
     "ui_components*",
 ]
 

@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -595,3 +598,183 @@ def test_ws_server_rejects_disallowed_origin_and_auth_timeout():
     finally:
         ws_server._AUTH_TIMEOUT_SEC = orig_timeout
     assert ws_slow.closed[0] == 4001
+
+
+# ---------------------------------------------------------------------------
+# BATCH 3 — Atomicity, Non-Blocking Loop, Caches, Bounded I/O & Hygiene
+# ---------------------------------------------------------------------------
+
+
+def test_secret_store_concurrent_atomic_updates(tmp_path):
+    from core.secret_store import SecretStore
+
+    class _XorBackend:
+        def protect(self, data: bytes) -> bytes:
+            return bytes(b ^ 0x5A for b in data)
+
+        def unprotect(self, data: bytes) -> bytes:
+            return bytes(b ^ 0x5A for b in data)
+
+    store = SecretStore(tmp_path / "secrets.json", _XorBackend())
+    errors: list[Exception] = []
+
+    def worker(tid: int) -> None:
+        try:
+            for idx in range(10):
+                key = f"k_{tid}_{idx}"
+                store.set(key, f"val_{tid}_{idx}")
+                assert store.get(key) == f"val_{tid}_{idx}"
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(t,)) for t in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert not errors
+    keys = store.keys()
+    assert len(keys) == 60
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_memory_manager_atomic_concurrent_and_linear_trim(tmp_path, monkeypatch):
+    import memory.memory_manager as mm
+
+    mem_path = tmp_path / "long_term.json"
+    monkeypatch.setattr(mm, "MEMORY_PATH", mem_path)
+    errors: list[Exception] = []
+
+    def writer(tid: int) -> None:
+        try:
+            for i in range(8):
+                mm.update_memory({"notes": {f"note_{tid}_{i}": f"entry_{tid}_{i}"}})
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(t,)) for t in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+
+    assert not errors
+    loaded = json.loads(mem_path.read_text(encoding="utf-8"))
+    assert len(loaded["notes"]) == 32
+    assert not list(tmp_path.glob("*.tmp"))
+
+    monkeypatch.setattr(mm, "MEMORY_MAX_CHARS", 2_000)
+    big = mm._empty_memory()
+    for i in range(400):
+        big["notes"][f"item_{i:04d}"] = {"value": "x" * 200, "updated": f"2026-01-{(i % 28) + 1:02d}"}
+    t0 = time.perf_counter()
+    trimmed = mm._trim_to_limit(big)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.0
+    assert len(json.dumps(trimmed, ensure_ascii=False)) <= 2_000
+
+
+def test_dashboard_bounded_aes_cache_and_throttle(monkeypatch):
+    import dashboard.server as srv_mod
+
+    monkeypatch.setattr(srv_mod, "_derive_key", lambda k: k.encode("utf-8").ljust(32, b"0")[:32])
+    srv = srv_mod.DashboardServer()
+    for i in range(300):
+        srv._aes_key(f"SESSION_{i:04d}")
+    assert len(srv._aes_cache) == srv_mod._MAX_AES_CACHE
+    assert "SESSION_0000" not in srv._aes_cache
+    assert "SESSION_0299" in srv._aes_cache
+
+    for i in range(1100):
+        srv._throttle.record_failure(f"10.0.{i // 256}.{i % 256}")
+    assert len(srv._throttle._fails) <= srv_mod._MAX_THROTTLE_IPS
+
+
+def test_hud_bridge_content_length_and_bounded_executor(tmp_path):
+    import urllib.error
+    import urllib.request
+
+    from core.hud_bridge import HudBridge
+
+    html = tmp_path / "hud.html"
+    html.write_text("<html>/*__JARVIS_HUD_TOKEN__*/\"\"</html>", encoding="utf-8")
+    bridge = HudBridge(port=0, html_path=html)
+    called: list[str] = []
+    bridge.on_system = called.append
+    url = bridge.start(window="none")
+    try:
+        for bad_len, expected_status in [("-5", 400), ("999999", 413)]:
+            req = urllib.request.Request(
+                f"{url}api/system",
+                data=b'{"action":"ping"}',
+                method="POST",
+                headers={
+                    "X-HUD": "1",
+                    "X-HUD-Token": bridge.auth_token,
+                    "Content-Length": bad_len,
+                },
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(req, timeout=3)
+            assert exc_info.value.code == expected_status
+        for idx in range(6):
+            bridge._fire(bridge.on_system, f"ev-{idx}")
+    finally:
+        bridge.stop()
+    assert bridge._cb_executor is None
+    assert len(called) <= 6
+
+
+def test_terminal_exec_kill_active_all_and_bounded_output(monkeypatch):
+    from actions import terminal_exec
+    from core.guardrails import trusted_internal_subprocess
+
+    with trusted_internal_subprocess():
+        p1 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+        p2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+    with terminal_exec._active_lock:
+        terminal_exec._active_processes["p1"] = p1
+        terminal_exec._active_processes["p2"] = p2
+    try:
+        assert terminal_exec.kill_active() is True
+        assert p1.wait(timeout=5) is not None
+        assert p2.wait(timeout=5) is not None
+        assert terminal_exec._active_processes == {}
+    finally:
+        for p in (p1, p2):
+            if p.poll() is None:
+                p.kill()
+
+    monkeypatch.setattr(
+        terminal_exec,
+        "_command_argv",
+        lambda _argv: (sys.executable, "-c", "print('A' * 20000)"),
+    )
+    res = terminal_exec.run("echo bounded")
+    assert res["ok"] is True, res
+    assert len(res["stdout"].encode("utf-8")) <= 8000
+    assert "[...output truncated]" in res["stdout"]
+
+
+def test_main_window_no_shared_mutable_viewer3d_attributes():
+    from ui import MainWindow
+
+    for attr in ("_viewer3d_pending", "_viewer3d_hover_state", "_viewer3d_models", "_viewer3d_look"):
+        assert attr not in MainWindow.__dict__, f"{attr} must be per-instance in __init__"
+
+
+def test_packaging_and_config_hygiene():
+    import tomllib
+
+    data = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert data["project"]["readme"] == "readme.md"
+    assert (PROJECT_ROOT / data["project"]["readme"]).is_file()
+    for pkg in ("adapters*", "capabilities*", "connectors*", "kernel*", "orchestrator*", "server*", "sidecars*"):
+        assert pkg in data["tool"]["setuptools"]["packages"]["find"]["include"]
+    for dep in ("pydantic", "python-dotenv", "openpyxl"):
+        assert dep in data["project"]["dependencies"]
+    assert not (PROJECT_ROOT / "pytest.ini").exists()
+    req_lines = (PROJECT_ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    assert not any(line.strip().startswith("pytest") for line in req_lines)
+

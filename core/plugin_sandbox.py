@@ -126,7 +126,7 @@ def _close_win32_job(job_handle: int | None) -> None:
             ctypes.windll.kernel32.CloseHandle(job_handle)
 
 
-def _read_bounded(stream, max_bytes: int, dest: dict) -> None:
+def _read_bounded(stream, max_bytes: int, dest: dict, *, drain_excess: bool = False) -> None:
     chunks: list[bytes] = []
     total = 0
     overflow = False
@@ -135,14 +135,18 @@ def _read_bounded(stream, max_bytes: int, dest: dict) -> None:
             chunk = stream.read(_READ_CHUNK_BYTES)
             if not chunk:
                 break
+            if overflow:
+                continue
             total += len(chunk)
             if total > max_bytes:
                 overflow = True
                 keep = max(0, max_bytes - (total - len(chunk)))
                 if keep:
                     chunks.append(chunk[:keep])
-                break
-            chunks.append(chunk)
+                if not drain_excess:
+                    break
+            else:
+                chunks.append(chunk)
     except Exception:
         pass
     finally:

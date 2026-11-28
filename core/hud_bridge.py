@@ -27,6 +27,7 @@ import threading
 import time
 import webbrowser
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -85,6 +86,9 @@ class HudBridge:
         self._speak_timer: threading.Timer | None = None
         self._server: ThreadingHTTPServer | None = None
         self._stop = threading.Event()
+        self._cb_executor: ThreadPoolExecutor | None = ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="hud-cb",
+        )
         self._gpu_ok = os.name == "nt"
         self._auth_token = secrets.token_urlsafe(32)
 
@@ -235,7 +239,15 @@ class HudBridge:
                     return self.send_error(403)
                 try:
                     n = int(self.headers.get("Content-Length", "0"))
-                    body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+                except ValueError:
+                    return self.send_error(400)
+                if n < 0:
+                    return self.send_error(400)
+                if n > 65536:
+                    return self.send_error(413)
+                try:
+                    raw = self.rfile.read(n) if n else b"{}"
+                    body = json.loads(raw or b"{}")
                 except (ValueError, json.JSONDecodeError):
                     return self.send_error(400)
                 if self.path == "/api/chat" and isinstance(body.get("text"), str) and body["text"].strip():
@@ -270,6 +282,9 @@ class HudBridge:
         if server:
             server.shutdown()
             server.server_close()
+        executor, self._cb_executor = self._cb_executor, None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     def set_plugins(self, items: Iterable[str | dict]) -> None:
         """['gev_plugin', {'name': 'spotify', 'active': False}, ...]"""
@@ -402,8 +417,14 @@ class HudBridge:
 
     # ------------------------------------------------------------------ interni
     def _fire(self, cb: Callable | None, arg: str) -> None:
-        if cb:
-            threading.Thread(target=cb, args=(arg,), daemon=True).start()
+        if not cb or self._stop.is_set():
+            return
+        executor = self._cb_executor
+        if executor is None:
+            executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hud-cb")
+            self._cb_executor = executor
+        with contextlib.suppress(RuntimeError):
+            executor.submit(cb, arg)
 
     def _broadcast(self, payload: dict) -> None:
         msg = json.dumps(payload)

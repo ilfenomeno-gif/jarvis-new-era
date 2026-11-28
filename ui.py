@@ -1135,6 +1135,15 @@ class MainWindow(QMainWindow):
             "follow": None,
             "annotations": [],
         }
+        self._viewer3d = None
+        self._viewer3d_loaded = False
+        self._viewer3d_pending: list = []
+        self._viewer3d_hover_state: dict = {"name": "", "text": ""}
+        self._viewer3d_models: dict = {}
+        self._viewer3d_active: str = ""
+        self._viewer3d_look: dict = {}
+        self._viewer3d_last_error: str = ""
+        self._viewer3d_shot = None
 
         # Load customization from config
         _cfg = _read_full_config()
@@ -1721,7 +1730,6 @@ class MainWindow(QMainWindow):
 
     _viewer3d = None
     _viewer3d_loaded = False
-    _viewer3d_pending: list = []
 
     def _viewer3d_ensure(self):
         if self._viewer3d is None:
@@ -1750,11 +1758,8 @@ class MainWindow(QMainWindow):
             self._viewer3d = view
         return self._viewer3d
 
-    _viewer3d_hover_state: dict = {"name": "", "text": ""}
-    _viewer3d_models: dict = {}
-    _viewer3d_active: str = ""
-    _viewer3d_look: dict = {}
     _LOOK_COMMANDS = ("setLighting", "setMaterialStyle")
+    _viewer3d_active: str = ""
     _viewer3d_last_error: str = ""
     _viewer3d_shot = None  # {"event": threading.Event, "path": str, "error": str} while a screenshot is awaited
 
@@ -4442,7 +4447,12 @@ class MainWindow(QMainWindow):
 
     def _on_setup_done(self, key: str, os_name: str):
         from core.api_keys import save_gemini_key
-        if not save_gemini_key(CONFIG_DIR, key, os_name):
+        from core.secret_store import SecretBackendError
+
+        try:
+            if not save_gemini_key(CONFIG_DIR, key, os_name):
+                self._warn_plaintext_key()
+        except SecretBackendError:
             self._warn_plaintext_key()
         self._ready = True
         if self._overlay:
