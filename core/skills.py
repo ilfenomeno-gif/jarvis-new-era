@@ -195,9 +195,24 @@ class SkillRegistry:
                  "tool_refs": s.tool_refs, "reason": s.reason}
                 for s in self._skills.values()]
 
-    def read_body(self, name: str) -> str:
+    def mark_review_required(self, name: str, reason: str = "manual review required") -> Skill:
+        """Transition a skill to `review_required` and persist forced gate."""
+        skill = self.get(name)
+        skill.status = "review_required"
+        skill.reason = reason or "manual review required"
+        self._forced[name] = skill.reason
+        self._approved.pop(name, None)
+        self._write_state()
+        self._audit.record(tool="skill.review_required", skill=name, outcome="ok", detail=skill.reason)
+        return skill
+
+    def read_body(self, name: str, *, enforce_review: bool = False) -> str:
         """Level 2."""
         skill = self.get(name)
+        if enforce_review and skill.status != "active":
+            raise SkillError(
+                f"Skill '{name}' is {skill.status}: {skill.reason or 'requires review before use'}"
+            )
         return parse_frontmatter((skill.path / "SKILL.md").read_text(encoding="utf-8"))[1]
 
     def read_reference(self, name: str, relative: str) -> str:
@@ -212,7 +227,9 @@ class SkillRegistry:
     def activate(self, name: str, connectors: ConnectorRegistry | None = None) -> Activation:
         skill = self.get(name)
         if skill.status != "active":
-            raise SkillError(f"Skill '{name}' is {skill.status}: {skill.reason or 'not approved'}")
+            reason = f"Skill '{name}' is {skill.status}: {skill.reason or 'not approved'}"
+            self._audit.record(tool="skill.activate", skill=name, outcome="blocked", detail=reason)
+            raise SkillError(reason)
         missing = []
         for ref in skill.tool_refs:
             if connectors is None:

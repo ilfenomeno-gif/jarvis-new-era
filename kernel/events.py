@@ -5,10 +5,50 @@ from __future__ import annotations
 import inspect
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from types import MappingProxyType
 from uuid import uuid4
 
 EventHandler = Callable[["Event"], Awaitable[None]]
+
+
+@dataclass(frozen=True, slots=True)
+class EventEnvelope:
+    """Rich opt-in trace envelope convertible to a kernel Event."""
+
+    event_type: str
+    source: str
+    payload: Mapping[str, object] = field(default_factory=dict)
+    event_id: str = field(default_factory=lambda: uuid4().hex)
+    trace_id: str = field(default_factory=lambda: uuid4().hex)
+    correlation_id: str | None = None
+    timestamp_utc: str = field(
+        default_factory=lambda: datetime.now(UTC).isoformat(timespec="milliseconds")
+    )
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.event_type, str) or not self.event_type.strip():
+            raise ValueError("event_type must not be empty.")
+        if not isinstance(self.source, str) or not self.source.strip():
+            raise ValueError("source must not be empty.")
+        if not isinstance(self.payload, Mapping):
+            raise TypeError("EventEnvelope payload must be a mapping.")
+        object.__setattr__(self, "event_type", self.event_type.strip())
+        object.__setattr__(self, "source", self.source.strip())
+        object.__setattr__(self, "payload", MappingProxyType(dict(self.payload)))
+
+    def to_event(self) -> "Event":
+        return Event(
+            name=self.event_type,
+            payload={
+                **self.payload,
+                "event_id": self.event_id,
+                "trace_id": self.trace_id,
+                "source": self.source,
+                "timestamp_utc": self.timestamp_utc,
+            },
+            correlation_id=self.correlation_id or self.trace_id,
+        )
 
 
 class EventBusClosedError(RuntimeError):

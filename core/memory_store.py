@@ -172,6 +172,21 @@ class MemoryStore:
                     payload_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS kg_nodes (
+                    entity_id TEXT PRIMARY KEY,
+                    entity_type TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    properties_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS kg_edges (
+                    src_id TEXT NOT NULL,
+                    relation TEXT NOT NULL,
+                    dst_id TEXT NOT NULL,
+                    properties_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (src_id, relation, dst_id)
+                );
                 """
             )
 
@@ -339,3 +354,166 @@ class MemoryStore:
             }
             for row in rows
         ]
+
+    # ── Knowledge Graph & Hybrid Search (opt-in JARVIS VIII foundation) ───────
+
+    def upsert_entity(
+        self,
+        entity_id: str,
+        entity_type: str,
+        label: str,
+        properties: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        entity_id = self._validate_key(entity_id, "entity_id")
+        entity_type = self._validate_key(entity_type, "entity_type")
+        clean_label = str(_sanitize_value(label or entity_id)).strip()[:500]
+        clean_props = _sanitize_value(dict(properties or {}))
+        encoded = _json_value(clean_props)
+        now = _now()
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO kg_nodes (entity_id, entity_type, label, properties_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(entity_id) DO UPDATE SET
+                    entity_type = excluded.entity_type,
+                    label = excluded.label,
+                    properties_json = excluded.properties_json,
+                    updated_at = excluded.updated_at
+                """,
+                (entity_id, entity_type, clean_label, encoded, now),
+            )
+        return {
+            "entity_id": entity_id,
+            "entity_type": entity_type,
+            "label": clean_label,
+            "properties": clean_props,
+            "updated_at": now,
+        }
+
+    def link_entities(
+        self,
+        src_id: str,
+        relation: str,
+        dst_id: str,
+        properties: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        src_id = self._validate_key(src_id, "src_id")
+        relation = self._validate_key(relation, "relation")
+        dst_id = self._validate_key(dst_id, "dst_id")
+        clean_props = _sanitize_value(dict(properties or {}))
+        encoded = _json_value(clean_props)
+        now = _now()
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO kg_edges (src_id, relation, dst_id, properties_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(src_id, relation, dst_id) DO UPDATE SET
+                    properties_json = excluded.properties_json,
+                    updated_at = excluded.updated_at
+                """,
+                (src_id, relation, dst_id, encoded, now),
+            )
+        return {
+            "src_id": src_id,
+            "relation": relation,
+            "dst_id": dst_id,
+            "properties": clean_props,
+            "updated_at": now,
+        }
+
+    def query_neighbors(
+        self,
+        entity_id: str,
+        *,
+        relation: str | None = None,
+        limit: int = 25,
+    ) -> list[dict[str, Any]]:
+        entity_id = self._validate_key(entity_id, "entity_id")
+        params: list[Any] = [entity_id, entity_id]
+        rel_clause = ""
+        if relation is not None:
+            rel_clause = "AND e.relation = ?"
+            params.append(self._validate_key(relation, "relation"))
+        params.append(max(1, min(int(limit), 100)))
+        with self._connection() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT e.src_id, e.relation, e.dst_id, e.properties_json,
+                       ns.label AS src_label, ns.entity_type AS src_type,
+                       nd.label AS dst_label, nd.entity_type AS dst_type
+                FROM kg_edges e
+                LEFT JOIN kg_nodes ns ON ns.entity_id = e.src_id
+                LEFT JOIN kg_nodes nd ON nd.entity_id = e.dst_id
+                WHERE (e.src_id = ? OR e.dst_id = ?) {rel_clause}
+                ORDER BY e.updated_at DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        return [
+            {
+                "src_id": row["src_id"],
+                "src_label": row["src_label"] or row["src_id"],
+                "src_type": row["src_type"] or "unknown",
+                "relation": row["relation"],
+                "dst_id": row["dst_id"],
+                "dst_label": row["dst_label"] or row["dst_id"],
+                "dst_type": row["dst_type"] or "unknown",
+                "properties": json.loads(row["properties_json"]),
+            }
+            for row in rows
+        ]
+
+    def hybrid_search(
+        self,
+        query: str,
+        *,
+        scope: str | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        tokens = [tok.casefold() for tok in str(query or "").split() if len(tok.strip()) >= 2]
+        if not tokens:
+            return []
+        max_items = max(1, min(int(limit), 50))
+        hits: list[dict[str, Any]] = []
+        with self._connection() as connection:
+            if scope is not None:
+                mem_rows = connection.execute(
+                    "SELECT scope, memory_key, value_json FROM jarvis_memory WHERE scope = ?",
+                    (self._validate_scope(scope),),
+                ).fetchall()
+            else:
+                mem_rows = connection.execute(
+                    "SELECT scope, memory_key, value_json FROM jarvis_memory"
+                ).fetchall()
+            node_rows = connection.execute(
+                "SELECT entity_id, entity_type, label, properties_json FROM kg_nodes"
+            ).fetchall()
+
+        for row in mem_rows:
+            hay = f"{row['memory_key']} {row['value_json']}".casefold()
+            score = sum(1 for tok in tokens if tok in hay)
+            if score > 0:
+                hits.append({
+                    "kind": "memory",
+                    "score": float(score),
+                    "scope": row["scope"],
+                    "key": row["memory_key"],
+                    "value": json.loads(row["value_json"]),
+                })
+        for row in node_rows:
+            hay = f"{row['entity_id']} {row['entity_type']} {row['label']} {row['properties_json']}".casefold()
+            score = sum(1 for tok in tokens if tok in hay)
+            if score > 0:
+                hits.append({
+                    "kind": "entity",
+                    "score": float(score) + 0.5,
+                    "entity_id": row["entity_id"],
+                    "entity_type": row["entity_type"],
+                    "label": row["label"],
+                    "properties": json.loads(row["properties_json"]),
+                })
+        hits.sort(key=lambda item: (-item["score"], str(item.get("key") or item.get("entity_id"))))
+        return hits[:max_items]

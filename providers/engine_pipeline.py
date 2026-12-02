@@ -113,7 +113,8 @@ class PipelineEngine:
     def __init__(self, llm, stt=None, tts=None, *, config=None,
                  log=None, history_chars: int = _DEFAULT_HISTORY_CHARS,
                  retries: int = 1, timeout: float = 60.0,
-                 tracer: Tracer | None = None):
+                 tracer: Tracer | None = None,
+                 barge_in: bool = False):
         self._llm = llm
         self._stt = stt
         self._tts = tts
@@ -132,10 +133,7 @@ class PipelineEngine:
             "max_tool_chars": llm_caps.get("max_tool_chars"),
             "vision": bool(llm_caps.get("vision")),
             "audio_out": tts is not None,
-            # A local pipeline has no server deciding when the user has started
-            # talking over it. Until an engine can do that, `interrupt()` stops
-            # playback and this stays false rather than claiming otherwise.
-            "barge_in": False,
+            "barge_in": bool(barge_in),
             "non_blocking": False,
             "resumption": False,
         })
@@ -152,6 +150,8 @@ class PipelineEngine:
         self._history: list[dict] = []
         self._queue: asyncio.Queue = asyncio.Queue()
         self._gen: Optional[asyncio.Task] = None
+        self._speaking_task: Optional[asyncio.Task] = None
+        self._speak_cancel_evt = asyncio.Event()
         self._closed = False
         # Tool calls handed out and not yet answered. A model that emits two
         # calls in one turn must have BOTH answered before the next generation,
@@ -307,6 +307,8 @@ class PipelineEngine:
             self._vad_quiet_ms = 0.0
             if self._vad_speech_ms >= _VAD_MIN_SPEECH_MS:
                 self._vad_started = True
+                if self.caps.get("barge_in"):
+                    self.interrupt()
             return
 
         if not self._vad_started:
@@ -424,6 +426,16 @@ class PipelineEngine:
             await asyncio.gather(*jobs, return_exceptions=True)
 
     # ── interruption ─────────────────────────────────────────────────────────
+    def cancel_speaking(self) -> bool:
+        """Stop in-flight TTS synthesis/playback without discarding prior history."""
+        self._speak_cancel_evt.set()
+        cancelled = False
+        task = getattr(self, "_speaking_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+            cancelled = True
+        return cancelled
+
     def interrupt(self) -> None:
         """Stop the current generation. Called when the user talks over it.
 
@@ -431,6 +443,7 @@ class PipelineEngine:
         was already said was heard, and deleting it would make the assistant
         deny having said something the user is replying to.
         """
+        self.cancel_speaking()
         if self._gen and not self._gen.done():
             self._gen.cancel()
 
@@ -653,6 +666,7 @@ class PipelineEngine:
     async def _speak(self, text: str) -> None:
         if self._tts is None:
             return
+        self._speak_cancel_evt.clear()
         text = _speakable(text)
         language = getattr(self._stt, "detected_language", "")
         if not language or language.casefold().startswith("it"):
@@ -691,6 +705,8 @@ class PipelineEngine:
                         self._max_retries,
                         timeout=self._provider_timeout,
                     ):
+                        if self._speak_cancel_evt.is_set():
+                            break
                         if pcm:
                             if first is None:
                                 first = time.monotonic() - t0
@@ -1070,6 +1086,40 @@ def _take_sentences(buf: str) -> tuple:
             out.append(buf[:cut].strip())
             buf = buf[cut:].lstrip()
     return out, buf
+
+
+def split_tts_clauses(text: str, *, min_chars: int = 12, max_chars: int = 180) -> list[str]:
+    """Split text into speakable clause-sized chunks for low-latency TTS."""
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+    parts = re.split(r"(?<=[.!?;:\n])\s+|(?<=,)\s+", raw)
+    clauses: list[str] = []
+    current = ""
+    for part in parts:
+        piece = part.strip()
+        if not piece:
+            continue
+        if not current:
+            current = piece
+        elif len(current) < min_chars or len(current) + 1 + len(piece) <= min_chars * 2:
+            current = f"{current} {piece}"
+        else:
+            clauses.append(current)
+            current = piece
+    if current:
+        clauses.append(current)
+    bounded: list[str] = []
+    for item in clauses:
+        while len(item) > max_chars:
+            cut = item.rfind(" ", 0, max_chars)
+            if cut <= 0:
+                cut = max_chars
+            bounded.append(item[:cut].strip())
+            item = item[cut:].strip()
+        if item:
+            bounded.append(item)
+    return bounded
 
 
 def _accepts_language(tts) -> bool:

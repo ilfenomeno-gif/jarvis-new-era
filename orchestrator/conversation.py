@@ -42,6 +42,7 @@ class ConversationOrchestrator:
         tools: Sequence[dict[str, object]] | None = None,
         action_context: ActionContext | None = None,
         max_tool_rounds: int = 3,
+        parallel_tools: bool = False,
     ) -> None:
         if not callable(getattr(llm, "chat", None)):
             raise TypeError("llm must implement the provider chat contract.")
@@ -79,6 +80,7 @@ class ConversationOrchestrator:
             session_id=self.session_id
         )
         self._max_tool_rounds = max_tool_rounds
+        self._parallel_tools = bool(parallel_tools)
         self._messages: list[ConversationMessage] = []
         if system_instruction.strip():
             self._messages.append(
@@ -168,15 +170,15 @@ class ConversationOrchestrator:
                     raise ToolCallLimitError(
                         "The provider exceeded the configured tool-call round limit."
                     )
-                if len(calls) != 1:
+                if len(calls) != 1 and not self._parallel_tools:
                     raise ConversationProviderError(
                         "This orchestrator supports one tool call per provider round."
                     )
-                provider_call = calls[0]
-                if not provider_call.id or not provider_call.name:
-                    raise ConversationProviderError(
-                        "The provider emitted a tool call without an ID or name."
-                    )
+                for provider_call in calls:
+                    if not provider_call.id or not provider_call.name:
+                        raise ConversationProviderError(
+                            "The provider emitted a tool call without an ID or name."
+                        )
                 tool_rounds += 1
                 pending.append(
                     {
@@ -195,36 +197,56 @@ class ConversationOrchestrator:
                                     ),
                                 },
                             }
+                            for provider_call in calls
                         ],
                     }
                 )
-                try:
-                    call = ToolCall(
-                        call_id=provider_call.id,
-                        name=provider_call.name,
-                        arguments=provider_call.args,
+                parsed_calls: list[ToolCall] = []
+                for provider_call in calls:
+                    try:
+                        parsed_calls.append(
+                            ToolCall(
+                                call_id=provider_call.id,
+                                name=provider_call.name,
+                                arguments=provider_call.args,
+                            )
+                        )
+                    except (TypeError, ValueError) as exc:
+                        raise ConversationProviderError(
+                            "The provider emitted invalid tool-call arguments."
+                        ) from exc
+
+                def _is_read_safe(call_item: ToolCall) -> bool:
+                    plugins = getattr(self._agents, "_plugins", {})
+                    plugin = plugins.get(call_item.name) if isinstance(plugins, dict) else None
+                    return getattr(plugin, "risk_class", "read") == "read"
+
+                if self._parallel_tools and len(parsed_calls) > 1 and all(_is_read_safe(c) for c in parsed_calls):
+                    replies = await asyncio.gather(
+                        *(self._agents.dispatch(call, self._action_context) for call in parsed_calls)
                     )
-                except (TypeError, ValueError) as exc:
-                    raise ConversationProviderError(
-                        "The provider emitted invalid tool-call arguments."
-                    ) from exc
-                reply = await self._agents.dispatch(call, self._action_context)
-                pending.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": reply.call_id,
-                        "name": reply.name,
-                        "content": json.dumps(
-                            {
-                                "status": reply.status,
-                                "content": reply.content,
-                                "facts": dict(reply.facts),
-                            },
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                        ),
-                    }
-                )
+                else:
+                    replies = [
+                        await self._agents.dispatch(call, self._action_context)
+                        for call in parsed_calls
+                    ]
+                for reply in replies:
+                    pending.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": reply.call_id,
+                            "name": reply.name,
+                            "content": json.dumps(
+                                {
+                                    "status": reply.status,
+                                    "content": reply.content,
+                                    "facts": dict(reply.facts),
+                                },
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            ),
+                        }
+                    )
                 self._messages = list(pending)
 
             if self._events is not None:
