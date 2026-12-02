@@ -49,7 +49,7 @@ _ALLOWED_USER_EXECUTABLES = {
 _INTERNAL_EXECUTABLES = {
     "chrome.exe", "magnify.exe", "cmd", "cmd.exe", "powershell", "powershell.exe",
     "python", "python.exe", "python3", "python3.exe", "pip", "pip.exe",
-    "node", "node.exe", "npm", "npm.cmd",
+    "node", "node.exe", "npm", "npm.cmd", "code.cmd",
     "crontab", "osascript", "netsh", "systemctl", "launchctl",
 }
 _SAFE_GIT_SUBCOMMANDS = frozenset({
@@ -111,6 +111,9 @@ def _sandbox_docker_command(command: Sequence[object] | str) -> bool:
             and args[-3:] == ["python", "-I", "-"]
         )
     return (
+        len(args) == 3 and args[:2] == ["image", "inspect"]
+        and re.fullmatch(r"[a-z0-9][a-z0-9._/:@-]*", args[2]) is not None
+    ) or (
         len(args) == 4 and args[:3] == ["start", "-a", "-i"]
         and re.fullmatch(name, args[3]) is not None
     ) or (

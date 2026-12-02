@@ -41,6 +41,18 @@ HUD_HTML = Path(__file__).with_name("jarvis_hud.html")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
+def _drain_request_body(handler: BaseHTTPRequestHandler, max_drain: int = 65536) -> None:
+    """Drain a bounded POST body before an early error response to avoid Windows TCP RST."""
+    try:
+        length = int(handler.headers.get("Content-Length", "0"))
+    except ValueError:
+        length = 0
+    if 0 < length <= max_drain:
+        with contextlib.suppress(OSError, ValueError):
+            handler.rfile.read(length)
+    handler.close_connection = True
+
+
 class HudBridge:
     def __init__(
         self,
@@ -174,22 +186,24 @@ class HudBridge:
                 elif request_path in {"/api/tasks", "/api/tasks/"}:
                     if not self._api_authorized():
                         return self.send_error(403)
-                    self._send_json({
-                        "tasks": [
+                    with bridge._lock:
+                        tasks_payload = [
                             bridge._public_task(task)
                             for task in bridge._task_snapshot.values()
                         ]
-                    })
+                    self._send_json({"tasks": tasks_payload})
                 elif request_path.startswith("/api/tasks/"):
                     if not self._api_authorized():
                         return self.send_error(403)
                     task_id = unquote(request_path.removeprefix("/api/tasks/"))
                     if not task_id or "/" in task_id:
                         return self.send_error(400)
-                    task = bridge._task_snapshot.get(task_id)
-                    if task is None:
+                    with bridge._lock:
+                        raw_task = bridge._task_snapshot.get(task_id)
+                        task_detail = bridge._task_detail(raw_task) if raw_task is not None else None
+                    if task_detail is None:
                         return self.send_error(404)
-                    self._send_json({"task": bridge._task_detail(task)})
+                    self._send_json({"task": task_detail})
                 else:
                     self.send_error(404)
 
@@ -206,18 +220,24 @@ class HudBridge:
                 q: queue.Queue = queue.Queue(maxsize=200)
                 with bridge._lock:
                     bridge._clients.add(q)
+                    hello = {
+                        "type": "hello",
+                        "stats": dict(bridge._stats),
+                        "gpu_name": bridge._gpu_name,
+                        "plugins": list(bridge._plugins),
+                        "speaking": bridge._speaking,
+                        "runtime": dict(bridge._runtime),
+                        "state": bridge._state,
+                        "tasks": [
+                            bridge._public_task(task)
+                            for task in bridge._task_snapshot.values()
+                        ],
+                    }
                 try:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Cache-Control", "no-store")
                     self.end_headers()
-                    hello = {"type": "hello", "stats": bridge._stats, "gpu_name": bridge._gpu_name,
-                             "plugins": bridge._plugins, "speaking": bridge._speaking,
-                             "runtime": bridge._runtime, "state": bridge._state,
-                             "tasks": [
-                                 bridge._public_task(task)
-                                 for task in bridge._task_snapshot.values()
-                             ]}
                     self.wfile.write(f"data: {json.dumps(hello)}\n\n".encode())
                     self.wfile.flush()
                     while not bridge._stop.is_set():
@@ -236,14 +256,18 @@ class HudBridge:
             def do_POST(self):
                 # l'header custom + token effimero blocca richieste cross-site e client locali non autorizzati
                 if not self._host_ok() or not self._api_authorized():
+                    _drain_request_body(self)
                     return self.send_error(403)
                 try:
                     n = int(self.headers.get("Content-Length", "0"))
                 except ValueError:
+                    _drain_request_body(self)
                     return self.send_error(400)
                 if n < 0:
+                    _drain_request_body(self)
                     return self.send_error(400)
                 if n > 65536:
+                    self.close_connection = True
                     return self.send_error(413)
                 try:
                     raw = self.rfile.read(n) if n else b"{}"
@@ -294,16 +318,20 @@ class HudBridge:
                 out.append({"name": it, "active": True})
             else:
                 out.append({"name": str(it["name"]), "active": bool(it.get("active", True))})
-        self._plugins = out
+        with self._lock:
+            self._plugins = out
         self._broadcast({"type": "plugins", "items": out})
 
     def set_runtime(self, snapshot: dict) -> None:
-        self._runtime = snapshot
+        with self._lock:
+            self._runtime = snapshot
         self._broadcast({"type": "runtime", "runtime": snapshot})
 
     def set_state(self, state: str) -> None:
-        self._state = state.strip().lower()
-        self._broadcast({"type": "state", "state": self._state})
+        normalized = state.strip().lower()
+        with self._lock:
+            self._state = normalized
+        self._broadcast({"type": "state", "state": normalized})
 
     def set_plugins_from_dir(self, folder: str | os.PathLike) -> None:
         names = sorted(p.stem for p in Path(folder).glob("*.py") if not p.name.startswith("_"))
@@ -341,7 +369,8 @@ class HudBridge:
             if not isinstance(task_id, str) or not task_id:
                 raise ValueError("task snapshots require a non-empty task_id")
             snapshot[task_id] = dict(task)
-        self._task_snapshot = snapshot
+        with self._lock:
+            self._task_snapshot = snapshot
         self._broadcast({
             "type": "task_snapshot",
             "tasks": [self._public_task(task) for task in snapshot.values()],
@@ -400,7 +429,8 @@ class HudBridge:
 
     def set_speaking(self, on: bool, level: float | None = None) -> None:
         """level 0..1 (opzionale): ampiezza audio reale per pilotare la separazione."""
-        self._speaking = on
+        with self._lock:
+            self._speaking = on
         self._broadcast({"type": "speak", "on": on, "level": level})
 
     def open_window(self, mode: str = "app") -> None:
@@ -433,22 +463,29 @@ class HudBridge:
                 with contextlib.suppress(queue.Full):
                     q.put_nowait(msg)
 
-    def _read_gpu(self) -> float | None:
+    def _read_gpu(self) -> tuple[float | None, str]:
         if not self._gpu_ok:
-            return None
+            return None, ""
         from core.gpu_metrics import read_nvidia_gpu_metrics
 
         metrics = read_nvidia_gpu_metrics()
         if metrics.utilization is None:
-            return None
-        self._gpu_name = metrics.name
-        return metrics.utilization
+            return None, ""
+        return metrics.utilization, metrics.name
 
     def _stats_loop(self) -> None:
         last_net, last_t = None, time.time()
         anchor = Path.home().anchor or "/"
+        first_sample = True
         while not self._stop.is_set():
-            s = dict(self._stats)
+            with self._lock:
+                has_clients = bool(self._clients)
+            if not first_sample and not has_clients:
+                self._stop.wait(1.0)
+                continue
+            first_sample = False
+            with self._lock:
+                s = dict(self._stats)
             for key in ("gpu", "cpu", "ram", "disk", "net", "temperature", "uptime", "processes"):
                 s[key] = None
             if psutil is not None:
@@ -475,19 +512,21 @@ class HudBridge:
                 temp = read_max_temperature_celsius(psutil_mod=psutil)
                 if temp is not None:
                     s["temperature"] = temp
-            g = self._read_gpu()
+            g, gpu_name = self._read_gpu()
             if g is not None:
                 s["gpu"] = g
             else:
-                self._gpu_name = ""
-            self._stats = s
+                gpu_name = ""
+            with self._lock:
+                self._gpu_name = gpu_name
+                self._stats = s
             symbiosis = None
             if self.symbiosis_provider is not None:
                 try:
                     symbiosis = self.symbiosis_provider()
                 except Exception:
                     logging.getLogger(__name__).exception("[SYMBIOSIS][HUD] Lettura stato non riuscita")
-            self._broadcast({"type": "stats", "stats": s, "gpu_name": self._gpu_name,
+            self._broadcast({"type": "stats", "stats": s, "gpu_name": gpu_name,
                              "symbiosis": symbiosis})
             self._stop.wait(1.0)
 

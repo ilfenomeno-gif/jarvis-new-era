@@ -166,12 +166,14 @@ class DockerSandbox:
         process = None
         try:
             try:
-                subprocess.run(create, check=True, capture_output=True, timeout=30)
+                with trusted_internal_subprocess():
+                    subprocess.run(create, check=True, capture_output=True, timeout=30)
                 created = True
             except subprocess.TimeoutExpired as exc:
                 try:
-                    subprocess.run(["docker", "rm", "-f", name], check=True,
-                                   capture_output=True, timeout=30)
+                    with trusted_internal_subprocess():
+                        subprocess.run(["docker", "rm", "-f", name], check=True,
+                                       capture_output=True, timeout=30)
                 except (OSError, subprocess.SubprocessError):
                     _LOG.warning("[AGENT] Verificare manualmente il container %s dopo timeout", name)
                 raise SandboxError(f"Creazione sandbox scaduta; verificare il container {name}") from exc
@@ -180,10 +182,11 @@ class DockerSandbox:
                     "Sandbox Docker non disponibile: avviare Docker con il motore Linux "
                     "e preparare localmente l'immagine richiesta."
                 ) from exc
-            process = subprocess.Popen(
-                ["docker", "start", "-a", "-i", name],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            )
+            with trusted_internal_subprocess():
+                process = subprocess.Popen(
+                    ["docker", "start", "-a", "-i", name],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
             output: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
             exceeded = threading.Event()
             io_errors: list[OSError] = []
@@ -244,8 +247,9 @@ class DockerSandbox:
             cleanup_error = None
             if created:
                 try:
-                    subprocess.run(["docker", "rm", "-f", name], check=True,
-                                   capture_output=True, timeout=30)
+                    with trusted_internal_subprocess():
+                        subprocess.run(["docker", "rm", "-f", name], check=True,
+                                       capture_output=True, timeout=30)
                 except (OSError, subprocess.SubprocessError) as exc:
                     cleanup_error = exc
             if process is not None and process.poll() is None:

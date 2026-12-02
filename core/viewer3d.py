@@ -32,6 +32,7 @@ ALLOWED = {
     "setClipping": 2,
     "applyPhysics": 1,
     "setHudState": 6,
+    "screenshot": 0,
 }
 STYLES = ("hologram", "blueprint", "realistic", "flat", "toon")
 HUD_STATES = frozenset({"idle", "listening", "thinking", "speaking", "error", "generating_3d"})

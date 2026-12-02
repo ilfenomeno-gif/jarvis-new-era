@@ -961,3 +961,10 @@ def test_real_page_pc_cad_explodes():
     state = _poll_state(app, win, lambda s: s["model"]["explode"] == 1)
     assert sum(1 for d in state["model"]["moved"] if d > 0.1) >= 5, state["model"]["moved"]
     viewer_3d.viewer_3d({"mode": "clear_model"}, player=jarvis)
+
+
+def test_build_call_allows_screenshot():
+    from core.viewer3d import build_call
+
+    assert build_call("screenshot", []) == ("screenshot", "[]")
+

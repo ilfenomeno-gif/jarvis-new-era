@@ -142,7 +142,7 @@ def setup_diagnostic_logging(verbose: bool = False, *, level: int = logging.INFO
 
     console = logging.StreamHandler(sys.stderr)
     app = RotatingFileHandler(logs / "jarvis.log", maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8")
-    diagnostics = logging.FileHandler(logs / "jarvis.diagnostics.log", encoding="utf-8")
+    diagnostics = RotatingFileHandler(logs / "jarvis.diagnostics.log", maxBytes=10 * 1024 * 1024, backupCount=3, encoding="utf-8")
     jsonl = RotatingFileHandler(logs / "jarvis.session.jsonl", maxBytes=50 * 1024 * 1024, backupCount=3, encoding="utf-8")
     external = RotatingFileHandler(logs / "jarvis.external.log", maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8")
     for handler, threshold, formatter in (

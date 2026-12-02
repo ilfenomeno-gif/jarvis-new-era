@@ -9,6 +9,7 @@ SECURITY
 """
 from __future__ import annotations
 
+import contextlib
 import hmac
 import json
 import os
@@ -65,6 +66,17 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):  # noqa: D401
         pass
 
+    def _drain_request_body(self, max_drain: int = _MAX_BODY) -> None:
+        """Read bounded POST body before an early JSON error to avoid Windows TCP RST."""
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if 0 < length <= max_drain:
+            with contextlib.suppress(OSError, ValueError):
+                self.rfile.read(length)
+        self.close_connection = True
+
     def _json(self, code: int, obj: dict) -> None:
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
@@ -113,10 +125,13 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         if not self._host_ok():
+            self._drain_request_body()
             return self._json(403, {"error": "forbidden host"})
         if not self.path.startswith("/tool/"):
+            self._drain_request_body()
             return self._json(404, {"error": "not found"})
         if not self._authorized():
+            self._drain_request_body()
             get_runtime().audit.record(tool="tool_server", outcome="failed",
                                        detail="unauthorized", arguments={"path": self.path})
             return self._json(401, {"error": "unauthorized"})
@@ -124,15 +139,19 @@ class _Handler(BaseHTTPRequestHandler):
         name = self.path[len("/tool/"):].strip("/")
         registry, exposed = _exposed_actions()
         if name not in exposed:
+            self._drain_request_body()
             return self._json(404, {"error": f"unknown or non-exposed tool: {name}"})
 
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
+            self._drain_request_body()
             return self._json(400, {"error": "invalid Content-Length"})
         if length < 0:
+            self.close_connection = True
             return self._json(400, {"error": "invalid Content-Length"})
         if length > _MAX_BODY:
+            self.close_connection = True
             return self._json(413, {"error": "body too large"})
         raw = self.rfile.read(length) if length else b"{}"
         try:

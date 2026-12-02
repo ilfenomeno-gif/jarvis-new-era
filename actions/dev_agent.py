@@ -9,6 +9,8 @@ import sys
 import time
 from pathlib import Path
 
+from core.guardrails import trusted_internal_subprocess
+
 
 def get_base_dir():
     if getattr(sys, "frozen", False):
@@ -51,10 +53,11 @@ def _ensure_project_venv(project_dir: Path) -> str:
         else venv_dir / "bin" / "python"
     )
     if not venv_python.exists():
-        result = subprocess.run(
-            [_get_python_exe(), "-m", "venv", str(venv_dir)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
-        )
+        with trusted_internal_subprocess():
+            result = subprocess.run(
+                [_get_python_exe(), "-m", "venv", str(venv_dir)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+            )
         if result.returncode != 0 or not venv_python.exists():
             raise RuntimeError(f"Could not create project venv: {result.stderr[:200]}")
     return str(venv_python)
@@ -297,10 +300,11 @@ def _install_dependencies(
     to_install = []
     for dep in dependencies:
         pkg_name = re.split(r"[>=<!]", dep)[0].strip()
-        result = subprocess.run(
-            [venv_python, "-m", "pip", "show", pkg_name],
-            capture_output=True, text=True
-        )
+        with trusted_internal_subprocess():
+            result = subprocess.run(
+                [venv_python, "-m", "pip", "show", pkg_name],
+                capture_output=True, text=True
+            )
         if result.returncode != 0:
             to_install.append(dep)
         else:
@@ -311,12 +315,13 @@ def _install_dependencies(
 
     print(f"[DevAgent] 📦 Installing into project venv: {to_install}")
     try:
-        result = subprocess.run(
-            [venv_python, "-m", "pip", "install"] + to_install,
-            capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
-            timeout=120, cwd=str(project_dir)
-        )
+        with trusted_internal_subprocess():
+            result = subprocess.run(
+                [venv_python, "-m", "pip", "install"] + to_install,
+                capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+                timeout=120, cwd=str(project_dir)
+            )
         if result.returncode == 0:
             return f"Installed: {', '.join(to_install)}"
         return f"Install warning (non-fatal): {result.stderr[:200]}"
@@ -336,13 +341,16 @@ def _open_vscode(project_dir: Path) -> bool:
             continue
         if ("\\" in cmd or "/" in cmd) and not Path(cmd).exists():
             continue
+        if Path(cmd).name.lower() not in {"code", "code.cmd"}:
+            continue
         try:
-            subprocess.Popen(
-                [cmd, str(project_dir)],
-                shell=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL
-            )
+            with trusted_internal_subprocess():
+                subprocess.Popen(
+                    [cmd, str(project_dir)],
+                    shell=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL
+                )
             time.sleep(1.5)
             print(f"[DevAgent] 💻 VSCode opened: {project_dir}")
             return True
@@ -355,10 +363,11 @@ def _docker_sandbox_available(image: str) -> bool:
     if not docker_bin:
         return False
     try:
-        res = subprocess.run(
-            [docker_bin, "image", "inspect", image],
-            capture_output=True, text=True, timeout=5, check=False,
-        )
+        with trusted_internal_subprocess():
+            res = subprocess.run(
+                [docker_bin, "image", "inspect", image],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
         return res.returncode == 0
     except Exception:
         return False
@@ -692,12 +701,13 @@ def _try_auto_install(
     print(f"[DevAgent] 🔧 Auto-installing missing package into project venv: {pkg}")
     try:
         venv_python = _ensure_project_venv(project_dir)
-        result = subprocess.run(
-            [venv_python, "-m", "pip", "install", pkg],
-            capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
-            timeout=60, cwd=str(project_dir)
-        )
+        with trusted_internal_subprocess():
+            result = subprocess.run(
+                [venv_python, "-m", "pip", "install", pkg],
+                capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+                timeout=60, cwd=str(project_dir)
+            )
         return result.returncode == 0
     except Exception:
         return False

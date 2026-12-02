@@ -778,3 +778,185 @@ def test_packaging_and_config_hygiene():
     req_lines = (PROJECT_ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
     assert not any(line.strip().startswith("pytest") for line in req_lines)
 
+
+def test_hud_bridge_and_tool_server_drain_post_body_on_early_reject(monkeypatch, tmp_path):
+    import urllib.error
+    import urllib.request
+
+    import core.jarvis_runtime as jr
+    from core import tool_server
+    from core.audit_log import AuditLog
+    from core.hud_bridge import HudBridge
+    from core.secret_store import SecretStore
+
+    html = tmp_path / "hud.html"
+    html.write_text("<html>/*__JARVIS_HUD_TOKEN__*/\"\"</html>", encoding="utf-8")
+    bridge = HudBridge(port=0, html_path=html)
+    url = bridge.start(window="none")
+    try:
+        payload = json.dumps({"text": "x" * 2048}).encode("utf-8")
+        for _ in range(50):
+            req = urllib.request.Request(
+                f"{url}api/chat",
+                data=payload,
+                method="POST",
+                headers={"X-HUD": "1", "Content-Type": "application/json"},
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(req, timeout=3)
+            assert exc.value.code == 403
+    finally:
+        bridge.stop()
+
+    store = SecretStore(tmp_path / "secrets.json")
+    store.set(tool_server.TOKEN_SECRET_NAME, "tok-drain")
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    rt = SimpleNamespace(secrets=store, audit=audit)
+    monkeypatch.setattr(jr, "_runtime", rt)
+    monkeypatch.setattr(tool_server, "get_runtime", lambda: rt)
+    tool_server._CACHED_ACTIONS = None
+    srv = tool_server.serve(port=0)
+    port = srv.server_address[1]
+    try:
+        body = json.dumps({"args": {"data": "y" * 2048}}).encode("utf-8")
+        for _ in range(50):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/tool/get_time",
+                data=body,
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(req, timeout=3)
+            assert exc.value.code == 401
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_hud_bridge_concurrent_snapshot_and_get(tmp_path):
+    import urllib.request
+
+    from core.hud_bridge import HudBridge
+
+    html = tmp_path / "hud.html"
+    html.write_text("<html>/*__JARVIS_HUD_TOKEN__*/\"\"</html>", encoding="utf-8")
+    bridge = HudBridge(port=0, html_path=html)
+    url = bridge.start(window="none")
+    errors: list[Exception] = []
+    stop = threading.Event()
+
+    def writer() -> None:
+        idx = 0
+        try:
+            while not stop.is_set():
+                idx += 1
+                bridge.set_task_snapshot([
+                    {"task_id": f"t-{idx}", "role": "worker", "status": "running", "progress": 0.5}
+                ])
+                bridge.set_plugins([f"plugin_{idx % 5}"])
+        except Exception as exc:
+            errors.append(exc)
+
+    t = threading.Thread(target=writer, daemon=True)
+    t.start()
+    try:
+        for _ in range(30):
+            req = urllib.request.Request(
+                f"{url}api/tasks",
+                headers={"X-HUD": "1", "X-HUD-Token": bridge.auth_token},
+            )
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                assert resp.status == 200
+                data = json.loads(resp.read().decode("utf-8"))
+                assert "tasks" in data
+    finally:
+        stop.set()
+        t.join(timeout=3)
+        bridge.stop()
+    assert errors == []
+
+
+def test_docker_sandbox_and_dev_agent_work_under_subprocess_guards(monkeypatch, tmp_path):
+    from actions import dev_agent
+    from core import guardrails
+    from core.coder_agent import DockerSandbox, SandboxUnavailable
+
+    orig_run = subprocess.run
+    orig_popen = subprocess.Popen
+    guardrails.install_subprocess_guards()
+    try:
+        monkeypatch.setattr(
+            subprocess,
+            "_original_run",
+            lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError("no docker")),
+        )
+        with pytest.raises(SandboxUnavailable):
+            DockerSandbox().run("print(1)")
+
+        seen_cmds: list[list[str]] = []
+
+        def fake_ok_run(cmd, *a, **kw):
+            seen_cmds.append(list(cmd))
+            if len(cmd) >= 3 and cmd[1] == "-m" and cmd[2] == "venv":
+                venv_py = Path(cmd[3]) / ("Scripts" if os.name == "nt" else "bin") / ("python.exe" if os.name == "nt" else "python")
+                venv_py.parent.mkdir(parents=True, exist_ok=True)
+                venv_py.write_text("", encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(subprocess, "_original_run", fake_ok_run)
+        monkeypatch.setattr(dev_agent.shutil, "which", lambda name: "docker" if name == "docker" else None)
+
+        assert dev_agent._docker_sandbox_available("python:3.12-slim") is True
+        venv_python = dev_agent._ensure_project_venv(tmp_path / "proj")
+        assert Path(venv_python).exists()
+        assert any("image" in c and "inspect" in c for c in seen_cmds)
+        assert any("-m" in c and "venv" in c for c in seen_cmds)
+
+        with pytest.raises(PermissionError):
+            guardrails.validate_command(["docker", "run", "alpine"])
+        with pytest.raises(PermissionError):
+            guardrails.validate_command(["docker", "image", "inspect", "alpine"])
+    finally:
+        subprocess.run = orig_run
+        subprocess.Popen = orig_popen
+        if hasattr(subprocess, "_original_run"):
+            delattr(subprocess, "_original_run")
+        if hasattr(subprocess, "_original_popen"):
+            delattr(subprocess, "_original_popen")
+
+
+def test_gemini_chat_plugin_unsandboxed_and_sandboxed_contract(monkeypatch):
+    import ast
+
+    plugins_dir = PROJECT_ROOT / "plugins"
+    monkeypatch.setattr("core.plugin_loader.get_plugin_enabled", lambda _name: True)
+    registry = discover_plugins(plugins_dir, core_tool_names=set(), logger=lambda _m: None)
+
+    opened: list[bool] = []
+    fake_player = SimpleNamespace(show_gemini_chat=lambda: opened.append(True))
+    out = registry.run("gemini_chat", {"action": "open"}, player=fake_player)
+    assert opened == [True]
+    assert "Opened the separate Gemini chat window." in out
+
+    # Every sandboxed=True plugin must declare PLUGIN without unguarded direct player.<method>()
+    for rec in registry._plugins.values():
+        if not rec.sandboxed:
+            continue
+        tree = ast.parse(Path(rec.file).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "run":
+                arg_names = [a.arg for a in node.args.args]
+                if "player" in arg_names:
+                    # Verify 'player' default is None when declared
+                    idx = arg_names.index("player")
+                    defaults_offset = len(arg_names) - len(node.args.defaults)
+                    assert idx >= defaults_offset, (
+                        f"{rec.name}: sandboxed run() must default player=None"
+                    )
+                    default_node = node.args.defaults[idx - defaults_offset]
+                    assert isinstance(default_node, ast.Constant) and default_node.value is None, (
+                        f"{rec.name}: sandboxed run() must default player=None"
+                    )
+
+

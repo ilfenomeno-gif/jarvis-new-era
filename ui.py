@@ -1679,7 +1679,7 @@ class MainWindow(QMainWindow):
             self._log_sig.emit(f"UI: layout salvato anomalo ({', '.join(problems)}): uso il default")
             self.restore_layout()
             return
-            self.restoreGeometry(data["geometry"])
+        self.restoreGeometry(data["geometry"])
         if not self.restoreState(data["qt_state"], LAYOUT_VERSION):
             self.restoreState(self._default_state, LAYOUT_VERSION)
         workspace = data["workspace"]

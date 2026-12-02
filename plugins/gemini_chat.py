@@ -17,6 +17,7 @@ PLUGIN = {
         },
         "required": [],
     },
+    "sandboxed": False,
 }
 
 
