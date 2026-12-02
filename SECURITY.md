@@ -18,19 +18,18 @@
 
 ## Plugin
 - [x] Discovery con validazione e collision detection; errori non abbattono la scansione.
-- [x] **Sandbox opt-in** (`PLUGIN["sandboxed"]=True`): `run()` in sottoprocesso con IPC JSON, timeout, cap output, **nessun import nel processo chiamante**.
-- [ ] Limite noto: il sottoprocesso gira come l'utente; confine OS-level (job object/low-rights) **DA VERIFICARE**.
+- [x] **Sandbox opt-in + Job Object OS** (`PLUGIN["sandboxed"]=True`, default su `gemini_chat` impostato a `False` solo per Qt in-process esplicito): `run()` in sottoprocesso con `install_subprocess_guards()`, Windows Job Object (`ActiveProcessLimit=4`, `JobMemoryLimit=512MB`, `KILL_ON_JOB_CLOSE`), IPC JSON, timeout e cap output.
+- [ ] **Confinamento avanzato**: il sottoprocesso gira ancora con i privilegi dell'utente corrente (AppContainer / token low-rights platform-specific **DA VALIDARE LIVE**).
 
 ## Rete
 - [x] `ws_server`: solo loopback 127.0.0.1:8765, auth HMAC.
-- [x] Dashboard: **HTTPS self-signed obbligatorio** + AES-256-GCM (PBKDF2 200k); nessun fallback in chiaro.
-- [x] n8n Bridge: **HTTPS obbligatorio**, header auth da DPAPI, timeout, payload **solo testo** (mai audio/schermo), audit.
-- [x] n8n→desktop: **solo polling outbound**; nessuna porta aperta verso internet.
-- [x] MCP server: default solo `read`; `destructive` mai esposte.
-
-## Prompt injection
-- [x] `outcome.untrusted` marca contenuto esterno (web, file, eventi n8n) come dati; escape del marcatore di chiusura.
+- [x] `dashboard`: HTTPS + cifratura AES-256-GCM, header di sicurezza HTTP (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `CSP`), upload anti-TOCTOU con `os.open(..., O_CREAT | O_EXCL, 0o600)`.
+- [x] `core/tool_server.py`: esposte solo azioni `read` di default (`JARVIS_TOOL_SERVER_ALLOW_WRITE=1` opt-in, denylist esplicita).
+- [x] `server/app.py`: porta dedicata `8768` e middleware token bearer opzionale (`JARVIS_SERVER_TOKEN` / `api_token`).
+- [x] `core/guardrails.py`: whitelist sottocomandi `gh`, `append_rule(..., confirmed=True)`, `resolve_safe_path()` blocca file sensibili (`.ssh`, `.aws`, `.gnupg`, `memory/long_term.json`, `*.key/*.pem/*.pfx/*.p12`), `redact_sensitive` attivo anche su `audit_log` e SQLite `MemoryStore`/KG.
+- [x] **Prompt injection**: `outcome.untrusted` applicato in `n8n_bridge` e nei tool esterni via `runtime/tool_dispatcher.py`, con regole `SECURITY BOUNDARY` in `core/prompt.txt`.
+- [x] `file_processor(action="run")` e `dev_agent`: gate di conferma umana e `trusted_internal_subprocess()`.
 
 ## Note
-- I 3 test `viewer3d` rossi sono preesistenti e non legati alla sicurezza.
-- Il bridge n8n non è stato testato contro un'istanza reale (richiede workflow echo + segreto configurati dall'utente).
+- Tutte le suite di sicurezza non-live e i gate statici Ruff (`F821,B023,B008,B904,SIM115,RUF006,S108,S602`) risultano verdi dopo le Wave A–E.
+- I test end-to-end contro istanza n8n reale, microfono/GPU reale e QtWebEngine desktop restano **DA VALIDARE LIVE**.

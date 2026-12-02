@@ -1,37 +1,23 @@
-# Limiti noti e parti DA VERIFICARE — JARVIS VII
+# Limiti noti e parti DA VALIDARE LIVE — JARVIS VII
 
-## DA VERIFICARE (richiedono azione dell'utente o ambiente specifico)
+> Aggiornato post-remediation Wave A–E (`feat/goal-complete-audit-remediation`). Per la mappatura completa di tutti i finding consultare [09_REMEDIATION_EXECUTION_LEDGER.md](../04-analisi-e-audit/analisi-tappeto-2026-12-02/09_REMEDIATION_EXECUTION_LEDGER.md).
 
-1. **Workflow n8n reali**: il bridge è testato solo con mock e con un workflow "echo" documentato.
-   I workflow reali dell'istanza `jarvis9090.app.n8n.cloud` sono **non osservabili** senza export JSON
-   o API key. → Esportare i workflow (Editor → ⋮ → Download) per mappare i tool reali.
-2. **Test end-to-end n8n**: eseguire `call_workflow` contro il workflow echo reale dopo aver
-   configurato `config/n8n.json` e il segreto DPAPI.
-3. **Motore pipeline locale**: avviato e testato a livello di provider/registry/config, ma **non**
-   in una conversazione vocale reale (richiede microfono, Whisper/Piper/Ollama installati).
-4. **Sandbox plugin — confine OS**: il sottoprocesso isola il processo chiamante ma gira come l'utente.
-   Per un confine di sicurezza completo servono job object / helper a bassi privilegi / firewall
-   (platform-specific). Non implementato.
-5. **Avatar olografico — parità feature**: integrazione visiva di base presente; il viseme scheduling
-   dettagliato (`push_visemes`) e `glance` su eventi UI specifici di C non sono cablati nella `ui.py` di B.
-6. **Dashboard HTTPS**: crypto testata (AES-GCM round-trip, tag manomesso rifiutato); il server TLS
-   completo non è stato avviato in un browser reale in questa fase.
-7. **Compatibilità Python > 3.13.7**: non certificata; dipende dalle dipendenze native.
+## Risolti durante le Wave di Remediation (verificati offline)
 
-## Limiti noti (accettati)
+- **Sandbox plugin (`core/plugin_sandbox.py`, `core/_plugin_sandbox_worker.py`)**: aggiunti Windows Job Object (`ActiveProcessLimit=4`, `JobMemoryLimit=512MB`, `KILL_ON_JOB_CLOSE`) e `install_subprocess_guards()` nel worker isolato.
+- **Viseme scheduling & glance (`core/hud_bridge.py`, `ui.py`)**: cablati `HudBridge.push_visemes(text)` (emesso anche da `say(..., speak=True)`) e `HudCanvas.glance()` / `JarvisUI.glance()`.
+- **Tool Server & Dashboard (`core/tool_server.py`, `dashboard/server.py`, `server/app.py`)**: default read-only su `tool_server`, security headers + upload `O_CREAT|O_EXCL` su `dashboard`, porta dedicata `8768` e token opzionale su `server/app.py`.
+- **`LLMEngine.embed()` & Vision Model Resolver (`core/llm_engine.py`, `core/ollama_adapter.py`, `core/gemini_adapter.py`)**: implementati `embed()`, `LLMCapabilityError` e `resolve_vision_model()` allineato a `config/llm_policy.yaml`.
+- **Ciclo vita SQLite & Thread-safety Qt (`core/memory_store.py`, `ui.py`, `actions/browser_control.py`)**: chiusura deterministica in `shutdown_runtime()`, redaction in SQLite/KG, segnali Qt thread-safe e `WeakSet` Playwright.
+- **Diagnostica non distruttiva (`diagnostics.py --non-destructive`)**: controlli read-only per SQLite, porte locali, Ollama locale e leggibilità vault `SecretStore`.
 
-- **3 test `viewer3d` rossi** (preesistenti nella baseline `origin/main`): `ui.py` chiama
-  `core.viewer3d.save_screenshot` che non esiste; i test richiedono stack GPU/QtWebEngine reale
-  (marcati `needs_local_gpu_stack`, skip su CI). Non causati dalle modifiche P0–P5.
-- **Migrazione `outcome` dei tool esistenti**: il protocollo è disponibile e usato dai **nuovi** tool
-  (n8n_bridge, outbox); i 40 tool preesistenti di B non sono stati migrati (lavoro separato).
-- **Branch `diagnosi-qt-20261101`**: non integrato (in attesa di conferma utente).
-- **`jarvis-vscode-extension`**: esclusa (nessuna licenza dichiarata nel repo di origine).
-- **README root di B obsoleto** sulle skill: le skill dichiarative **sono** implementate
-  (test `test_connectors_skills.py` 9/9). Il README di JARVIS VII lo dichiara.
+## DA VALIDARE LIVE (richiedono hardware reale, GUI desktop o servizi esterni)
 
-## Metodo
-
-- REA MCP non registrato in sessione: dichiarato; usati strumenti standard di analisi repository
-  e fetch HTTP pubblico. Nessuna analisi simulata.
-- Ogni fase P0–P5 ha un report in `rea-main/jarvis-vii/log/` con test eseguiti ed esito reale.
+1. **Workflow n8n reali**: `n8n_bridge` e `n8n_outbox` sono verificati offline con mock; l'istanza `jarvis9090.app.n8n.cloud` e i workflow reali restano **DA VALIDARE LIVE** con `config/n8n.json` e segreto DPAPI.
+2. **Conversazione vocale completa (Gemini Live & Pipeline locale STT→LLM→TTS)**: richiede microfono, speaker reali, API key Gemini o Ollama/Whisper/Piper locali (`barge_in` live da validare con audio reale).
+3. **Overlay PyQt6 + QWebEngineView + Three.js (`viewer3d`)**: i test `viewer3d` reali su GPU/WebGL/QtWebEngine (`@pytest.mark.live`) richiedono sessione grafica desktop non headless.
+4. **Docker Sandbox su demone attivo**: il check pre-pull / guardrail `DockerSandbox` va validato con Docker Desktop avviato.
+5. **Dashboard LAN HTTPS & OAuth Connect Flows (Google/GitHub/Spotify)**: verifica certificato TLS self-signed su dispositivo mobile LAN e redirect OAuth PKCE live.
+6. **God's Eye View (Node/Vite + Cesium `:4173`)**: verifica live del rendering mappa e dei tool MCP dal server Node locale.
+7. **Sidecar nativi `.NET` / `Rust`**: verificabili solo dopo build nativa (`cargo build --release`, `dotnet build -c Release`).
+8. **Type-checking statico (`mypy`)**: non installato nella `.venv` corrente (`mypy` è dichiarato in `[project.optional-dependencies].dev` di `pyproject.toml`).

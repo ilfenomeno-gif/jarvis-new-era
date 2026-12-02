@@ -77,6 +77,7 @@ Analisi completa multi-ruolo del `2026-12-02` basata sul codice reale e sui 29 p
 | [06_IMPLEMENTATORE_REMEDIATION.md](./04-analisi-e-audit/analisi-tappeto-2026-12-02/06_IMPLEMENTATORE_REMEDIATION.md) | Post-audit Phase 3–5 e backlog `IMPL-101..IMPL-112` |
 | [07_QUALITA_TEST_UI_DIPENDENZE.md](./04-analisi-e-audit/analisi-tappeto-2026-12-02/07_QUALITA_TEST_UI_DIPENDENZE.md) | Copertura test, 5 stack UI, avatar/visemi, dipendenze e CI |
 | [08_VISIONARIO_NEXTGEN.md](./04-analisi-e-audit/analisi-tappeto-2026-12-02/08_VISIONARIO_NEXTGEN.md) | Blueprint evolutivo JARVIS VIII / Mark-LV+ |
+| [09_REMEDIATION_EXECUTION_LEDGER.md](./04-analisi-e-audit/analisi-tappeto-2026-12-02/09_REMEDIATION_EXECUTION_LEDGER.md) | **Registro esecutivo di tracciabilità** (Wave A–F, commit, test, `DA VALIDARE LIVE`) |
 
 ---
 

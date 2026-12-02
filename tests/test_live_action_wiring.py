@@ -287,7 +287,9 @@ def test_web_research_returns_narrative_without_displaying_raw_results(monkeypat
     assert searched == [
         ({"query": query, "mode": "research"}, live.ui)
     ]
-    assert response.response == {"result": narrative}
+    from core import outcome
+
+    assert response.response == {"result": outcome.untrusted("web_search", narrative)}
     assert "raw URLs" in declaration["description"]
     assert all("https://" not in message for message in logs)
 

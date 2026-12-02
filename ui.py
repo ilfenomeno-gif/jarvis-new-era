@@ -4504,7 +4504,9 @@ class MainWindow(QMainWindow):
         except SecretBackendError:
             self._warn_plaintext_key()
         self._ready = True
-        self._ready_evt.set()
+        ready_evt = getattr(self, "_ready_evt", None)
+        if ready_evt is not None:
+            ready_evt.set()
         if self._overlay:
             self._overlay.hide()
             self._overlay = None

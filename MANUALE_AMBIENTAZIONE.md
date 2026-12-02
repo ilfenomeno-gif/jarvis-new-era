@@ -1,4 +1,4 @@
-# Manuale di Ambientazione — JARVIS VII
+  # Manuale di Ambientazione — JARVIS VII
 
 > **Scopo di questo manuale**: orientare in pochi minuti qualsiasi sviluppatore, utente o agente AI che apra il progetto `jarvis-vii-app`, spiegando **cosa fa ogni cartella**, **quali sono gli entry-point reali**, **come girano i servizi e le porte locali**, **dove mettere nuovi file** e **quali regole di sicurezza non vanno mai violate**.
 
@@ -15,6 +15,7 @@
   - `fix/phase6-quick-wins-p0`: fix P0 su `HudBridge`/`tool_server` (`WinError 10053`), `DockerSandbox`/`dev_agent` guardrails, `gemini_chat`, `viewer3d_screenshot`, `restoreGeometry` e rotazione `jarvis.diagnostics.log`.
   - `fix/phase6-hardening-p0`: hardening `browser_control`, `connectors`, `mcp_transport`, `screen_processor`, `web_search`, chiusura Zip-Slip/traversal, protezione `long_term.json`, timeout `BrowserAutomation.close()`, porta/auth `server/app.py`, fix Ruff `B008`/`B023`.
   - `chore/organize-workspace-and-onboarding`: riorganizzazione pulita di `docs/` e della root + questo Manuale di Ambientazione.
+  - `feat/goal-complete-audit-remediation`: remediation completa Wave A–F (sicurezza, stabilità runtime/Qt, performance/architettura, CI/diagnostica non distruttiva, fondazioni JARVIS VIII, allineamento docs). Vedi [09_REMEDIATION_EXECUTION_LEDGER.md](./docs/04-analisi-e-audit/analisi-tappeto-2026-12-02/09_REMEDIATION_EXECUTION_LEDGER.md).
 
 ---
 
@@ -108,9 +109,12 @@ Esegui sempre i comandi dalla root `C:\Users\PC\Downloads\jarvis-vii-app` usando
 .\.venv\Scripts\python.exe -m pytest -q --tb=short -m "not live and not benchmark and not requires_sidecar_binary" --timeout=30
 
 # 3. Controllo statico bug-risk con Ruff (identico al gate qualità)
-.\.venv\Scripts\python.exe -m ruff check --select F821,B023,B008,RUF006,S108,S602 --exclude my-prompt-library .
+.\.venv\Scripts\python.exe -m ruff check --select F821,B023,B008,B904,SIM115,RUF006,S108,S602 --exclude my-prompt-library .
 
-# 4. Diagnostica integrazioni senza invio screenshot al provider Vision
+# 4. Diagnostica locale read-only (non apre Notepad, non cattura schermo, non stampa segreti)
+.\.venv\Scripts\python.exe diagnostics.py --non-destructive
+
+# 5. Diagnostica integrazioni completa senza invio screenshot al provider Vision
 .\.venv\Scripts\python.exe diagnostics.py --skip-vision
 ```
 
