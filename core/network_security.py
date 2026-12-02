@@ -17,6 +17,7 @@ import urllib.request
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field, replace
 
+from core.guardrails import trusted_internal_subprocess
 from core.log_throttler import LogThrottler
 
 _LOG = logging.getLogger(__name__)
@@ -150,16 +151,17 @@ def _run_netsh(
             LogThrottler().record("network_cmd_fail")
             return ""
         try:
-            result = subprocess.run(
-                list(command),
-                capture_output=True,
-                text=True,
-                encoding=_CONSOLE_ENCODING,
-                errors="replace",
-                timeout=LOCAL_COMMAND_TIMEOUT_SECONDS,
-                check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+            with trusted_internal_subprocess():
+                result = subprocess.run(
+                    list(command),
+                    capture_output=True,
+                    text=True,
+                    encoding=_CONSOLE_ENCODING,
+                    errors="replace",
+                    timeout=LOCAL_COMMAND_TIMEOUT_SECONDS,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
         except PermissionError:
             _record_permission_denied(
                 command,
@@ -731,16 +733,17 @@ def _run_command(
     if _permission_blocked(command):
         return ""
     try:
-        result = subprocess.run(
-            arguments,
-            capture_output=True,
-            text=True,
-            encoding=_CONSOLE_ENCODING,
-            errors="replace",
-            timeout=timeout,
-            check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        with trusted_internal_subprocess():
+            result = subprocess.run(
+                arguments,
+                capture_output=True,
+                text=True,
+                encoding=_CONSOLE_ENCODING,
+                errors="replace",
+                timeout=timeout,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
     except PermissionError:
         _record_permission_denied(command, "[SYMBIOSIS][NETWORK] Local command denied; disabled until restart.")
         return ""

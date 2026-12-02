@@ -35,6 +35,9 @@ def main() -> int:
     try:
         request = json.loads(raw)
         _ensure_sys_path(request.get("project_root"))
+        from core.guardrails import install_subprocess_guards
+
+        install_subprocess_guards()
         module = _load(request["plugin_file"])
         run = getattr(module, "run", None)
         if not callable(run):

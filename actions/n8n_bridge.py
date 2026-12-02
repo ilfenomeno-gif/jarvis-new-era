@@ -179,7 +179,7 @@ def call_workflow(task: str, *, extra: dict | None = None,
     get_runtime().audit.record(tool="n8n_bridge", outcome="done",
                                detail=f"http {response.status_code}",
                                arguments={"task_len": len(task)})
-    return outcome.done("n8n_bridge", response=body[:2000])
+    return outcome.done("n8n_bridge", response=outcome.untrusted("n8n", body[:2000]))
 
 
 def n8n_bridge(parameters: dict, player=None, session_memory=None) -> str:

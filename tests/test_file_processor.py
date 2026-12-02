@@ -14,11 +14,6 @@ from actions import file_processor as file_processor_module
 from actions.file_processor import file_processor
 
 
-@pytest.mark.pre_existing(reason="Mock del subprocess incompatibile con la chiamata file_processor corrente")
-@pytest.mark.xfail(
-    reason="Mock del subprocess incompatibile con la chiamata file_processor corrente",
-    strict=False,
-)
 def test_script_execution_requires_confirmation_before_subprocess(tmp_path, monkeypatch):
     script = tmp_path / "example.py"
     script.write_text("print('hello')\n", encoding="utf-8")
@@ -31,11 +26,6 @@ def test_script_execution_requires_confirmation_before_subprocess(tmp_path, monk
     run.assert_not_called()
 
 
-@pytest.mark.pre_existing(reason="Il flusso di conferma host non corrisponde al contratto atteso dal test")
-@pytest.mark.xfail(
-    reason="Il flusso di conferma host non corrisponde al contratto atteso dal test",
-    strict=False,
-)
 def test_host_requires_exact_script_path_confirmation(monkeypatch, tmp_path):
     import main
 

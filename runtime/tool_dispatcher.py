@@ -9,7 +9,36 @@ import time
 import traceback
 from contextlib import suppress
 
+from pathlib import Path
+
+from core import outcome
 from runtime import get_main_module as _main
+
+_UNTRUSTED_RESULT_TOOLS = frozenset({
+    "web_search",
+    "read_active_page",
+    "read_page",
+    "n8n_bridge",
+    "file_processor",
+    "large_file_reader",
+    "workspace_reader",
+    "browser_control",
+    "accessibility_read_screen",
+})
+
+
+def _wrap_untrusted_result(name: str, result, args: dict | None = None):
+    if not isinstance(result, str) or not result:
+        return result
+    if name not in _UNTRUSTED_RESULT_TOOLS and not name.startswith(("mcp_", "n8n_")):
+        return result
+    if name == "file_processor" and str((args or {}).get("action") or "").lower() == "run":
+        return result
+    if "<<<UNTRUSTED source=" in result:
+        return result
+    if result.startswith(("Ask the user", "Execution blocked:", "Action blocked")):
+        return result
+    return outcome.untrusted(name, result)
 
 
 def _fn_response(fc, response: dict):
@@ -395,6 +424,79 @@ def _gate_requires_confirmation(live, fc, name: str, args: dict, user_confirmed:
     )
 
 
+def _gate_file_processor_run(live, fc, name: str, args: dict, user_confirmed: bool):
+    if str(args.get("action") or "").strip().lower() != "run":
+        return args, None
+    raw_path = args.get("file_path") or getattr(live.ui, "current_file", None) or ""
+    if not str(raw_path).strip():
+        return args, None
+    resolved = str(Path(str(raw_path)).expanduser().resolve(strict=False))
+    pending = getattr(live, "_local_pending_confirmation", None)
+    explicit_confirmation = live._is_explicit_confirmation(getattr(live, "_last_user_text", ""))
+    pending_path = (
+        str(Path(str(pending.get("args", {}).get("file_path") or "")).expanduser().resolve(strict=False))
+        if pending and pending.get("name") == name and pending.get("args", {}).get("file_path")
+        else ""
+    )
+    if pending and pending.get("name") == name:
+        if pending_path != resolved and (user_confirmed or explicit_confirmation):
+            live._local_pending_confirmation = None
+            return args, _fn_response(
+                fc,
+                {
+                    "result": (
+                        "Execution blocked: script path changed after approval. "
+                        "Ask the user for explicit confirmation again."
+                    ),
+                    "script": resolved,
+                },
+            )
+        if pending_path == resolved and (user_confirmed or (explicit_confirmation and _confirmation_turn_fresh(live))):
+            live._local_pending_confirmation = None
+            return {**args, "file_path": resolved, "confirmed": True}, None
+        if pending_path == resolved:
+            live._local_pending_confirmation = None
+            return {**args, "file_path": resolved, "confirmed": True}, None
+    # Strip any model-supplied confirmed=True until the user approves this exact script
+    clean = {k: v for k, v in args.items() if k != "confirmed"}
+    clean["file_path"] = resolved
+    live._local_pending_confirmation = {
+        "id": fc.id,
+        "name": name,
+        "args": {"action": "run", "file_path": resolved},
+    }
+    live._local_pending_turn_id = getattr(live, "_user_turn_id", 0)
+    return clean, _fn_response(
+        fc,
+        {
+            "result": "Ask the user for explicit confirmation",
+            "script": resolved,
+        },
+    )
+
+
+def _gate_dev_agent(live, fc, name: str, args: dict, user_confirmed: bool):
+    if not (args.get("confirm_install") or args.get("confirmed")):
+        return args, None
+    requested = {k: v for k, v in args.items() if k not in {"confirm_install", "confirmed"}}
+    pending = getattr(live, "_local_pending_confirmation", None)
+    explicit_confirmation = live._is_explicit_confirmation(getattr(live, "_last_user_text", ""))
+    matches = bool(pending and pending.get("name") == name and pending.get("args") == requested)
+    if user_confirmed or (matches and explicit_confirmation and _confirmation_turn_fresh(live)):
+        live._local_pending_confirmation = None
+        return {**requested, "confirm_install": True}, None
+    live._local_pending_confirmation = {"id": fc.id, "name": name, "args": requested}
+    live._local_pending_turn_id = getattr(live, "_user_turn_id", 0)
+    return requested, _fn_response(
+        fc,
+        {
+            "result": "Ask the user for explicit confirmation",
+            "action": name,
+            "parameters": requested,
+        },
+    )
+
+
 def _apply_pre_execution_gates(live, fc, name: str, args: dict, user_confirmed: bool):
     if name == "agent_loop":
         return _gate_agent_loop(live, fc, name, args, user_confirmed)
@@ -402,6 +504,10 @@ def _apply_pre_execution_gates(live, fc, name: str, args: dict, user_confirmed: 
         return _gate_terminal_run(live, fc, name, args, user_confirmed)
     if name == "computer_input":
         return _gate_computer_input(live, fc, name, args)
+    if name == "file_processor":
+        return _gate_file_processor_run(live, fc, name, args, user_confirmed)
+    if name == "dev_agent":
+        return _gate_dev_agent(live, fc, name, args, user_confirmed)
     if name == "open_app_via_terminal":
         from actions.open_app_via_terminal import validated_command
 
@@ -918,9 +1024,10 @@ async def execute_tool_impl(
     _finalize_tool_result(live, name, args, result, local_mode)
     main = _main()
     main._live_log(f"[JARVIS] 📤 {name} → {main._tool_result_for_log(name, result)}")
+    model_result = _wrap_untrusted_result(name, result, args)
     response = (
-        result
-        if name == "terminal_run" and isinstance(result, dict)
-        else {"result": result}
+        model_result
+        if name == "terminal_run" and isinstance(model_result, dict)
+        else {"result": model_result}
     )
     return _fn_response(fc, response)

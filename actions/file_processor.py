@@ -16,21 +16,26 @@ Supported types:
   pptx    → summarize, extract_text, to_pdf
 """
 
+import json
 import os
 import re
-import json
 import shutil
 import subprocess
+import sys
 import tempfile
-from pathlib import Path
 from datetime import datetime
+from pathlib import Path
 
-from core.guardrails import resolve_safe_path
+from core.guardrails import resolve_safe_path, trusted_internal_subprocess
+
 
 def _get_api_key() -> str:
-    config_path = Path(__file__).resolve().parent.parent / "config" / "api_keys.json"
-    with open(config_path, "r", encoding="utf-8") as f:
-        return json.load(f)["gemini_api_key"]
+    from core.api_keys import gemini_api_key
+
+    key = gemini_api_key(Path(__file__).resolve().parent.parent / "config")
+    if not key:
+        raise RuntimeError("Gemini API key not configured.")
+    return key
 
 
 def _gemini_client():
@@ -476,11 +481,14 @@ def _process_code(path: Path, action: str, params: dict, speak=None) -> str:
 
     if action == "run":
         if ext == "py":
+            if not bool(params.get("confirmed")):
+                return "Execution blocked: running a Python script requires explicit user confirmation."
             try:
-                result = subprocess.run(
-                    ["python", str(path)],
-                    capture_output=True, text=True, timeout=30
-                )
+                with trusted_internal_subprocess():
+                    result = subprocess.run(
+                        [sys.executable, str(path)],
+                        capture_output=True, text=True, timeout=30
+                    )
                 out = result.stdout or result.stderr
                 return f"Output:\n{out[:2000]}" if out else "No output."
             except subprocess.TimeoutExpired:

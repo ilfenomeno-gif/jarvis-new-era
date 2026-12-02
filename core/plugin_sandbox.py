@@ -104,10 +104,20 @@ def _attach_win32_kill_on_close_job(proc: subprocess.Popen) -> int | None:
         if not job:
             return None
         info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        # KILL_ON_JOB_CLOSE (0x2000) | ACTIVE_PROCESS (0x0008) | JOB_MEMORY (0x0200)
+        info.BasicLimitInformation.LimitFlags = 0x2000 | 0x0008 | 0x0200
+        info.BasicLimitInformation.ActiveProcessLimit = 4
+        info.JobMemoryLimit = 512 * 1024 * 1024
         ok = kernel32.SetInformationJobObject(
             job, 9, ctypes.byref(info), ctypes.sizeof(info),
         )
+        if not ok:
+            # Fallback for restricted nested job environments: keep kill-on-close mandatory
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = 0x2000
+            ok = kernel32.SetInformationJobObject(
+                job, 9, ctypes.byref(info), ctypes.sizeof(info),
+            )
         if not ok:
             kernel32.CloseHandle(job)
             return None

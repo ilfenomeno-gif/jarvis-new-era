@@ -31,11 +31,28 @@ _CACHE_LOCK = threading.Lock()
 _CACHED_ACTIONS: tuple[ActionRegistry, set[str]] | None = None
 
 
+_DENIED_EXPOSED_ACTIONS = frozenset({
+    "terminal_exec",
+    "terminal_run",
+    "dev_agent",
+    "code_helper",
+    "agent_loop",
+    "send_message",
+    "file_processor",
+    "computer_control",
+    "computer_input",
+})
+
+
 def _build_exposed_actions() -> tuple[ActionRegistry, set[str]]:
     registry = discover_actions(BASE_DIR / "actions", logger=lambda _m: None)
+    allow_write = os.environ.get("JARVIS_TOOL_SERVER_ALLOW_WRITE", "0") == "1"
+    allowed_risks = {"read", "write"} if allow_write else {"read"}
     exposed: set[str] = set()
     for name in registry.names():
-        if registry.risk_class(name) not in ("read", "write"):
+        if name in _DENIED_EXPOSED_ACTIONS:
+            continue
+        if registry.risk_class(name) not in allowed_risks:
             continue
         caps = registry.capabilities(name)
         if caps is not None and "destructive" in getattr(caps, "effects", ()):

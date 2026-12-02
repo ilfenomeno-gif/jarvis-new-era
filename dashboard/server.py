@@ -617,6 +617,20 @@ class DashboardServer:
     def _build_app(self) -> "FastAPI":
         app = FastAPI(docs_url=None, redoc_url=None)
 
+        @app.middleware("http")
+        async def _security_headers(request: Request, call_next):
+            response = await call_next(request)
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            response.headers.setdefault("X-Frame-Options", "DENY")
+            response.headers.setdefault("Referrer-Policy", "no-referrer")
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; "
+                "img-src 'self' data: blob:",
+            )
+            return response
+
         def _valid(tok: str) -> bool:
             """Is this token live? Expired ones are dropped as they are found,
             which keeps the sweep free and needs no background timer."""
@@ -905,16 +919,27 @@ class DashboardServer:
                     return JSONResponse({"error": "Unauthorized"}, status_code=401)
 
                 safe = _safe_filename(file.filename or "upload")
-                dest = self._uploads_dir / safe
                 stem, suffix = Path(safe).stem, Path(safe).suffix
-                counter = 1
-                while dest.exists():
-                    dest = self._uploads_dir / f"{stem}_{counter}{suffix}"
-                    counter += 1
+
+                def _open_unique_upload():
+                    self._uploads_dir.mkdir(parents=True, exist_ok=True)
+                    counter = 0
+                    while True:
+                        candidate_name = safe if counter == 0 else f"{stem}_{counter}{suffix}"
+                        candidate = self._uploads_dir / candidate_name
+                        try:
+                            fd = os.open(
+                                str(candidate),
+                                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                                0o600,
+                            )
+                            return candidate, os.fdopen(fd, "wb")
+                        except FileExistsError:
+                            counter += 1
 
                 size = 0
                 max_bytes = MAX_UPLOAD_MB * 1024 * 1024
-                fout = await asyncio.to_thread(open, dest, "wb")
+                dest, fout = await asyncio.to_thread(_open_unique_upload)
                 try:
                     while True:
                         chunk = await file.read(65536)
@@ -936,7 +961,7 @@ class DashboardServer:
                         fout = None
                     with contextlib.suppress(Exception):
                         await asyncio.to_thread(dest.unlink, True)
-                    return JSONResponse({"error": str(exc)}, status_code=500)
+                    return JSONResponse({"error": f"Upload failed ({type(exc).__name__})"}, status_code=500)
                 finally:
                     if fout is not None:
                         await asyncio.to_thread(fout.close)

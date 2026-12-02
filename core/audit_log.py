@@ -11,6 +11,8 @@ _SENSITIVE_MARKERS = ("token", "secret", "password", "authorization", "api_key",
 
 
 def _redact(value):
+    from core.guardrails import redact_sensitive
+
     if isinstance(value, dict):
         return {
             k: "[REDACTED]" if any(m in str(k).lower() for m in _SENSITIVE_MARKERS) else _redact(v)
@@ -18,6 +20,8 @@ def _redact(value):
         }
     if isinstance(value, list):
         return [_redact(v) for v in value]
+    if isinstance(value, str):
+        return redact_sensitive(value)
     return value
 
 
@@ -37,7 +41,7 @@ class AuditLog:
             "scope": scope,
             "outcome": outcome,
             "arguments": _redact(arguments or {}),
-            "detail": detail,
+            "detail": _redact(detail),
         }
         with self._lock:
             self._path.parent.mkdir(parents=True, exist_ok=True)

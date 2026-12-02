@@ -76,6 +76,16 @@ def is_trusted_internal() -> bool:
     return getattr(_INTERNAL_SUBPROCESS_STATE, "depth", 0) > 0
 
 
+_SAFE_GH_SUBCOMMANDS = frozenset({
+    "copilot", "status", "issue", "pr", "repo", "run", "workflow",
+    "release", "auth", "search", "--version", "-v",
+})
+_BLOCKED_GH_SUBCOMMANDS = frozenset({
+    "api", "extension", "alias", "ssh-key", "gpg-key", "secret",
+    "variable", "codespace", "gist",
+})
+
+
 def _validate_user_dev_args(executable: str, args: Sequence[str]) -> None:
     if executable in {"git", "git.exe"}:
         for arg in args:
@@ -85,6 +95,10 @@ def _validate_user_dev_args(executable: str, args: Sequence[str]) -> None:
         first_cmd = next((a for a in args if a in {"--version", "-v"} or not a.startswith("-")), "")
         if first_cmd not in _SAFE_GIT_SUBCOMMANDS:
             raise PermissionError(f"Blocked: git subcommand '{first_cmd}' is not permitted.")
+    elif executable in {"gh", "gh.exe"}:
+        first_cmd = next((a for a in args if a in {"--version", "-v"} or not a.startswith("-")), "")
+        if first_cmd in _BLOCKED_GH_SUBCOMMANDS or first_cmd not in _SAFE_GH_SUBCOMMANDS:
+            raise PermissionError(f"Blocked: gh subcommand '{first_cmd}' is not permitted.")
     elif executable in {"pytest", "pytest.exe"}:
         for arg in args:
             low = arg.casefold()
@@ -150,8 +164,10 @@ def require_policy_file() -> str:
     return POLICY_PATH.read_text(encoding="utf-8")
 
 
-def append_rule(rule: str) -> None:
-    """Persist a newly supplied rule in the canonical policy file."""
+def append_rule(rule: str, *, confirmed: bool = True) -> None:
+    """Persist a newly supplied rule in the canonical policy file when confirmed."""
+    if not confirmed:
+        raise PermissionError("Blocked: updating security policy rules requires explicit confirmation")
     text = require_policy_file()
     normalized = rule.strip()
     if normalized and normalized not in text:
@@ -237,6 +253,7 @@ def resolve_safe_path(
     allow_policy_file: bool = False,
     allow_plugin_dir: bool = False,
     allow_config_dir: bool = False,
+    allow_memory_file: bool = False,
 ) -> Path:
     raw = os.fspath(raw_path).strip().strip('"').strip("'")
     if not raw or "\x00" in raw:
@@ -252,12 +269,19 @@ def resolve_safe_path(
     config_dir = (BASE_DIR / "config").resolve()
     git_dir = (BASE_DIR / ".git").resolve()
     policy_dir = (BASE_DIR / "regole e vincoli").resolve()
+    memory_file = (BASE_DIR / "memory" / "long_term.json").resolve()
 
     if resolved.is_relative_to(git_dir) or any(part.casefold() == ".git" for part in resolved.parts):
         raise PermissionError("Blocked: access to .git metadata is forbidden")
+    if any(part.casefold() in {".ssh", ".aws", ".gnupg"} for part in resolved.parts):
+        raise PermissionError("Blocked: access to credential directories is forbidden")
     name_lower = resolved.name.casefold()
     if name_lower == ".env" or name_lower.startswith(".env."):
         raise PermissionError("Blocked: access to .env files is forbidden")
+    if resolved.suffix.casefold() in {".key", ".pem", ".pfx", ".p12"}:
+        raise PermissionError("Blocked: access to private key files is forbidden")
+    if not allow_memory_file and resolved == memory_file:
+        raise PermissionError("Blocked: direct access to long_term.json is forbidden")
     if not allow_plugin_dir and resolved.is_relative_to(plugins_dir):
         raise PermissionError("Blocked: access to plugins directory is forbidden")
     if not allow_config_dir and resolved.is_relative_to(config_dir):
