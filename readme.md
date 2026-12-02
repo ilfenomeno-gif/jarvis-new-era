@@ -1,5 +1,7 @@
 # JARVIS VII
 
+> **Orientamento rapido**: per la mappa completa di file/cartelle etichettate, porte locali e comandi di avvio consulta il [Manuale di Ambientazione](./MANUALE_AMBIENTAZIONE.md) e l'[Indice della Documentazione](./docs/INDEX.md).
+
 Assistente desktop AI personale (Windows-first), fusione di:
 
 - **B** — [`ilfenomeno-gif/jarvis-new-gen`](https://github.com/ilfenomeno-gif/jarvis-new-gen) (`Mark-LIV-main`, baseline `origin/main` @ `41e405e`): app desktop PyQt6 + Gemini Live, sicurezza (guardrail, DPAPI, audit, conferme UI), plugin, multi-agente, GEV, 3D, ~55 file di test.
@@ -37,7 +39,7 @@ In alternativa, dopo aver creato `.venv`, avvia con `python main.py`;
 `python main.py --check-startup` verifica interprete e dipendenze iniziali.
 Il motore vocale predefinito richiede una chiave Gemini, configurabile
 all'avvio. Per i prerequisiti e le opzioni locali, consulta
-[INSTALL_WINDOWS.md](INSTALL_WINDOWS.md).
+[INSTALL_WINDOWS.md](docs/01-guide-e-setup/INSTALL_WINDOWS.md).
 
 ## 🧩 Architettura
 
@@ -48,11 +50,11 @@ L'interfaccia desktop usa PyQt e integra una HUD web.
 
 ## 📚 Documentazione Dettagliata
 
-- [Sistema di Logging Diagnostico](docs/ARCHITETTURA.md): formato, file,
+- [Sistema di Logging Diagnostico](docs/02-architettura/ARCHITETTURA.md): formato, file,
   filtri, report e modalità legacy.
 - [Plugin Web](docs/PLUGIN_WEB.md): documento richiesto, **non ancora presente**
   nel progetto.
-- [Connettori e Simbiosi Hardware](docs/CONNETTORI.md).
+- [Connettori e Simbiosi Hardware](docs/02-architettura/CONNETTORI.md).
 
 ## 🛠️ Comandi Rapidi
 
@@ -600,12 +602,12 @@ python -m pytest -q tests\test_task_manager.py tests\test_worker_llm.py tests\te
 
 ## Documenti
 
-- `docs/n8n/README.md` — configurazione del bridge n8n e workflow "echo" di prova.
-- `docs/CONNETTORI.md` — prerequisiti OAuth e stato dei connettori disponibili.
+- `docs/03-piani-e-implementazione/n8n/README.md` — configurazione del bridge n8n e workflow "echo" di prova.
+- `docs/02-architettura/CONNETTORI.md` — prerequisiti OAuth e stato dei connettori disponibili.
 - `NOTICE` — attribuzioni e licenze.
-- `INSTALL_WINDOWS.md` — guida di installazione.
+- `docs/01-guide-e-setup/INSTALL_WINDOWS.md` — guida di installazione.
 - `SECURITY.md` — checklist di sicurezza.
-- `LIMITI.md` — limiti noti e parti DA VERIFICARE.
+- `docs/03-piani-e-implementazione/LIMITI.md` — limiti noti e parti DA VERIFICARE.
 
 ## Licenza
 
