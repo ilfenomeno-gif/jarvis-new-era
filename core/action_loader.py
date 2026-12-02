@@ -325,7 +325,7 @@ def _check_unconditional_imports(tree: ast.Module, recover_missing_dependency: C
         elif isinstance(stmt, ast.ImportFrom) and stmt.level == 0 and stmt.module:
             names = [stmt.module.split(".")[0]]
         for pkg in names:
-            if pkg in sys.modules:
+            if pkg in sys.modules or pkg in getattr(sys, "stdlib_module_names", ()):
                 continue
             try:
                 spec = importlib.util.find_spec(pkg)

@@ -56,5 +56,28 @@ class OllamaAdapter:
         del messages, images, model, kw
         raise NotImplementedError("Ollama BrainRouter adapter does not expose vision.")
 
+    def embed(
+        self, texts: list[str], model: str, **kw: Any
+    ) -> list[list[float]]:
+        import httpx
+        from core.brain_router import OLLAMA_URL, resolve_ollama_model
+
+        target_model = model or resolve_ollama_model()
+        timeout = float(kw.get("timeout", 45.0))
+        response = httpx.post(
+            f"{OLLAMA_URL}/api/embed",
+            json={"model": target_model, "input": texts},
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        data = response.json()
+        embeddings = data.get("embeddings")
+        if isinstance(embeddings, list):
+            return [[float(x) for x in vec] for vec in embeddings]
+        single = data.get("embedding")
+        if isinstance(single, list):
+            return [[float(x) for x in single]]
+        raise RuntimeError("Ollama returned no embeddings.")
+
     def health(self) -> dict:
         return {"provider": self.name, "ok": True, "mode": "local"}

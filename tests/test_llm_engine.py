@@ -150,10 +150,12 @@ def test_stream_passthrough_and_events():
 
 
 def test_embed_not_implemented():
+    from core.llm_engine import LLMCapabilityError
+
     engine, _ = _engine(
         embed={"provider": "none", "model": "none"}
     )
-    with pytest.raises(NotImplementedError, match="TODO ADAPTER-EMBED"):
+    with pytest.raises(LLMCapabilityError):
         engine.embed(["sample"])
 
 

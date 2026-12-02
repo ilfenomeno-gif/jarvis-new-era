@@ -1339,8 +1339,6 @@ class JarvisLive:
         self._brain_router = get_router()
         from agents.computer_agent import ComputerAgent
         from core.browser_automation import BrowserAutomation
-        from core.chat_orchestrator import ChatOrchestrator
-        from core.chatbot_bridge import MockChatbot
         from core.computer_input import ComputerInput
         from core.computer_vision import ComputerVision
         from core.terminal_agent import TerminalAgent
@@ -1383,9 +1381,8 @@ class JarvisLive:
                 max_retries=int(os.environ.get("JARVIS_COMPUTER_LOOP_MAX_RETRIES", "3")),
                 timeout_seconds=float(os.environ.get("JARVIS_COMPUTER_LOOP_TIMEOUT", "30")),
             )
-        self._chat_orchestrator = ChatOrchestrator(
-            chatbots={"MockChatbot": MockChatbot()}
-        )
+        self._chat_orchestrator_cache = None
+        self._chat_orchestrator_set = False
         self._local_messages: list[dict[str, object]] = []
         self._local_chat_lock = asyncio.Lock()
         self._local_pending_confirmation: dict[str, object] | None = None
@@ -1539,6 +1536,23 @@ class JarvisLive:
         opened = await asyncio.to_thread(webbrowser.open, url)
         if not opened:
             raise RuntimeError("The external browser could not be opened")
+
+    @property
+    def _chat_orchestrator(self):
+        if not getattr(self, "_chat_orchestrator_set", False):
+            from core.chat_orchestrator import ChatOrchestrator
+            from core.chatbot_bridge import MockChatbot
+
+            self._chat_orchestrator_cache = ChatOrchestrator(
+                chatbots={"MockChatbot": MockChatbot()}
+            )
+            self._chat_orchestrator_set = True
+        return self._chat_orchestrator_cache
+
+    @_chat_orchestrator.setter
+    def _chat_orchestrator(self, value) -> None:
+        self._chat_orchestrator_cache = value
+        self._chat_orchestrator_set = True
 
     def _set_task_idle(self, idle: bool, *, task_id: str | None = None) -> None:
         if task_id is not None and not self._queue_task_is_active(task_id):

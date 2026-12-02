@@ -5,14 +5,38 @@ for textual chat routing without duplicating the live API implementation.
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import threading
 from typing import Any, Generator
 
 import httpx
 
 OLLAMA_URL = os.environ.get("JARVIS_OLLAMA_URL", "http://127.0.0.1:11434")
 DEFAULT_OLLAMA_MODEL = "qwen2.5:7b"
+_ORIG_HTTPX_STREAM = httpx.stream
+_CLIENT_LOCK = threading.Lock()
+_SHARED_HTTP_CLIENT: httpx.Client | None = None
+
+
+def _get_shared_http_client() -> httpx.Client:
+    global _SHARED_HTTP_CLIENT
+    with _CLIENT_LOCK:
+        if _SHARED_HTTP_CLIENT is None or _SHARED_HTTP_CLIENT.is_closed:
+            _SHARED_HTTP_CLIENT = httpx.Client(timeout=300.0)
+        return _SHARED_HTTP_CLIENT
+
+
+def close_shared_http_client() -> None:
+    global _SHARED_HTTP_CLIENT
+    with _CLIENT_LOCK:
+        if _SHARED_HTTP_CLIENT is not None and not _SHARED_HTTP_CLIENT.is_closed:
+            _SHARED_HTTP_CLIENT.close()
+        _SHARED_HTTP_CLIENT = None
+
+
+atexit.register(close_shared_http_client)
 
 
 def resolve_ollama_model() -> str:
@@ -94,12 +118,21 @@ class BrainRouter:
         if tools:
             payload["tools"] = tools
 
-        with httpx.stream(
-            "POST",
-            f"{OLLAMA_URL}/api/chat",
-            json=payload,
-            timeout=300.0,
-        ) as response:
+        if httpx.stream is not _ORIG_HTTPX_STREAM:
+            stream_ctx = httpx.stream(
+                "POST",
+                f"{OLLAMA_URL}/api/chat",
+                json=payload,
+                timeout=300.0,
+            )
+        else:
+            stream_ctx = _get_shared_http_client().stream(
+                "POST",
+                f"{OLLAMA_URL}/api/chat",
+                json=payload,
+                timeout=300.0,
+            )
+        with stream_ctx as response:
             response.raise_for_status()
             full_text = ""
             for line in response.iter_lines():

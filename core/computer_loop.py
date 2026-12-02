@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -31,7 +32,22 @@ from core.terminal_agent import (
 DEFAULT_MAX_RETRIES = 3
 MAX_PLAN_STEPS = 12
 MAX_HISTORY_RECORDS = 24
-_SKIP_DIRECTORY_NAMES = {".git", ".venv", "__pycache__", "node_modules"}
+_SKIP_DIRECTORY_NAMES = {".git", ".venv", "__pycache__", "node_modules", "dist", "build"}
+
+
+def _iter_pruned_files(root: Path, suffix: str | None = None) -> list[Path]:
+    """Walk `root` without descending into skipped directories."""
+    matches: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRECTORY_NAMES)
+        base = Path(dirpath)
+        for name in sorted(filenames):
+            if suffix is not None and not name.endswith(suffix):
+                continue
+            path = base / name
+            if path.is_file():
+                matches.append(path)
+    return matches
 _TERMINAL_OPERATIONS = {
     "command",
     "list_python_files",
@@ -498,19 +514,12 @@ class ComputerLoop:
             root = self._resolve_path(workspace, action.get("path", "."))
             files = sorted(
                 path.relative_to(root).as_posix()
-                for path in root.rglob("*.py")
-                if path.is_file()
-                and not any(part in _SKIP_DIRECTORY_NAMES for part in path.parts)
+                for path in _iter_pruned_files(root, ".py")
             )
             return ActionOutcome(stdout="\n".join(files))
         if operation == "sum_log_sizes":
             root = self._resolve_path(workspace, action.get("path", "."))
-            files = [
-                path
-                for path in root.rglob("*.log")
-                if path.is_file()
-                and not any(part in _SKIP_DIRECTORY_NAMES for part in path.parts)
-            ]
+            files = _iter_pruned_files(root, ".log")
             total = sum(path.stat().st_size for path in files)
             return ActionOutcome(stdout=f"files={len(files)} total_bytes={total}")
         if operation == "copy_file":
@@ -557,11 +566,7 @@ class ComputerLoop:
             if not isinstance(term, str) or not term:
                 raise ValueError("search_text needs a non-empty term.")
             matches = []
-            for path in root.rglob("*.py"):
-                if not path.is_file() or any(
-                    part in _SKIP_DIRECTORY_NAMES for part in path.parts
-                ):
-                    continue
+            for path in _iter_pruned_files(root, ".py"):
                 try:
                     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
                 except OSError as exc:
@@ -580,9 +585,7 @@ class ComputerLoop:
             if source_extension != ".jpeg" or target_extension != ".jpg":
                 raise ValueError("Only the benchmarked .jpeg to .jpg rename is supported.")
             renamed = []
-            for path in root.rglob("*.jpeg"):
-                if not path.is_file():
-                    continue
+            for path in _iter_pruned_files(root, ".jpeg"):
                 target = path.with_suffix(".jpg")
                 if target.exists():
                     return ActionOutcome(
@@ -607,11 +610,8 @@ class ComputerLoop:
                 return ActionOutcome(stderr="Refusing to overwrite an existing backup.", returncode=1)
             archive.parent.mkdir(parents=True, exist_ok=True)
             with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as output:
-                for path in sorted(source.rglob("*")):
-                    if path.is_file() and not any(
-                        part in _SKIP_DIRECTORY_NAMES for part in path.parts
-                    ):
-                        output.write(path, path.relative_to(source.parent))
+                for path in _iter_pruned_files(source):
+                    output.write(path, path.relative_to(source.parent))
             with zipfile.ZipFile(archive) as created:
                 invalid_member = created.testzip()
                 if invalid_member:
@@ -636,12 +636,7 @@ class ComputerLoop:
             return ActionOutcome(stdout="\n".join(owners) if owners else f"No process is listening on port {port}.")
         if operation == "count_lines":
             root = self._resolve_path(workspace, action.get("path", "."))
-            files = [
-                path
-                for path in root.rglob("*.py")
-                if path.is_file()
-                and not any(part in _SKIP_DIRECTORY_NAMES for part in path.parts)
-            ]
+            files = _iter_pruned_files(root, ".py")
             total = 0
             for path in files:
                 try:

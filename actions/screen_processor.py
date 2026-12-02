@@ -123,8 +123,10 @@ def _get_api_key() -> str:
 def _get_os() -> str:
     return _load_config().get("os_system", "windows").lower()
 
+from core.llm_engine import resolve_vision_model
+
 _LIVE_MODEL         = "models/gemini-2.5-flash-native-audio-preview-12-2025"
-GEMINI_VISION_MODEL = "gemini-3.8-flash"
+GEMINI_VISION_MODEL = resolve_vision_model()
 _CHANNELS           = 1
 _RECEIVE_SAMPLE_RATE = 24_000
 _CHUNK_SIZE         = 1_024

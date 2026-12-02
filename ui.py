@@ -135,8 +135,23 @@ from ui_components.theme import (
 )
 
 
-_metrics = _SysMetrics()
-atexit.register(_metrics.close)
+_metrics: _SysMetrics | None = None
+_metrics_lock = threading.Lock()
+_metrics_atexit_registered = False
+
+
+def _get_metrics() -> _SysMetrics:
+    global _metrics, _metrics_atexit_registered
+    if _metrics is not None:
+        return _metrics
+    with _metrics_lock:
+        if _metrics is None:
+            instance = _SysMetrics()
+            _metrics = instance
+            if not _metrics_atexit_registered:
+                atexit.register(instance.close)
+                _metrics_atexit_registered = True
+        return _metrics
 
 class HudCanvas(QWidget):
     animationChanged = pyqtSignal(object)
@@ -3274,7 +3289,7 @@ class MainWindow(QMainWindow):
     def _update_metrics(self):
         # SYS MONITOR / ACTIVITY LOG docks removed: only the central HUD still
         # consumes CPU/GPU for its meters. No per-bar/uptime/proc widgets remain.
-        snap = _metrics.snapshot()
+        snap = _get_metrics().snapshot()
         try:
             self.hud.set_system_metrics(snap["cpu"], snap["gpu"])
         except Exception:

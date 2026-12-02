@@ -37,27 +37,37 @@ class _NvmlUtilization(ctypes.Structure):
     _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
 
 
+_PYNVML_IMPORT_FAILED = False
+_WMI_TEMP_FAILED = False
+
+
 def read_gpu_utilization_percent(
     *,
     os_name: str | None = None,
     unix_lib_cache: list[object | None] | None = None,
 ) -> float:
     """Return GPU utilization % (0..100) or -1.0 when unavailable."""
+    global _PYNVML_IMPORT_FAILED
     system = os_name or platform.system()
     if system == "Windows":
         metrics = read_nvidia_gpu_metrics()
         if metrics.utilization is not None:
             return float(metrics.utilization)
-    with suppress(Exception):
-        import pynvml  # type: ignore
-
-        pynvml.nvmlInit()
+    if not _PYNVML_IMPORT_FAILED:
         try:
-            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-            return float(pynvml.nvmlDeviceGetUtilizationRates(handle).gpu)
-        finally:
-            with suppress(Exception):
-                pynvml.nvmlShutdown()
+            import pynvml  # type: ignore
+
+            pynvml.nvmlInit()
+            try:
+                handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+                return float(pynvml.nvmlDeviceGetUtilizationRates(handle).gpu)
+            finally:
+                with suppress(Exception):
+                    pynvml.nvmlShutdown()
+        except ImportError:
+            _PYNVML_IMPORT_FAILED = True
+        except Exception:
+            pass
 
     if system in ("Linux", "Darwin"):
         lib_name = "libnvidia-ml.so.1" if system == "Linux" else "libnvidia-ml.dylib"
@@ -173,7 +183,8 @@ def read_temperature_celsius(*, os_name: str | None = None) -> float:
     except Exception:
         pass
 
-    if system == "Windows":
+    global _WMI_TEMP_FAILED
+    if system == "Windows" and not _WMI_TEMP_FAILED:
         try:
             import wmi  # type: ignore
 
@@ -182,7 +193,7 @@ def read_temperature_celsius(*, os_name: str | None = None) -> float:
             if zones:
                 return float(zones[0].CurrentTemperature / 10.0) - 273.15
         except Exception:
-            pass
+            _WMI_TEMP_FAILED = True
     return -1.0
 
 
@@ -205,6 +216,8 @@ class HardwareMetricsService:
         self._nv_handle = None
         self._unix_nv_lib: list[object | None] = [None]
         self._unix_nv_failed = False
+        self._win_gpu_failed = False
+        self._wmi_temp_failed = False
         with suppress(Exception):
             import pynvml  # type: ignore
 
@@ -264,8 +277,13 @@ class HardwareMetricsService:
             with suppress(Exception):
                 return float(self._pynvml.nvmlDeviceGetUtilizationRates(self._nv_handle).gpu)
         if self._os_name == "Windows":
+            if self._win_gpu_failed:
+                return -1.0
             metrics = read_nvidia_gpu_metrics()
-            return float(metrics.utilization) if metrics.utilization is not None else -1.0
+            if metrics.utilization is not None:
+                return float(metrics.utilization)
+            self._win_gpu_failed = True
+            return -1.0
         if self._unix_nv_failed:
             return -1.0
         value = read_gpu_utilization_percent(
@@ -277,7 +295,12 @@ class HardwareMetricsService:
         return value
 
     def _get_temp(self) -> float:
-        return read_temperature_celsius(os_name=self._os_name)
+        if self._wmi_temp_failed:
+            return -1.0
+        value = read_temperature_celsius(os_name=self._os_name)
+        if value < 0 and _WMI_TEMP_FAILED:
+            self._wmi_temp_failed = True
+        return value
 
     def snapshot(self) -> dict[str, float]:
         with self._lock:

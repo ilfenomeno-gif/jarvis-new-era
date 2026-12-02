@@ -45,6 +45,25 @@ class LLMBudgetExceeded(LLMError):
     error_code = "budget_exceeded"
 
 
+class LLMCapabilityError(LLMError, NotImplementedError):
+    error_code = "capability_unavailable"
+
+
+def resolve_vision_model(default: str = "gemini-2.5-flash") -> str:
+    """Resolve the configured vision model from env or llm_policy.yaml."""
+    env_model = os.getenv("JARVIS_VISION_MODEL", "").strip()
+    if env_model:
+        return env_model
+    try:
+        policy = _load_policy()
+        vision_cfg = policy.get("roles", {}).get("vision", {})
+        if isinstance(vision_cfg, dict) and vision_cfg.get("model"):
+            return str(vision_cfg["model"])
+    except LLMConfigError:
+        pass
+    return default
+
+
 def _load_policy() -> dict:
     try:
         with _POLICY_PATH.open(encoding="utf-8") as policy_file:
@@ -168,7 +187,7 @@ class LLMEngine:
         provider = role_policy.get("provider")
         provider_policy = self.policy.get("providers", {}).get(provider, {})
         if provider == "none":
-            raise NotImplementedError("embed non configurato: vedi TODO ADAPTER-EMBED")
+            raise LLMCapabilityError(f"Provider is not configured for role {role!r}.")
         adapter = self.adapters.get(provider)
         if adapter is None:
             raise LLMConfigError(f"No adapter registered for provider {provider!r}.")
@@ -451,9 +470,66 @@ class LLMEngine:
                 llm_events.publish("llm.stream_end", {**metadata, "ok": False})
 
     def embed(self, texts: list[str], *, role: str = "embed", **kw: Any) -> list[list[float]]:
-        del texts, kw
-        self._route(role)
-        raise NotImplementedError("embed non configurato: vedi TODO ADAPTER-EMBED")
+        if not isinstance(texts, list) or not all(isinstance(t, str) for t in texts):
+            raise ValueError("texts must be a list of strings.")
+        provider, model, provider_policy, adapter = self._route(role)
+        embed_method = getattr(adapter, "embed", None)
+        if not callable(embed_method):
+            raise LLMCapabilityError(f"Provider {provider!r} does not expose embeddings.")
+        context = get_context()
+        context.setdefault("trace_id", uuid.uuid4().hex)
+        status = llm_budget.check_budget(context.get("session"))
+        metadata = self._call_metadata(role, provider, model, context)
+        llm_events.publish("llm.request", {**metadata, "ok": True})
+        if status == "exceeded":
+            llm_events.publish("llm.budget_exceeded", {**metadata, "ok": False})
+            raise LLMBudgetExceeded("LLM usage budget exceeded.")
+        started = time.perf_counter()
+        try:
+            api_key = ""
+            requires_key = provider in ("gemini", "deepseek") or bool(
+                getattr(adapter, "requires_key", lambda: False)()
+            )
+            if requires_key:
+                api_key = _resolve_key(provider, provider_policy)
+                if not api_key:
+                    raise LLMAuthError(
+                        f"No API key configured for provider {provider!r}."
+                    )
+            vectors = embed_method(
+                texts,
+                model,
+                api_key=api_key,
+                timeout=float(kw.pop("timeout", self._default_timeout)),
+                **kw,
+            )
+            if not isinstance(vectors, list) or not all(
+                isinstance(vec, list) for vec in vectors
+            ):
+                raise LLMError("Adapter returned invalid embedding vectors.")
+            input_tokens = _estimate_tokens(texts)
+            llm_budget.track_usage(model, provider, input_tokens, 0)
+            llm_events.publish(
+                "llm.response",
+                {
+                    **metadata,
+                    "tokens": input_tokens,
+                    "ms": int((time.perf_counter() - started) * 1000),
+                    "ok": True,
+                },
+            )
+            return vectors
+        except Exception as exc:
+            llm_events.publish(
+                "llm.error",
+                {
+                    **metadata,
+                    "ms": int((time.perf_counter() - started) * 1000),
+                    "ok": False,
+                    "error_code": getattr(exc, "error_code", type(exc).__name__),
+                },
+            )
+            raise
 
     def health(self) -> dict:
         providers = {}

@@ -985,14 +985,20 @@ class DashboardServer:
         async def list_files(req: Request):
             if not _auth(req):
                 return JSONResponse({"error": "Unauthorized"}, status_code=401)
+
+            def _scan_uploads() -> list[dict[str, object]]:
+                items: list[tuple[float, dict[str, object]]] = []
+                for path in self._uploads_dir.iterdir():
+                    if not path.is_file():
+                        continue
+                    stat = path.stat()
+                    items.append((stat.st_mtime, {"name": path.name, "size": stat.st_size}))
+                items.sort(key=lambda pair: pair[0], reverse=True)
+                return [entry for _, entry in items]
+
             files = []
             try:
-                for f in sorted(
-                    (p for p in self._uploads_dir.iterdir() if p.is_file()),
-                    key=lambda p: p.stat().st_mtime,
-                    reverse=True,
-                ):
-                    files.append({"name": f.name, "size": f.stat().st_size})
+                files = await asyncio.to_thread(_scan_uploads)
             except Exception:
                 pass
             return JSONResponse({"files": files})

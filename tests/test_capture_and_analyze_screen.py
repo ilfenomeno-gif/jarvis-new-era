@@ -197,8 +197,10 @@ def test_capture_and_analyze_screen_sends_image_to_gemini(monkeypatch):
     assert result == "Vedo una pagina web con un titolo."
     assert len(captured_requests) == 1
     request = captured_requests[0]
+    from core.llm_engine import resolve_vision_model
+
     assert request["model"] == screen_processor.GEMINI_VISION_MODEL
-    assert request["model"] == "gemini-3.8-flash"
+    assert request["model"] == resolve_vision_model()
     assert request["config"].max_output_tokens == 2000
     assert request["config"].thinking_config.thinking_level.value == "LOW"
     image = Image.open(io.BytesIO(request["contents"][0].inline_data.data))

@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import json
 import os
 import re
@@ -20,6 +21,8 @@ def get_base_dir() -> Path:
 BASE_DIR         = get_base_dir()
 MEMORY_PATH      = BASE_DIR / "memory" / "long_term.json"
 _lock            = RLock()
+_memory_cache: dict | None = None
+_memory_cache_sig: tuple[Path, int, int] | None = None
 MAX_VALUE_LENGTH = 380
 USER_PROFILE_PATH = BASE_DIR / "config" / "user_profile.json"
 _profile_lock = RLock()
@@ -122,22 +125,39 @@ def _quarantine_corrupt_memory(path: Path) -> Path | None:
         return None
 
 
+def _invalidate_memory_cache() -> None:
+    global _memory_cache, _memory_cache_sig
+    _memory_cache = None
+    _memory_cache_sig = None
+
+
 def _load_memory_checked() -> tuple[dict, bool]:
+    global _memory_cache, _memory_cache_sig
     if not MEMORY_PATH.exists():
+        with _lock:
+            _invalidate_memory_cache()
         return _empty_memory(), True
     with _lock:
         try:
+            st = MEMORY_PATH.stat()
+            sig = (MEMORY_PATH, st.st_mtime_ns, st.st_size)
+            if _memory_cache is not None and _memory_cache_sig == sig:
+                return copy.deepcopy(_memory_cache), True
             data = json.loads(MEMORY_PATH.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 base = _empty_memory()
                 for key in base:
                     if key not in data:
                         data[key] = {}
+                _memory_cache = copy.deepcopy(data)
+                _memory_cache_sig = sig
                 return data, True
+            _invalidate_memory_cache()
             _quarantine_corrupt_memory(MEMORY_PATH)
             print("[Memory] ⚠️ Load error: root JSON is not an object")
             return _empty_memory(), False
         except Exception as e:
+            _invalidate_memory_cache()
             _quarantine_corrupt_memory(MEMORY_PATH)
             print(f"[Memory] ⚠️ Load error: {e}")
             return _empty_memory(), False
@@ -219,7 +239,15 @@ def save_memory(memory: dict) -> None:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp_path, MEMORY_PATH)
+            global _memory_cache, _memory_cache_sig
+            try:
+                st = MEMORY_PATH.stat()
+                _memory_cache = copy.deepcopy(memory)
+                _memory_cache_sig = (MEMORY_PATH, st.st_mtime_ns, st.st_size)
+            except OSError:
+                _invalidate_memory_cache()
         except Exception:
+            _invalidate_memory_cache()
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
             raise

@@ -55,11 +55,44 @@ class LocalRAG:
                 )
                 """
             )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS rag_file_meta (
+                    root_id TEXT NOT NULL,
+                    relative_path TEXT NOT NULL,
+                    file_size INTEGER NOT NULL,
+                    mtime_ns INTEGER NOT NULL,
+                    chunk_count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (root_id, relative_path)
+                )
+                """
+            )
 
     def index_root(self, root_id: str) -> dict[str, Any]:
         root_id, root = self._authorized_root(root_id)
         files, scan = self._scan(root)
+        with self._connection() as connection:
+            existing_meta = {
+                row["relative_path"]: (
+                    int(row["file_size"]),
+                    int(row["mtime_ns"]),
+                    int(row["chunk_count"]),
+                )
+                for row in connection.execute(
+                    """
+                    SELECT relative_path, file_size, mtime_ns, chunk_count
+                    FROM rag_file_meta WHERE root_id = ?
+                    """,
+                    (root_id,),
+                ).fetchall()
+            }
+
         chunks: list[tuple[str, str, str, str, str]] = []
+        changed_paths: list[str] = []
+        meta_rows: list[tuple[str, str, int, int, int]] = []
+        current_paths: set[str] = set()
+        cached_files = 0
+        cached_chunks = 0
         total_bytes = 0
         for path in files:
             before = path.stat()
@@ -69,45 +102,72 @@ class LocalRAG:
             total_bytes += before.st_size
             if total_bytes > MAX_TOTAL_BYTES:
                 raise ValueError("La cartella supera il limite totale di indicizzazione.")
+            rel = path.relative_to(root).as_posix()
+            current_paths.add(rel)
+            prior = existing_meta.get(rel)
+            if prior is not None and prior[:2] == (before.st_size, before.st_mtime_ns):
+                cached_files += 1
+                cached_chunks += prior[2]
+                continue
             try:
                 contents = path.read_text(encoding="utf-8-sig")
             except (OSError, UnicodeError) as exc:
                 raise RuntimeError(
-                    f"Impossibile leggere un documento autorizzato: "
-                    f"{path.relative_to(root).as_posix()}"
+                    f"Impossibile leggere un documento autorizzato: {rel}"
                 ) from exc
             after = path.stat()
             if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
                 raise RuntimeError(
-                    f"Il documento è cambiato durante l'indicizzazione: "
-                    f"{path.relative_to(root).as_posix()}"
+                    f"Il documento è cambiato durante l'indicizzazione: {rel}"
                 )
+            file_chunks = self._chunks(contents)
+            changed_paths.append(rel)
+            meta_rows.append((root_id, rel, before.st_size, before.st_mtime_ns, len(file_chunks)))
             chunks.extend(
-                (
-                    root_id,
-                    path.relative_to(root).as_posix(),
-                    str(start),
-                    str(end),
-                    text,
-                )
-                for start, end, text in self._chunks(contents)
+                (root_id, rel, str(start), str(end), text)
+                for start, end, text in file_chunks
             )
 
+        removed_paths = [rel for rel in existing_meta if rel not in current_paths]
         with self._connection() as connection:
-            connection.execute("DELETE FROM rag_chunks WHERE root_id = ?", (root_id,))
-            connection.executemany(
-                """
-                INSERT INTO rag_chunks
-                    (root_id, relative_path, start_line, end_line, text)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                chunks,
-            )
+            for rel in (*removed_paths, *changed_paths):
+                connection.execute(
+                    "DELETE FROM rag_chunks WHERE root_id = ? AND relative_path = ?",
+                    (root_id, rel),
+                )
+            for rel in removed_paths:
+                connection.execute(
+                    "DELETE FROM rag_file_meta WHERE root_id = ? AND relative_path = ?",
+                    (root_id, rel),
+                )
+            if meta_rows:
+                connection.executemany(
+                    """
+                    INSERT INTO rag_file_meta
+                        (root_id, relative_path, file_size, mtime_ns, chunk_count)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(root_id, relative_path) DO UPDATE SET
+                        file_size = excluded.file_size,
+                        mtime_ns = excluded.mtime_ns,
+                        chunk_count = excluded.chunk_count
+                    """,
+                    meta_rows,
+                )
+            if chunks:
+                connection.executemany(
+                    """
+                    INSERT INTO rag_chunks
+                        (root_id, relative_path, start_line, end_line, text)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    chunks,
+                )
         return {
             "ok": True,
             "root_id": root_id,
             "indexed_files": len(files) - scan["skipped_large"],
-            "indexed_chunks": len(chunks),
+            "indexed_chunks": len(chunks) + cached_chunks,
+            "cached_files": cached_files,
             "skipped_large": scan["skipped_large"],
         }
 
@@ -173,6 +233,10 @@ class LocalRAG:
         with self._connection() as connection:
             cursor = connection.execute(
                 f"DELETE FROM rag_chunks WHERE {where}",
+                parameters,
+            )
+            connection.execute(
+                f"DELETE FROM rag_file_meta WHERE {where}",
                 parameters,
             )
         return {"ok": True, "root_id": root_id, "removed_chunks": cursor.rowcount}

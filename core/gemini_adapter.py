@@ -99,5 +99,31 @@ class GeminiAdapter:
             raise RuntimeError("Gemini returned no vision response.")
         return result
 
+    def embed(
+        self, texts: list[str], model: str, **kw: Any
+    ) -> list[list[float]]:
+        from google import genai
+        from google.genai import types
+
+        key = kw.get("api_key", "")
+        timeout_ms = int(float(kw.get("timeout", 45)) * 1000)
+        client = genai.Client(
+            api_key=key,
+            http_options=types.HttpOptions(timeout=timeout_ms),
+        )
+        response = client.models.embed_content(model=model, contents=texts)
+        vectors: list[list[float]] = []
+        for emb in getattr(response, "embeddings", None) or []:
+            values = getattr(emb, "values", None)
+            if values is not None:
+                vectors.append([float(v) for v in values])
+        if not vectors and getattr(response, "embedding", None) is not None:
+            values = getattr(response.embedding, "values", None)
+            if values is not None:
+                vectors.append([float(v) for v in values])
+        if len(vectors) != len(texts) and texts and not vectors:
+            raise RuntimeError("Gemini returned no embeddings.")
+        return vectors
+
     def health(self) -> dict:
         return {"provider": self.name, "ok": True, "mode": "one-shot"}

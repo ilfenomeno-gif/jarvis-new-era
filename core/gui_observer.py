@@ -455,6 +455,7 @@ class GUIObserver:
         from google.genai import types
 
         from core.api_keys import gemini_api_key
+        from core.llm_engine import resolve_vision_model
 
         api_key = gemini_api_key(_BASE_DIR / "config")
         if not api_key:
@@ -464,7 +465,7 @@ class GUIObserver:
             http_options=types.HttpOptions(timeout=10_000),
         )
         response = client.models.generate_content(
-            model="gemini-3.8-flash",
+            model=resolve_vision_model(),
             contents=[
                 types.Part.from_bytes(data=image, mime_type=mime_type),
                 (

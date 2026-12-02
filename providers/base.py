@@ -49,8 +49,20 @@ WHAT main.py ACTUALLY TOUCHES
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Optional, Protocol, Sequence
+from dataclasses import dataclass
+from typing import Any, Sequence
+
+from capabilities.providers import (
+    Engine,
+    FunctionCall,
+    LLM,
+    Msg,
+    ServerContent,
+    STT,
+    TTS,
+    ToolCall,
+    Transcription,
+)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -138,153 +150,10 @@ class Field:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  Live-shaped events
+#  Live-shaped events & Protocols (canonical definitions live in capabilities.providers)
 # ─────────────────────────────────────────────────────────────────────────────
-# main.py's receive loop reads exactly these and nothing else:
-#
-#     response.data                                    24 kHz mono PCM
-#     response.server_content.output_transcription.text
-#     response.server_content.input_transcription.text
-#     response.server_content.turn_complete
-#     response.tool_call.function_calls[]               .id .name .args
-#     response.session_resumption_update                (read with getattr)
-#
-# Every attribute must EXIST on every message, because the loop tests them with
-# plain truthiness (`if response.data:`) rather than getattr. A missing attribute
-# is an AttributeError inside the receive loop, which is the one place in this
-# app where an exception ends the session.
-@dataclass
-class Transcription:
-    text: str = ""
-
-
-@dataclass
-class FunctionCall:
-    id: str = ""
-    name: str = ""
-    args: dict = field(default_factory=dict)
-
-
-@dataclass
-class ToolCall:
-    function_calls: list[FunctionCall] = field(default_factory=list)
-
-
-@dataclass
-class ServerContent:
-    output_transcription: Optional[Transcription] = None
-    input_transcription: Optional[Transcription] = None
-    turn_complete: bool = False
-    interrupted: bool = False
-
-
-@dataclass
-class Msg:
-    """One event out of `Engine.receive()`, shaped like the SDK's own."""
-    data: Optional[bytes] = None
-    server_content: Optional[ServerContent] = None
-    tool_call: Optional[ToolCall] = None
-    session_resumption_update: Any = None
-
-    # -- constructors for the five things an engine actually emits ------------
-    @staticmethod
-    def audio(pcm: bytes) -> "Msg":
-        return Msg(data=pcm)
-
-    @staticmethod
-    def said(text: str) -> "Msg":
-        """What the assistant is saying — feeds the log AND the avatar's mouth."""
-        return Msg(server_content=ServerContent(
-            output_transcription=Transcription(text)))
-
-    @staticmethod
-    def heard(text: str) -> "Msg":
-        """What the user said — feeds the log and the self-echo guard's clock."""
-        return Msg(server_content=ServerContent(
-            input_transcription=Transcription(text)))
-
-    @staticmethod
-    def turn_end() -> "Msg":
-        return Msg(server_content=ServerContent(turn_complete=True))
-
-    @staticmethod
-    def calls(items: Sequence[FunctionCall]) -> "Msg":
-        return Msg(tool_call=ToolCall(list(items)))
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  The four protocols
-# ─────────────────────────────────────────────────────────────────────────────
-class Engine(Protocol):
-    """A way to hold the conversation. `gemini_live` is one; `pipeline` is the
-    other. main.py talks to nothing but this."""
-
-    caps: dict
-
-    async def send_realtime_input(self, *, audio) -> None:
-        """A chunk of microphone PCM, 16 kHz mono. Called continuously."""
-
-    async def send_client_content(self, *, turns, turn_complete: bool = True) -> None:
-        """Text or an image injected as a user turn. `turns` is the Gemini shape:
-        {"role": "user", "parts": [{"text": ...} | {"inline_data": {...}}]}."""
-
-    async def send_tool_response(self, *, function_responses) -> None:
-        """Results for a tool_call.
-
-        WORTH KNOWING: on Live this only hands the result back and the server
-        carries on by itself. Everywhere else the conversation is stateless, so
-        this call is what triggers the SECOND model round trip of the turn. The
-        signature is identical either way — main.py cannot tell — but it is why
-        a tool-using turn costs more on a pipeline engine than on Live.
-        """
-
-    def receive(self) -> AsyncIterator[Msg]:
-        """The event stream. Ends when the turn source is closed."""
-
-    async def close(self) -> None: ...
-
-
-class LLM(Protocol):
-    """Text in, text out, with tools.
-
-    ONE implementation covers OpenAI, Groq, DeepSeek, Mistral, xAI, OpenRouter,
-    Together, Cerebras, Ollama, LM Studio, llama.cpp and vLLM — all of them serve
-    /v1/chat/completions and differ only in base_url and key. This is the single
-    reason this folder is seven files instead of twenty."""
-
-    caps: dict
-
-    async def chat(self, messages: list[dict], tools: list[dict] | None = None,
-                   *, stream: bool = True) -> AsyncIterator[dict]:
-        """Yields {"text": str} and/or {"tool_calls": [FunctionCall, ...]}."""
-
-
-class STT(Protocol):
-    """Audio in, text out.
-
-    CPU is the default target. The project's stated requirement is that no GPU
-    is needed, and a provider that quietly needs one breaks that promise for
-    everybody who reads it. GPU stays an option in the panel, never an
-    assumption in the code."""
-
-    caps: dict
-
-    async def transcribe(self, pcm: bytes, sample_rate: int = 16000,
-                         language: str = "") -> str: ...
-
-
-class TTS(Protocol):
-    """Text in, 24 kHz mono PCM out — the rate `_play_audio` already opens the
-    speaker at, so nothing downstream has to resample.
-
-    Yields in chunks rather than returning a finished clip: the avatar's mouth
-    and the interrupt path both work on a stream, and waiting for a whole
-    sentence to synthesise before the first sample plays is the difference
-    between an assistant that answers and one that pauses."""
-
-    caps: dict
-
-    async def speak(self, text: str, voice: str = "") -> AsyncIterator[bytes]: ...
+# Re-exported above from `capabilities.providers` so provider implementations and
+# legacy callers share identical protocol objects without reversing layer deps.
 
 
 # ─────────────────────────────────────────────────────────────────────────────
