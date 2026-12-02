@@ -423,11 +423,20 @@ def _open_native(url: str, browser_name: Optional[str]) -> str:
             else:
                 exe = _find_exe_windows(_WIN_EXE_HINTS.get(name, name))
         if exe:
+            exe_str = str(exe)
+            if any(ch in exe_str for ch in ("&", "|", ";", "`", "\n", "\r")):
+                return f"Blocked unsafe browser executable path for {name}."
+            if ("\\" in exe_str or "/" in exe_str) and not Path(exe_str).is_file():
+                exe = None
+        if exe:
+            from core.guardrails import trusted_internal_subprocess
+
             try:
-                subprocess.Popen(
-                    [exe, url] if url else [exe],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
+                with trusted_internal_subprocess():
+                    subprocess.Popen(
+                        [exe, url] if url else [exe],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    )
                 return f"Opened in {name}: {url}" if url else f"Opened {name}."
             except Exception as e:
                 print(f"[Browser] Native launch failed for {name}: {e}")
@@ -1130,9 +1139,25 @@ class _BrowserSession:
         return "No active tab to close."
 
     async def screenshot(self, path: str = None) -> str:
+        if path is not None and str(path).strip():
+            from core.guardrails import resolve_safe_path
+
+            try:
+                resolved = resolve_safe_path(
+                    path,
+                    allow_config_dir=False,
+                    allow_plugin_dir=False,
+                    allow_policy_file=False,
+                )
+            except PermissionError as exc:
+                return f"Screenshot error: {exc}"
+            if resolved.suffix.lower() not in {".png", ".jpg", ".jpeg"}:
+                return "Screenshot error: path must use .png, .jpg, or .jpeg extension."
+            save_path = str(resolved)
+        else:
+            save_path = str(Path.home() / "Desktop" / "jarvis_screenshot.png")
         page = await self._get_page()
         try:
-            save_path = path or str(Path.home() / "Desktop" / "jarvis_screenshot.png")
             await page.screenshot(path=save_path, full_page=False)
             return f"Screenshot saved: {save_path}"
         except Exception as e:
@@ -1314,12 +1339,15 @@ def _control_windows_magnifier(enabled: bool) -> str:
         if enabled:
             if _magnifier_process is not None and _magnifier_process.poll() is None:
                 return "Windows Magnifier is already running."
-            _magnifier_process = subprocess.Popen(
-                ["magnify.exe"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            from core.guardrails import trusted_internal_subprocess
+
+            with trusted_internal_subprocess():
+                _magnifier_process = subprocess.Popen(
+                    ["magnify.exe"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
             return "Windows Magnifier activated."
 
         process, _magnifier_process = _magnifier_process, None

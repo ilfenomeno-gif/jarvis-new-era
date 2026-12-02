@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from core.cancel_signal import CancelSignal, CommandCancelled
+from core.guardrails import resolve_safe_path
 
 if TYPE_CHECKING:
     from core.coder_agent import ExecutionResult
@@ -102,15 +103,30 @@ def _resolve_save_path(output_path: str, language: str) -> Path:
     }
     if output_path:
         p = Path(output_path)
-        return p if p.is_absolute() else DESKTOP / p
-    ext = ext_map.get((language or "python").lower(), ".py")
-    return DESKTOP / f"jarvis_code{ext}"
+        candidate = p if p.is_absolute() else DESKTOP / p
+    else:
+        ext = ext_map.get((language or "python").lower(), ".py")
+        candidate = DESKTOP / f"jarvis_code{ext}"
+    return resolve_safe_path(
+        candidate,
+        allow_config_dir=False,
+        allow_plugin_dir=False,
+        allow_policy_file=False,
+    )
 
 
 def _read_file(file_path: str) -> tuple[str, str]:
     if not file_path:
         return "", "No file path provided."
-    p = Path(file_path)
+    try:
+        p = resolve_safe_path(
+            file_path,
+            allow_config_dir=False,
+            allow_plugin_dir=False,
+            allow_policy_file=False,
+        )
+    except PermissionError as e:
+        return "", f"Access denied: {e}"
     if not p.exists():
         return "", f"File not found: {file_path}"
     try:
@@ -121,9 +137,17 @@ def _read_file(file_path: str) -> tuple[str, str]:
 
 def _save_file(path: Path, content: str) -> str:
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-        return f"Saved to: {path}"
+        safe_path = resolve_safe_path(
+            path,
+            allow_config_dir=False,
+            allow_plugin_dir=False,
+            allow_policy_file=False,
+        )
+        safe_path.parent.mkdir(parents=True, exist_ok=True)
+        safe_path.write_text(content, encoding="utf-8")
+        return f"Saved to: {safe_path}"
+    except PermissionError as e:
+        return f"Access denied: {e}"
     except Exception as e:
         return f"Could not save: {e}"
 

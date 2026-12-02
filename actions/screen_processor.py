@@ -88,9 +88,12 @@ def _load_config() -> dict:
 
 def _save_config_key(key: str, value) -> None:
     try:
-        cfg = _load_config()
-        cfg[key] = value
-        _CONFIG_PATH.write_text(json.dumps(cfg, indent=4), encoding="utf-8")
+        from core.api_keys import _API_KEYS_LOCK, _atomic_write_json
+
+        with _API_KEYS_LOCK:
+            cfg = _load_config()
+            cfg[key] = value
+            _atomic_write_json(_CONFIG_PATH, cfg)
     except Exception as e:
         print(f"[Vision] ⚠️  Could not save config key '{key}': {e}")
 
@@ -110,9 +113,9 @@ def _get_api_key() -> str:
         key = config.get("gemini_api_key") or config.get("google_api_key") or ""
     if not key:
         raise RuntimeError(
-            "Chiave API Gemini mancante nel file .env: imposta GEMINI_API_KEY "
-            "o GOOGLE_API_KEY, oppure configura gemini_api_key in "
-            "config/api_keys.json."
+            "Chiave API Gemini mancante: imposta GEMINI_API_KEY/GOOGLE_API_KEY "
+            "oppure salva la chiave nel SecretStore DPAPI (config/secrets.json) "
+            "o in config/api_keys.json."
         )
     return key
 
@@ -360,6 +363,9 @@ def capture_screen_context(
     use_cache: bool = True,
 ) -> dict:
     """Capture screen/window with LANCZOS downscaling, frame cache, and structured context."""
+    if isinstance(max_width, bool) or int(max_width) < 1:
+        raise ValueError("max_width must be positive.")
+    max_width = int(max_width)
     rgb_bytes, (orig_w, orig_h), monitor, active_info = _grab_screen_shot(mode)
     frame_hash = hashlib.sha256(rgb_bytes).hexdigest()
     cache_key = (mode, int(max_width), bool(include_ocr))

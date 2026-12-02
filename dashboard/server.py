@@ -22,6 +22,7 @@ import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
+from typing import Annotated
 
 _DEPS_OK = False
 try:
@@ -899,7 +900,7 @@ class DashboardServer:
 
         if _UPLOAD_OK:
             @app.post("/api/upload")
-            async def upload_file(req: Request, file: UploadFile = FastAPIFile(...)):
+            async def upload_file(req: Request, file: Annotated[UploadFile, FastAPIFile(...)]):
                 if not _auth(req):
                     return JSONResponse({"error": "Unauthorized"}, status_code=401)
 

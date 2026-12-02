@@ -551,3 +551,195 @@ def test_tool_server_health_endpoint(tmp_path, monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_browser_control_screenshot_path_validation_and_subprocess_guards(monkeypatch, tmp_path):
+    import asyncio
+    import subprocess
+    from pathlib import Path
+    from actions import browser_control as bc
+    from core import guardrails
+
+    called_paths: list[str] = []
+
+    class FakePage:
+        def is_closed(self):
+            return False
+
+        async def screenshot(self, path: str, full_page: bool = False):
+            called_paths.append(path)
+
+    sess = bc._BrowserSession("chrome")
+    fake_page = FakePage()
+
+    async def _fake_get_page():
+        return fake_page
+
+    monkeypatch.setattr(sess, "_get_page", _fake_get_page)
+
+    bad_cfg = asyncio.run(sess.screenshot(str(Path(__file__).resolve().parents[1] / "config" / "api_keys.json")))
+    assert "error" in bad_cfg.lower() and called_paths == []
+
+    bad_ext = asyncio.run(sess.screenshot(str(tmp_path / "evil.exe")))
+    assert "extension" in bad_ext.lower() and called_paths == []
+
+    ok_target = tmp_path / "shot.png"
+    ok_res = asyncio.run(sess.screenshot(str(ok_target)))
+    assert "Screenshot saved:" in ok_res
+    assert called_paths == [str(ok_target.resolve())]
+
+    orig_run = subprocess.run
+    orig_popen = subprocess.Popen
+    guardrails.install_subprocess_guards()
+    launched: list[list[str]] = []
+    try:
+        class FakeProc:
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        def fake_popen(cmd, *a, **kw):
+            launched.append(list(cmd))
+            return FakeProc()
+
+        monkeypatch.setattr(subprocess, "_original_popen", fake_popen)
+        fake_chrome = tmp_path / "chrome.exe"
+        fake_chrome.write_text("", encoding="utf-8")
+        monkeypatch.setattr(bc, "_resolve_browser", lambda _name: {"exe": str(fake_chrome)})
+        out_open = bc._open_native("https://example.com", "chrome")
+        assert "Opened in chrome" in out_open
+
+        if bc._OS == "Windows":
+            bc._magnifier_process = None
+            assert "activated" in bc._control_windows_magnifier(True).lower()
+            bc._magnifier_process = None
+        assert any("chrome.exe" in c[0] for c in launched)
+    finally:
+        subprocess.run = orig_run
+        subprocess.Popen = orig_popen
+        if hasattr(subprocess, "_original_run"):
+            delattr(subprocess, "_original_run")
+        if hasattr(subprocess, "_original_popen"):
+            delattr(subprocess, "_original_popen")
+
+
+def test_connector_health_unreachable_streamable_http_and_mcp_retry_headers(tmp_path):
+    from core.audit_log import AuditLog
+    from core.connectors import ConnectorDescriptor, ConnectorRegistry
+    from core.mcp_transport import HttpMcpInvoker
+    from core.secret_store import SecretStore
+
+    class MemBackend:
+        def protect(self, d):
+            return d
+
+        def unprotect(self, d):
+            return d
+
+    store = SecretStore(tmp_path / "secrets.json", MemBackend())
+    reg = ConnectorRegistry(tmp_path / "conn.json", store, AuditLog(tmp_path / "audit.jsonl"))
+    reg.register(
+        ConnectorDescriptor(
+            id="remote-no-inv",
+            name="Remote No Invoker",
+            type="remote-mcp",
+            transport="streamable-http",
+            auth="none",
+            endpoint="https://example.com/mcp",
+        )
+    )
+    report = {item["id"]: item for item in reg.health_check()}
+    assert report["remote-no-inv"]["state"] == "unreachable"
+    assert report["remote-no-inv"]["last_error"] == "no transport attached"
+
+    seen_auth: list[str] = []
+    tokens = iter(["tok-1", "tok-2"])
+
+    class FakeResp:
+        def __init__(self, status_code: int, body: dict):
+            self.status_code = status_code
+            self._body = body
+            self.headers = {"Content-Type": "application/json"}
+            self.text = json.dumps(body)
+
+        def iter_lines(self, decode_unicode=True):
+            raw = json.dumps(self._body)
+            return iter([raw if decode_unicode else raw.encode("utf-8")])
+
+        def close(self):
+            pass
+
+    class FakeSession:
+        def __init__(self):
+            self.calls = 0
+
+        def post(self, _url, json=None, headers=None, timeout=None, stream=True):
+            self.calls += 1
+            seen_auth.append((headers or {}).get("Authorization", ""))
+            if self.calls == 1:
+                return FakeResp(503, {"error": "busy"})
+            return FakeResp(200, {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "pong"}]}})
+
+    inv = HttpMcpInvoker(
+        "https://example.com/mcp",
+        token_getter=lambda: next(tokens),
+        tool_map={"ping": "ping"},
+        session=FakeSession(),
+        sleep_fn=lambda _s: None,
+        max_retries=1,
+    )
+    inv._session_id = "sess-1"
+    inv._initialized = True
+    res = inv("ping", {})
+    assert res == "pong"
+    assert seen_auth == ["Bearer tok-1", "Bearer tok-2"]
+
+
+def test_screen_processor_atomic_config_and_max_width_validation(monkeypatch, tmp_path):
+    from actions import screen_processor as sp
+
+    cfg_path = tmp_path / "api_keys.json"
+    cfg_path.write_text('{"gemini_api_key": "keep-me"}', encoding="utf-8")
+    monkeypatch.setattr(sp, "_CONFIG_PATH", cfg_path)
+    sp._save_config_key("camera_index", 2)
+    saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert saved == {"gemini_api_key": "keep-me", "camera_index": 2}
+
+    with pytest.raises(ValueError, match="max_width"):
+        sp.capture_screen_context(max_width=0)
+    with pytest.raises(ValueError, match="max_width"):
+        sp.capture_screen_context(max_width=True)
+
+
+def test_web_search_research_price_and_compare_respect_timeouts(monkeypatch):
+    import time as _time
+    from actions import web_search as ws
+
+    def slow_gemini(_q: str) -> str:
+        _time.sleep(1.5)
+        return "too late"
+
+    monkeypatch.setattr(ws, "_gemini_search", slow_gemini)
+    monkeypatch.setattr(
+        ws,
+        "_ddg_search",
+        lambda q, max_results=6: [{"title": "DDG", "href": "https://example.com", "body": f"ok:{q}"}],
+    )
+
+    t0 = _time.monotonic()
+    res_research = ws.web_search({"query": "quantum", "mode": "research", "timeout": 0.1})
+    elapsed = _time.monotonic() - t0
+    assert elapsed < 0.9
+    assert "ok:quantum" in res_research
+
+    res_price = ws.web_search({"query": "laptop", "mode": "price", "timeout": 0.1})
+    assert "laptop" in res_price
+
+    res_cmp = ws.web_search({"items": ["A", "B"], "aspect": "speed", "mode": "compare", "timeout": 0.1})
+    assert "Comparison" in res_cmp and "A" in res_cmp and "B" in res_cmp
+

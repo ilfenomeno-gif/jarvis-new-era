@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Protocol
@@ -546,14 +547,17 @@ class BrowserAutomation:
     def __init__(self, backend: BrowserBackend | None = None) -> None:
         self.backend = backend or PlaywrightBrowser()
         self._executor: ThreadPoolExecutor | None = None
+        self._lock = threading.Lock()
 
     def _call(self, method, *args):
-        if self._executor is None:
-            self._executor = ThreadPoolExecutor(
-                max_workers=1,
-                thread_name_prefix="jarvis-browser",
-            )
-        return self._executor.submit(method, *args).result()
+        with self._lock:
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=1,
+                    thread_name_prefix="jarvis-browser",
+                )
+            executor = self._executor
+        return executor.submit(method, *args).result()
 
     def start(self) -> None:
         self._call(self.backend.start)
@@ -693,12 +697,19 @@ class BrowserAutomation:
         results = _bounded_page_text(results)
         return f"Search results from {engine} for {query}:\n{results}"
 
-    def close(self) -> None:
-        executor = self._executor
+    def close(self, timeout: float = 5.0) -> None:
+        with self._lock:
+            executor = self._executor
+            self._executor = None
         if executor is None:
             return
+        timed_out = False
         try:
-            self._call(self.backend.close)
+            future = executor.submit(self.backend.close)
+            future.result(timeout=max(0.1, float(timeout)))
+        except TimeoutError:
+            timed_out = True
+        except Exception:
+            pass
         finally:
-            executor.shutdown(wait=True, cancel_futures=True)
-            self._executor = None
+            executor.shutdown(wait=not timed_out, cancel_futures=True)

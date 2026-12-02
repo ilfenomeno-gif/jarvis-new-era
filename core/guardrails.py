@@ -47,7 +47,8 @@ _ALLOWED_USER_EXECUTABLES = {
 
 # Shells, admin utilities, and language runtimes are available only to trusted internal actions.
 _INTERNAL_EXECUTABLES = {
-    "chrome.exe", "magnify.exe", "cmd", "cmd.exe", "powershell", "powershell.exe",
+    "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe",
+    "magnify.exe", "cmd", "cmd.exe", "powershell", "powershell.exe",
     "python", "python.exe", "python3", "python3.exe", "pip", "pip.exe",
     "node", "node.exe", "npm", "npm.cmd", "code.cmd",
     "crontab", "osascript", "netsh", "systemctl", "launchctl",

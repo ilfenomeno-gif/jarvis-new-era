@@ -520,7 +520,7 @@ def _news(query: str) -> str:
     return f"No news found for: {query}"
 
 
-def _research(query: str) -> str:
+def _research(query: str, *, timeout_sec: float = 6.0) -> str:
     """
     Deep dive — asks Gemini for a comprehensive answer with context.
     Falls back to a wider DDG fetch.
@@ -529,41 +529,59 @@ def _research(query: str) -> str:
         f"Comprehensive, detailed explanation of: {query}. "
         "Include background context, key facts, current state, and important nuances."
     )
-    try:
-        return _gemini_search(research_query)
-    except Exception as e:
-        _log_gemini_failure("Gemini research", e)
-        results = _ddg_search(query, max_results=10)
-        return _format_ddg(query, results)
+    text = _run_bounded(
+        lambda: _gemini_search(research_query),
+        timeout=timeout_sec,
+        label="Gemini research",
+    )
+    if text:
+        return text
+    results = _run_bounded(
+        lambda: _ddg_search(query, max_results=10),
+        timeout=timeout_sec,
+        label="DDG research",
+    ) or []
+    return _format_ddg(query, results)
 
 
-def _price(query: str) -> str:
+def _price(query: str, *, timeout_sec: float = 6.0) -> str:
     """Product price lookup — searches for current market prices."""
     price_query = f"current price of {query} — how much does it cost today"
-    try:
-        return _gemini_search(price_query)
-    except Exception as e:
-        _log_gemini_failure("Gemini price", e)
-        results = _ddg_search(f"{query} price buy", max_results=6)
-        return _format_ddg(query, results)
+    text = _run_bounded(
+        lambda: _gemini_search(price_query),
+        timeout=timeout_sec,
+        label="Gemini price",
+    )
+    if text:
+        return text
+    results = _run_bounded(
+        lambda: _ddg_search(f"{query} price buy", max_results=6),
+        timeout=timeout_sec,
+        label="DDG price",
+    ) or []
+    return _format_ddg(query, results)
 
 
-def _compare(items: list[str], aspect: str) -> str:
+def _compare(items: list[str], aspect: str, *, timeout_sec: float = 6.0) -> str:
     query = (
         f"Compare {', '.join(items)} in terms of {aspect}. "
         "Give specific facts and data."
     )
-    try:
-        return _gemini_search(query)
-    except Exception as e:
-        _log_gemini_failure("Gemini compare", e)
+    text = _run_bounded(
+        lambda: _gemini_search(query),
+        timeout=timeout_sec,
+        label="Gemini compare",
+    )
+    if text:
+        return text
 
     all_results: dict[str, list] = {}
     for item in items:
-        try:
-            all_results[item] = _ddg_search(f"{item} {aspect}", max_results=3)
-        except Exception:
-            all_results[item] = []
+        all_results[item] = _run_bounded(
+            lambda it=item: _ddg_search(f"{it} {aspect}", max_results=3),
+            timeout=timeout_sec,
+            label=f"DDG compare {item}",
+        ) or []
 
     lines = [f"Comparison — {aspect.upper()}", "─" * 40]
     collected: list[dict] = []
@@ -594,6 +612,7 @@ def web_search(
     mode   = params.get("mode",  "search").lower().strip()
     items  = params.get("items", [])
     aspect = params.get("aspect", "general").strip() or "general"
+    timeout_sec = max(0.05, min(30.0, float(params.get("timeout", 6.0))))
 
     if not query and not items:
         return "Please provide a search query."
@@ -613,20 +632,20 @@ def web_search(
                     query,
                     mode=mode,
                     max_results=int(params.get("max_results", 6)),
-                    timeout_sec=float(params.get("timeout", 6.0)),
+                    timeout_sec=timeout_sec,
                 ),
                 ensure_ascii=False,
             )
         if mode == "compare" and items:
-            return _compare(items, aspect)
+            return _compare(items, aspect, timeout_sec=timeout_sec)
         if mode == "news":
             return _news(query)
         if mode == "research":
-            return _research(query)
+            return _research(query, timeout_sec=timeout_sec)
         if mode == "images":
             return _images(query)
         if mode == "price":
-            return _price(query)
+            return _price(query, timeout_sec=timeout_sec)
         return _search(query)
 
     except Exception as e:

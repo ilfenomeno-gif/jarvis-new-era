@@ -206,9 +206,9 @@ class HttpMcpInvoker:
             raise McpTransportError(
                 f"MCP circuit breaker open: {snap.get('last_error') or 'endpoint unavailable'}"
             )
-        headers = self._headers()
         last_exc: Exception | None = None
         for attempt in range(self._max_retries + 1):
+            headers = self._headers()
             try:
                 response = self._http.post(
                     self._endpoint, json=payload, headers=headers,

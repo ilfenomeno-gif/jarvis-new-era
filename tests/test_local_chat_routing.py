@@ -535,8 +535,8 @@ def test_local_unscoped_or_incomplete_type_requests_are_not_auto_confirmed():
         }]
         executed = []
 
-        async def execute_tool(call):
-            executed.append((call.name, call.args.copy()))
+        async def execute_tool(call, _executed=executed):
+            _executed.append((call.name, call.args.copy()))
             return SimpleNamespace(response={
                 "result": (
                     "Ask the user for explicit confirmation before typing."

@@ -721,12 +721,12 @@ class ConnectorRegistry:
                     except Exception as exc:
                         entry["state"] = "unreachable"
                         entry["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
-                elif inv is None and d.transport in {"api", "stdio"}:
-                    entry["state"] = "unreachable"
-                    entry["last_error"] = "no transport attached"
                 elif d.transport == "streamable-http" and not d.endpoint:
                     entry["state"] = "degraded"
                     entry["last_error"] = "missing endpoint"
+                elif inv is None and d.transport in {"api", "stdio", "streamable-http"}:
+                    entry["state"] = "unreachable"
+                    entry["last_error"] = "no transport attached"
             if entry["latency_ms"] == 0.0:
                 entry["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
             reports.append(entry)

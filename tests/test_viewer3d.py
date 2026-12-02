@@ -479,7 +479,7 @@ def _poll_state(app, win, until, timeout=40):
         if win._viewer3d_loaded:
             win._viewer3d.page().runJavaScript(
                 "JSON.stringify(window.jarvisViewer.getState())",
-                lambda v: box.__setitem__("s", v),
+                lambda v, _box=box: _box.__setitem__("s", v),
             )
             t = time.time() + 1
             while time.time() < t and "s" not in box:
@@ -565,7 +565,7 @@ def test_real_page_clips_pc_cad_during_mouse_rotation():
         assert _poll_state(app, win, lambda s: True)["spin"] is False
         for style in ("realistic", "blueprint", "hologram"):
             viewer_3d.viewer_3d({"mode": "set_material_style", "style": style}, player=jarvis)
-            state = _poll_state(app, win, lambda s: s["model"]["style"] == style)
+            state = _poll_state(app, win, lambda s, _style=style: s["model"]["style"] == _style)
             assert state["clipping"]["caps"] == 1
             assert state["model"]["shaderError"] == ""
 

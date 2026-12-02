@@ -449,8 +449,21 @@ def rename_file(path: str, name: str = "", new_name: str = "") -> str:
             return f"Not found: {target.name}"
         if not new_name:
             return "No new name provided."
+        if (
+            "\x00" in new_name
+            or "/" in new_name
+            or "\\" in new_name
+            or new_name in {".", ".."}
+            or Path(new_name).name != new_name
+        ):
+            return f"Access denied: invalid target name '{new_name}'"
 
         new_path = target.parent / new_name
+        if (
+            not _is_safe_path(new_path)
+            or new_path.resolve(strict=False).parent != target.resolve(strict=False).parent
+        ):
+            return f"Access denied: {new_path}"
         if new_path.exists():
             return f"A file named '{new_name}' already exists here."
 

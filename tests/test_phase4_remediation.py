@@ -960,3 +960,116 @@ def test_gemini_chat_plugin_unsandboxed_and_sandboxed_contract(monkeypatch):
                     )
 
 
+def test_crit04_zip_slip_rename_traversal_and_code_helper_paths(monkeypatch, tmp_path):
+    import zipfile
+    from actions import code_helper, file_controller, file_processor
+
+    # 1. Zip-Slip in file_processor(_process_archive extract)
+    evil_zip = tmp_path / "evil.zip"
+    with zipfile.ZipFile(evil_zip, "w") as zf:
+        zf.writestr("../escape.txt", "pwned")
+    dest = tmp_path / "out"
+    res = file_processor._process_archive(evil_zip, "extract", {"destination": str(dest)})
+    assert "Extract failed:" in res
+    assert not (tmp_path / "escape.txt").exists()
+
+    # Valid zip still extracts cleanly
+    good_zip = tmp_path / "good.zip"
+    with zipfile.ZipFile(good_zip, "w") as zf:
+        zf.writestr("sub/hello.txt", "ok")
+    res_ok = file_processor._process_archive(good_zip, "extract", {"destination": str(dest)})
+    assert res_ok.startswith("Extracted to:")
+    assert (dest / "sub" / "hello.txt").read_text(encoding="utf-8") == "ok"
+
+    # 2. rename_file blocks path traversal in new_name
+    sample = tmp_path / "a.txt"
+    sample.write_text("hi", encoding="utf-8")
+    monkeypatch.setattr(file_controller, "_is_safe_path", lambda _p: True)
+    deny = file_controller.rename_file(str(sample), new_name="../escaped.txt")
+    assert "Access denied" in deny
+    assert sample.exists()
+
+    # 3. code_helper blocks sensitive config/git files
+    cfg_secret = PROJECT_ROOT / "config" / "api_keys.json"
+    content, err = code_helper._read_file(str(cfg_secret))
+    assert content == "" and "Access denied" in err
+    save_err = code_helper._save_file(PROJECT_ROOT / "config" / "injected.py", "print(1)")
+    assert "Access denied" in save_err
+
+
+def test_crit05_corrupt_long_term_memory_not_overwritten(monkeypatch, tmp_path):
+    from memory import memory_manager as mm
+
+    mem_path = tmp_path / "long_term.json"
+    mem_path.write_text("{corrupt json!!!", encoding="utf-8")
+    monkeypatch.setattr(mm, "MEMORY_PATH", mem_path)
+
+    with pytest.raises(RuntimeError, match="Refusing to overwrite"):
+        mm.update_memory({"notes": {"k": "v"}})
+
+    # Original corrupt file is preserved and quarantined backup created
+    assert mem_path.read_text(encoding="utf-8") == "{corrupt json!!!"
+    backups = list(tmp_path.glob("long_term.json.corrupt.*.bak"))
+    assert len(backups) >= 1
+
+
+def test_crit06_browser_automation_close_times_out_without_deadlock():
+    from core.browser_automation import BrowserAutomation
+
+    class HangingBackend:
+        def start(self):
+            pass
+
+        def get_title(self):
+            return "ok"
+
+        def close(self):
+            time.sleep(4.0)
+
+    ba = BrowserAutomation(backend=HangingBackend())
+    assert ba.get_title() == "ok"
+    t0 = time.monotonic()
+    ba.close(timeout=0.2)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.2
+    assert ba._executor is None
+
+
+def test_sec004_headless_server_port_and_optional_auth(tmp_path):
+    from fastapi.testclient import TestClient
+    from server.app import DEFAULT_PORT, create_app
+
+    assert DEFAULT_PORT != 8765
+    app = create_app(
+        database_path=tmp_path / "srv.sqlite3",
+        start_background=False,
+        api_token="top-secret-token",
+    )
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+        assert client.get("/status").status_code == 401
+        assert client.post("/task", json={"task": "hello"}).status_code == 401
+        assert client.get("/status", headers={"X-JARVIS-SERVER-TOKEN": "top-secret-token"}).status_code == 200
+        created = client.post(
+            "/task",
+            json={"task": "hello"},
+            headers={"Authorization": "Bearer top-secret-token"},
+        )
+        assert created.status_code == 202
+
+
+def test_dashboard_upload_route_builds_with_annotated_file(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from dashboard import server as srv_mod
+
+    monkeypatch.setattr(srv_mod, "_derive_key", lambda k: k.encode("utf-8").ljust(32, b"0")[:32])
+    srv = srv_mod.DashboardServer()
+    srv._uploads_dir = tmp_path
+    app = srv._build_app()
+    assert app is not None
+    with TestClient(app) as client:
+        res = client.post("/api/upload", files={"file": ("hello.txt", b"world", "text/plain")})
+        assert res.status_code == 401
+
+
+

@@ -109,9 +109,22 @@ def _empty_memory() -> dict:
         "notes":         {},
     }
 
-def load_memory() -> dict:
+def _quarantine_corrupt_memory(path: Path) -> Path | None:
+    """Create a best-effort backup of an unreadable/corrupt long_term.json."""
+    if not path.exists():
+        return None
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    backup = path.with_name(f"{path.name}.corrupt.{stamp}.bak")
+    try:
+        backup.write_bytes(path.read_bytes())
+        return backup
+    except OSError:
+        return None
+
+
+def _load_memory_checked() -> tuple[dict, bool]:
     if not MEMORY_PATH.exists():
-        return _empty_memory()
+        return _empty_memory(), True
     with _lock:
         try:
             data = json.loads(MEMORY_PATH.read_text(encoding="utf-8"))
@@ -120,11 +133,19 @@ def load_memory() -> dict:
                 for key in base:
                     if key not in data:
                         data[key] = {}
-                return data
-            return _empty_memory()
+                return data, True
+            _quarantine_corrupt_memory(MEMORY_PATH)
+            print("[Memory] ⚠️ Load error: root JSON is not an object")
+            return _empty_memory(), False
         except Exception as e:
+            _quarantine_corrupt_memory(MEMORY_PATH)
             print(f"[Memory] ⚠️ Load error: {e}")
-            return _empty_memory()
+            return _empty_memory(), False
+
+
+def load_memory() -> dict:
+    data, _ = _load_memory_checked()
+    return data
 
 def _all_entries(memory: dict) -> list[tuple]:
     entries = []
@@ -235,9 +256,13 @@ def _recursive_update(target: dict, updates: dict) -> bool:
 
 def update_memory(memory_update: dict) -> dict:
     with _lock:
+        memory, healthy = _load_memory_checked()
+        if not healthy:
+            raise RuntimeError(
+                "Refusing to overwrite unreadable/corrupt long_term.json; backup quarantined."
+            )
         if not isinstance(memory_update, dict) or not memory_update:
-            return load_memory()
-        memory = load_memory()
+            return memory
         if _recursive_update(memory, memory_update):
             save_memory(memory)
             print(f"[Memory] 💾 Saved: {list(memory_update.keys())}")

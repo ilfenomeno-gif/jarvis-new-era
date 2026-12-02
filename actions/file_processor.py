@@ -728,6 +728,102 @@ def _process_video(path: Path, action: str, params: dict, speak=None) -> str:
 
     return f"Unknown video action: '{action}'. Try: info, trim, extract_audio, extract_frame, compress, transcribe, convert"
 
+def _safe_archive_member_target(dest_resolved: Path, raw_name: str) -> Path:
+    import ntpath
+    from pathlib import PurePosixPath
+
+    if not raw_name or "\x00" in raw_name:
+        raise ValueError(f"Unsafe archive entry name: {raw_name!r}")
+    normalized = raw_name.replace("\\", "/")
+    if normalized.startswith("/") or ntpath.splitdrive(raw_name)[0]:
+        raise ValueError(f"Absolute archive entry rejected: {raw_name!r}")
+    parts = [p for p in PurePosixPath(normalized).parts if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        raise ValueError(f"Path traversal archive entry rejected: {raw_name!r}")
+    target = dest_resolved.joinpath(*parts).resolve(strict=False)
+    if target != dest_resolved and not target.is_relative_to(dest_resolved):
+        raise ValueError(f"Archive entry escapes destination: {raw_name!r}")
+    return target
+
+
+def _safe_extract_archive(
+    archive_path: Path,
+    dest: Path,
+    *,
+    max_files: int = 10_000,
+    max_total_bytes: int = 500 * 1024 * 1024,
+) -> Path:
+    import stat
+    import tarfile
+    import zipfile
+
+    dest_resolved = resolve_safe_path(
+        dest,
+        allow_config_dir=False,
+        allow_plugin_dir=False,
+        allow_policy_file=False,
+    )
+    dest_resolved.mkdir(parents=True, exist_ok=True)
+    ext = archive_path.suffix.lower()
+    total_bytes = 0
+    file_count = 0
+
+    if ext == ".zip":
+        with zipfile.ZipFile(archive_path) as zf:
+            for info in zf.infolist():
+                file_count += 1
+                if file_count > max_files:
+                    raise ValueError("Archive exceeds maximum entry count")
+                if stat.S_ISLNK(info.external_attr >> 16):
+                    raise ValueError(f"Symlink entry rejected: {info.filename!r}")
+                target = _safe_archive_member_target(dest_resolved, info.filename)
+                if info.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, open(target, "wb") as out:
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > max_total_bytes:
+                            raise ValueError("Archive exceeds maximum extracted byte limit")
+                        out.write(chunk)
+        return dest_resolved
+
+    if ext in (".tar", ".gz", ".tgz", ".bz2", ".xz"):
+        with tarfile.open(archive_path) as tf:
+            for member in tf.getmembers():
+                file_count += 1
+                if file_count > max_files:
+                    raise ValueError("Archive exceeds maximum entry count")
+                if member.issym() or member.islnk() or member.isdev():
+                    raise ValueError(f"Link or special entry rejected: {member.name!r}")
+                if not (member.isdir() or member.isreg()):
+                    raise ValueError(f"Unsupported tar entry type: {member.name!r}")
+                target = _safe_archive_member_target(dest_resolved, member.name)
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src = tf.extractfile(member)
+                if src is None:
+                    continue
+                with src, open(target, "wb") as out:
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > max_total_bytes:
+                            raise ValueError("Archive exceeds maximum extracted byte limit")
+                        out.write(chunk)
+        return dest_resolved
+
+    raise ValueError(f"Unsupported archive format: {ext}")
+
+
 def _process_archive(path: Path, action: str, params: dict, speak=None) -> str:
     action = action or "list"
 
@@ -750,11 +846,10 @@ def _process_archive(path: Path, action: str, params: dict, speak=None) -> str:
             return f"List failed: {e}"
 
     if action == "extract":
-        dest = Path(params.get("destination", str(path.parent / path.stem)))
-        dest.mkdir(parents=True, exist_ok=True)
+        raw_dest = params.get("destination", str(path.parent / path.stem))
         try:
-            shutil.unpack_archive(path, dest)
-            return f"Extracted to: {dest}"
+            extracted_dir = _safe_extract_archive(path, Path(raw_dest))
+            return f"Extracted to: {extracted_dir}"
         except Exception as e:
             return f"Extract failed: {e}"
 
