@@ -117,8 +117,10 @@ def _create_event(service, params: dict) -> str:
 
     try:
         start_dt = datetime.fromisoformat(start)
-    except ValueError:
-        raise ValueError(f"formato data/ora non valido per 'start': {start!r}. Usare ISO 8601.")
+    except ValueError as exc:
+        raise ValueError(
+            f"formato data/ora non valido per 'start': {start!r}. Usare ISO 8601."
+        ) from exc
 
     end = str(params.get("end", "")).strip()
     end_dt = datetime.fromisoformat(end) if end else start_dt + timedelta(hours=1)

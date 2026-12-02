@@ -7,14 +7,14 @@ on:
       - "sidecars/**"
       - "core/sidecar_runtime.py"
       - "tests/test_sidecar_smoke.py"
-      - "pytest.ini"
+      - "pyproject.toml"
   push:
     paths:
       - ".github/workflows/build-sidecars.yml"
       - "sidecars/**"
       - "core/sidecar_runtime.py"
       - "tests/test_sidecar_smoke.py"
-      - "pytest.ini"
+      - "pyproject.toml"
   workflow_dispatch:
 
 permissions:

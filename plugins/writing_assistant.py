@@ -205,7 +205,7 @@ def _call_deepseek_with_retry(client, messages, max_retries=3):
             return response.choices[0].message.content
         except openai.RateLimitError as e:
             if "insufficient_quota" in str(e).lower() or "quota" in str(e).lower():
-                raise RuntimeError("Quota API DeepSeek esaurita o credito insufficiente.")
+                raise RuntimeError("Quota API DeepSeek esaurita o credito insufficiente.") from e
             if attempt == max_retries - 1:
                 raise e
             time.sleep(delay + random.uniform(0, 1))

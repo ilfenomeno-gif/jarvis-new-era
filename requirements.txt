@@ -45,3 +45,6 @@ public-apis-mcp==0.1.0
 openai
 python-docx
 pdfplumber
+pydantic
+python-dotenv
+openpyxl

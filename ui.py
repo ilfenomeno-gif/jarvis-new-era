@@ -288,6 +288,11 @@ class HudCanvas(QWidget):
         self._projection_status = str(status or "WAITING FOR 3D MODEL")[:36].upper()
         self.update()
 
+    def glance(self, dx: float = 0.0, dy: float = 0.0, hold: float = 1.1) -> None:
+        avatar = getattr(self, "_holo_avatar", None)
+        if avatar is not None:
+            avatar.glance(dx, dy, hold)
+
     def _load_face(self, path: str):
         try:
             from PIL import Image, ImageDraw
@@ -1117,6 +1122,7 @@ class MainWindow(QMainWindow):
     _phone_connected_sig = pyqtSignal()
     _muted_sig = pyqtSignal(bool)
     _quit_sig = pyqtSignal()
+    _glance_sig = pyqtSignal(float, float, float)
 
     def __init__(self, face_path: str):
         super().__init__()
@@ -1552,6 +1558,7 @@ class MainWindow(QMainWindow):
         self._phone_connected_sig.connect(self.notify_phone_connected)
         self._muted_sig.connect(self._set_muted_from_signal)
         self._quit_sig.connect(self.close)
+        self._glance_sig.connect(self.hud.glance)
         self._browser_key_sig.connect(self._press_key_in_webview)
         self._browser_click_sig.connect(self._click_link_in_webview)
         self._browser_read_page_sig.connect(self._read_page_aloud)
@@ -5053,6 +5060,10 @@ class JarvisUI:
 
     def start_speaking(self):
         self.set_state("SPEAKING")
+
+    def glance(self, dx: float = 0.0, dy: float = 0.0, hold: float = 1.1) -> None:
+        """Thread-safe: cue a brief holographic avatar glance."""
+        self._win._glance_sig.emit(float(dx), float(dy), float(hold))
 
     def stop_speaking(self):
         if not self.muted:

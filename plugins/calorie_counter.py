@@ -60,8 +60,10 @@ def _num(value, name: str) -> float | None:
         return None
     try:
         return float(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"'{name}' deve essere un numero, ricevuto: {value!r}")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"'{name}' deve essere un numero, ricevuto: {value!r}"
+        ) from exc
 
 
 def _totals(entries: list[dict]) -> dict:

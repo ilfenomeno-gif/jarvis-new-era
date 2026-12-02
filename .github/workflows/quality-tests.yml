@@ -33,11 +33,11 @@ jobs:
       - name: Dependency vulnerability audit (pip-audit)
         run: python -m pip_audit -r requirements.txt
       - name: Static security and correctness gate (ruff critical rules)
-        run: python -m ruff check --select F821,B023,RUF006,S108,S602 --exclude ".venv,node_modules,jarvis-hud-react,third_party,gods-eye-view-main,tests,docs" .
+        run: python -m ruff check --select F821,B023,B008,B904,SIM115,RUF006,S108,S602 --exclude ".venv,node_modules,jarvis-hud-react,third_party,gods-eye-view-main,my-prompt-library,docs" .
       - name: Run Phase 4 security and stability regression suite
         run: python -m pytest -q -rs tests/test_phase4_remediation.py
       - name: Run fast non-live suite
-        run: python -m pytest -q -rs -m "not live" --ignore=tests/test_viewer3d.py
+        run: python -m pytest -q -rs -m "not live and not benchmark and not requires_sidecar_binary" --timeout=30
       - name: Frontend dependency audit (high/critical)
         working-directory: gods-eye-view-main/_gev-clone
         run: npm audit --audit-level=high

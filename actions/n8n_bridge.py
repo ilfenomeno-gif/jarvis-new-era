@@ -60,7 +60,7 @@ def _load_config() -> dict:
     try:
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise N8nBridgeError(f"invalid config file: {exc}")
+        raise N8nBridgeError(f"invalid config file: {exc}") from exc
     if not isinstance(data, dict):
         raise N8nBridgeError("config must be a JSON object")
     return data

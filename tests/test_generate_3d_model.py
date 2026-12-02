@@ -46,7 +46,7 @@ def test_generate_failure_modes(tmp_path):
     with pytest.raises(RuntimeError, match="timed out"):
         model_gen.generate_model("x", "k", tmp_path, fake_factory(hang=True))
     with pytest.raises(RuntimeError, match="not a valid"):
-        model_gen.generate_model("x", "k", tmp_path, fake_factory(writer=lambda p: open(p, "wb").write(b"nope")))
+        model_gen.generate_model("x", "k", tmp_path, fake_factory(writer=lambda p: p.write_bytes(b"nope")))
     assert list(tmp_path.iterdir()) == []
 
 

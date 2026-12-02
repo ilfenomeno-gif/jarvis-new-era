@@ -9,6 +9,8 @@ import argparse
 import json
 import os
 import re
+import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -306,20 +308,104 @@ class Diagnostics:
         )
 
 
-def main() -> int:
+def check_sqlite_health(root: Path = ROOT) -> str:
+    """Read-only SQLite integrity check across existing memory databases."""
+    memory_dir = root / "memory"
+    if not memory_dir.exists():
+        raise SkipDiagnostic("Cartella memory non presente.")
+    databases = sorted(memory_dir.glob("*.sqlite3"))
+    if not databases:
+        raise SkipDiagnostic("Nessun database SQLite trovato.")
+    checked: list[str] = []
+    for db in databases:
+        conn = sqlite3.connect(f"file:{db.resolve().as_posix()}?mode=ro", uri=True)
+        try:
+            row = conn.execute("PRAGMA quick_check").fetchone()
+            status = row[0] if row else "unknown"
+            if status != "ok":
+                raise DiagnosticFailure(f"{db.name}: PRAGMA quick_check={status}")
+            checked.append(f"{db.name}:ok")
+        finally:
+            conn.close()
+    return ", ".join(checked)
+
+
+def check_local_ports(ports: tuple[int, ...] = (8000, 8765, 8768, 4173)) -> str:
+    """Inspect whether known local Jarvis TCP ports are listening (non-mutating)."""
+    states: list[str] = []
+    for port in ports:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.15)
+            in_use = sock.connect_ex(("127.0.0.1", port)) == 0
+        states.append(f"{port}:{'listening' if in_use else 'free'}")
+    return ", ".join(states)
+
+
+def check_ollama_local(base_url: str | None = None, timeout: float = 1.5) -> str:
+    """Probe local Ollama HTTP server tags endpoint read-only."""
+    url = (base_url or os.environ.get("JARVIS_OLLAMA_URL") or "http://127.0.0.1:11434").rstrip("/")
+    try:
+        resp = requests.get(f"{url}/api/tags", timeout=timeout)
+    except requests.RequestException as exc:
+        raise SkipDiagnostic(f"Ollama locale non raggiungibile su {url}: {type(exc).__name__}") from exc
+    if resp.status_code != 200:
+        raise DiagnosticFailure(f"Ollama {url} ha risposto HTTP {resp.status_code}")
+    data = resp.json() if resp.content else {}
+    models = data.get("models") if isinstance(data, dict) else None
+    count = len(models) if isinstance(models, list) else 0
+    return f"Ollama raggiungibile ({count} modelli)"
+
+
+def check_secret_store(root: Path = ROOT) -> str:
+    """Verify SecretStore vault readability without exposing any secret values."""
+    vault = root / "config" / "secrets.json"
+    if not vault.exists():
+        raise SkipDiagnostic("Vault SecretStore non ancora inizializzato.")
+    store = SecretStore(vault)
+    key_names = store.keys()
+    return f"SecretStore leggibile ({len(key_names)} chiavi indicizzate)"
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--skip-vision", action="store_true",
         help="Non acquisire né inviare la schermata a Gemini.",
     )
+    parser.add_argument(
+        "--non-destructive", action="store_true",
+        help="Esegue solo controlli locali read-only (SQLite, porte, Ollama, SecretStore).",
+    )
     parser.add_argument("--vision-worker", action="store_true", help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.vision_worker:
         from actions.capture_and_analyze_screen import capture_and_analyze_screen
 
         result = capture_and_analyze_screen({"question": "Descrivi brevemente la schermata."})
         print("DIAGNOSTIC_VISION_RESULT=" + json.dumps(result, ensure_ascii=True), flush=True)
         return 0
+    if args.non_destructive:
+        checks = (
+            ("SQLite Health", lambda: check_sqlite_health(ROOT)),
+            ("Porte Locali", check_local_ports),
+            ("Ollama Locale", check_ollama_local),
+            ("SecretStore", lambda: check_secret_store(ROOT)),
+        )
+        has_failure = False
+        for name, check in checks:
+            start = time.perf_counter()
+            try:
+                detail = check()
+                status = "OK"
+            except SkipDiagnostic as exc:
+                status, detail = "SKIP", str(exc)
+            except Exception as exc:
+                status, detail = "FAIL", f"{type(exc).__name__}: {exc}"
+                has_failure = True
+            elapsed = (time.perf_counter() - start) * 1000
+            detail = re.sub(r"[\r\n]+", " ", detail)
+            print(f"[{status}] {name} - {elapsed:.1f} ms - {detail}", flush=True)
+        return 1 if has_failure else 0
     diagnostics = Diagnostics()
     checks = (
         ("Google Gmail", diagnostics.gmail),

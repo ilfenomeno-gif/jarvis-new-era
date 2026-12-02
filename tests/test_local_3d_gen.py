@@ -3,6 +3,7 @@ import json
 import subprocess
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -252,7 +253,7 @@ def test_generate_errors_and_cleanup(tmp_path):
     with pytest.raises(RuntimeError, match="timed out"):
         gen.generate_local("x", tmp_path, make_runner(raises=subprocess.TimeoutExpired("c", 1)))
     with pytest.raises(RuntimeError, match="not a valid"):
-        gen.generate_local("x", tmp_path, make_runner(writer=lambda p: open(p, "wb").write(b"nope")))
+        gen.generate_local("x", tmp_path, make_runner(writer=lambda p: Path(p).write_bytes(b"nope")))
     with pytest.raises(RuntimeError, match="not installed"):
         gen.generate_local("x", tmp_path, make_runner(probe={"torch": False}))
     assert list(tmp_path.iterdir()) == []

@@ -420,12 +420,28 @@ class HudBridge:
         Se hai il vero inizio/fine dell'audio usa set_speaking() e passa speak=False."""
         self.push_chat(role, text)
         if speak:
+            self.push_visemes(text)
             self.set_speaking(True)
             if self._speak_timer:
                 self._speak_timer.cancel()
             self._speak_timer = threading.Timer(max(1.2, len(text) / 14), self.set_speaking, args=(False,))
             self._speak_timer.daemon = True
             self._speak_timer.start()
+
+    def push_visemes(self, text: str) -> list[dict[str, object]]:
+        """Derive mouth viseme frames from text and publish them to the HUD."""
+        from core.viseme import text_to_visemes
+
+        cleaned = str(text or "").strip()
+        if not cleaned:
+            return []
+        frames = [
+            {"viseme": viseme, "duration": float(duration)}
+            for viseme, duration in text_to_visemes(cleaned)
+        ]
+        if frames:
+            self._broadcast({"type": "visemes", "frames": frames})
+        return frames
 
     def set_speaking(self, on: bool, level: float | None = None) -> None:
         """level 0..1 (opzionale): ampiezza audio reale per pilotare la separazione."""
