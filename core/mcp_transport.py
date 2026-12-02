@@ -246,7 +246,11 @@ class HttpMcpInvoker:
                     self._breaker.record_failure(message)
                     raise McpTransportError(message)
                 self._session_id = response.headers.get("Mcp-Session-Id", self._session_id)
-                result = self._decode(response) if expect_reply else {}
+                try:
+                    result = self._decode(response) if expect_reply else {}
+                except Exception as exc:
+                    self._breaker.record_failure(str(exc)[:300])
+                    raise
                 self._breaker.record_success()
                 return result
             finally:
@@ -286,7 +290,9 @@ class HttpMcpInvoker:
         self._next_id += 1
         reply = self._post({"jsonrpc": "2.0", "id": self._next_id, "method": method, "params": params})
         if "error" in reply:
-            raise McpTransportError(str(reply["error"].get("message", reply["error"])))
+            err = reply["error"]
+            detail = err.get("message", err) if isinstance(err, dict) else err
+            raise McpTransportError(str(detail))
         return reply.get("result", {})
 
     def _ensure_session(self) -> None:

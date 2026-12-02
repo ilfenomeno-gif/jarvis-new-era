@@ -1099,6 +1099,9 @@ class MainWindow(QMainWindow):
     _restore_layout_sig = pyqtSignal()
     _viewer_show_sig = pyqtSignal(bool)
     _viewer_call_sig = pyqtSignal(str, str)
+    _phone_connected_sig = pyqtSignal()
+    _muted_sig = pyqtSignal(bool)
+    _quit_sig = pyqtSignal()
 
     def __init__(self, face_path: str):
         super().__init__()
@@ -1531,6 +1534,9 @@ class MainWindow(QMainWindow):
         self._restore_layout_sig.connect(self.restore_layout)
         self._viewer_show_sig.connect(self.show_viewer3d)
         self._viewer_call_sig.connect(self.viewer3d_call)
+        self._phone_connected_sig.connect(self.notify_phone_connected)
+        self._muted_sig.connect(self._set_muted_from_signal)
+        self._quit_sig.connect(self.close)
         self._browser_key_sig.connect(self._press_key_in_webview)
         self._browser_click_sig.connect(self._click_link_in_webview)
         self._browser_read_page_sig.connect(self._read_page_aloud)
@@ -1556,6 +1562,10 @@ class MainWindow(QMainWindow):
         self._cam_frame_sig.connect(self._on_cam_frame)
         self._clipboard_sig.connect(self._show_clipboard_panel)
         self._cam_stop = threading.Event()
+        self._cam_lock = threading.Lock()
+        self._cam_thread: threading.Thread | None = None
+        self._ready_evt = threading.Event()
+        self._closing = False
 
         # Camera preview overlay (child of central widget, positioned in resizeEvent)
         self._cam_preview = _CameraPreview(self.centralWidget())
@@ -1567,6 +1577,8 @@ class MainWindow(QMainWindow):
 
         self._overlay: SetupOverlay | None = None
         self._ready = self._check_config()
+        if self._ready:
+            self._ready_evt.set()
         if not self._ready:
             self._show_setup()
 
@@ -1948,10 +1960,15 @@ class MainWindow(QMainWindow):
                 )
 
     def start_camera_stream(self) -> None:
-        self._cam_stop.clear()
-        self._cam_stream_sig.emit(True)
-        t = threading.Thread(target=self._cam_loop, daemon=True, name="cam-stream")
-        t.start()
+        with self._cam_lock:
+            existing = getattr(self, "_cam_thread", None)
+            if existing is not None and existing.is_alive():
+                return
+            self._cam_stop.clear()
+            self._cam_stream_sig.emit(True)
+            t = threading.Thread(target=self._cam_loop, daemon=True, name="cam-stream")
+            self._cam_thread = t
+            t.start()
 
     def _cam_loop(self) -> None:
         try:
@@ -2524,6 +2541,12 @@ class MainWindow(QMainWindow):
         self._browser_return_widget = None
 
     def closeEvent(self, event) -> None:
+        self._closing = True
+        self._ready_evt.set()
+        self.stop_camera_stream()
+        cam_thread = getattr(self, "_cam_thread", None)
+        if cam_thread is not None and cam_thread.is_alive() and threading.current_thread() is not cam_thread:
+            cam_thread.join(timeout=1.0)
         if self._focus_mode:
             self.set_focus_mode(False)
         self._layout_timer.stop()
@@ -4341,6 +4364,10 @@ class MainWindow(QMainWindow):
             self._apply_state("LISTENING")
             self._log.append_log("SYS: Microphone active.")
 
+    def _set_muted_from_signal(self, muted: bool) -> None:
+        if bool(muted) != self._muted:
+            self._toggle_mute()
+
     def _style_mute_btn(self):
         # INPUT dock removed: the mute button no longer exists; the HUD shows
         # the microphone state. Keep the method so callers don't break.
@@ -4455,6 +4482,7 @@ class MainWindow(QMainWindow):
         except SecretBackendError:
             self._warn_plaintext_key()
         self._ready = True
+        self._ready_evt.set()
         if self._overlay:
             self._overlay.hide()
             self._overlay = None
@@ -4551,8 +4579,11 @@ class JarvisUI:
 
     @muted.setter
     def muted(self, v: bool):
-        if v != self._win._muted:
-            self._win._toggle_mute()
+        self._win._muted_sig.emit(bool(v))
+
+    def quit(self) -> None:
+        """Thread-safe: request window close on the Qt thread."""
+        self._win._quit_sig.emit()
 
     @property
     def current_file(self) -> str | None:
@@ -4719,7 +4750,7 @@ class JarvisUI:
             pass
 
     def notify_phone_connected(self) -> None:
-        self._win.notify_phone_connected()
+        self._win._phone_connected_sig.emit()
 
     def set_state(self, state: str):
         self._win._state_sig.emit(state)
@@ -4923,7 +4954,12 @@ class JarvisUI:
             callback(message)
 
     def wait_for_api_key(self):
-        while not self._win._ready:
+        ready_evt = getattr(self._win, "_ready_evt", None)
+        if ready_evt is not None:
+            while not self._win._ready and not getattr(self._win, "_closing", False):
+                ready_evt.wait(timeout=0.5)
+            return
+        while not self._win._ready and not getattr(self._win, "_closing", False):
             time.sleep(0.1)
 
     def hide_content(self, prefix: str = "IMAGES"):

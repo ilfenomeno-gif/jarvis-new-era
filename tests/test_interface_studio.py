@@ -146,11 +146,6 @@ def test_studio_rejects_invalid_or_oversized_html_preview():
     assert player.commands == []
 
 
-@pytest.mark.pre_existing(reason="HUD HTML non contiene gli handler studio_* attesi dal contratto")
-@pytest.mark.xfail(
-    reason="HUD HTML non contiene gli handler studio_* attesi dal contratto",
-    strict=False,
-)
 def test_studio_tool_contract_and_hud_command_handlers():
     from pathlib import Path
 

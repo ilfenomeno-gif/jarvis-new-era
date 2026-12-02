@@ -119,6 +119,9 @@ def get_runtime() -> Runtime:
 
 
 def shutdown_runtime() -> None:
+    from core.memory_store import close_all_memory_stores
+
     if _runtime is not None:
         _runtime.watchdog.stop()
         _runtime.public_apis.stop()
+    close_all_memory_stores()

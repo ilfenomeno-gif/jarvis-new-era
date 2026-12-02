@@ -3906,9 +3906,12 @@ class JarvisLive:
                 self._session_log.append(f"User: {text}")
                 self._session_log.append(f"{self._asst_name}: {assistant_text}")
                 self.ui.write_log(f"{self._asst_name}: {assistant_text}")
+                tail = self._local_messages[1:][-40:]
+                while tail and isinstance(tail[0], dict) and tail[0].get("role") == "tool":
+                    tail = tail[1:]
                 self._local_messages = [
                     self._local_messages[0],
-                    *self._local_messages[1:][-40:],
+                    *tail,
                 ]
             finally:
                 if not self.ui.muted:

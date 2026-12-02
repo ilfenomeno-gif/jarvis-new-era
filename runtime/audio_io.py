@@ -402,15 +402,24 @@ async def _handle_turn_complete(
         live._pending_vision = None
         b64 = _b64.b64encode(img_b).decode("ascii")
         print(f"[Vision] 📤 {len(img_b):,} bytes (angle={angle}) → main session")
-        sent = await main.JarvisLive._send_live(
-            live,
-            "send_client_content",
-            session=session,
-            task_id=response_task_id,
-            turns={"parts": [{"inline_data": {"mime_type": mime_t, "data": b64}}, {"text": question}]},
-            turn_complete=True,
-        )
+        try:
+            sent = await main.JarvisLive._send_live(
+                live,
+                "send_client_content",
+                session=session,
+                task_id=response_task_id,
+                turns={"parts": [{"inline_data": {"mime_type": mime_t, "data": b64}}, {"text": question}]},
+                turn_complete=True,
+            )
+        except BaseException:
+            live._vision_cam_active = False
+            live._vision_close_pending = False
+            live._vision_busy = False
+            raise
         if not sent:
+            live._vision_cam_active = False
+            live._vision_close_pending = False
+            live._vision_busy = False
             return False, False
         if live._vision_cam_active:
             live._vision_cam_active = False

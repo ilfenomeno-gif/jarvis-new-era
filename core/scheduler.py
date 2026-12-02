@@ -165,7 +165,7 @@ class Scheduler:
             while not self._stop.is_set():
                 try:
                     self.run_due()
-                except (OSError, ValueError):
+                except Exception:
                     import logging
                     logging.getLogger(__name__).exception("Errore scheduler")
                 self._wake.wait(1)

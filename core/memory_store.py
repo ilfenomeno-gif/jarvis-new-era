@@ -14,9 +14,34 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from core.guardrails import redact_sensitive
 from core.internal_workflow import default_database_path
 
 MEMORY_SCOPES = frozenset({"session", "project", "long_term"})
+_LIVE_STORES_LOCK = threading.Lock()
+_LIVE_STORES: weakref.WeakSet[MemoryStore] = weakref.WeakSet()
+
+
+def _sanitize_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact_sensitive(value)
+    if isinstance(value, list):
+        return [_sanitize_value(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            (_sanitize_value(k) if isinstance(k, str) else k): _sanitize_value(v)
+            for k, v in value.items()
+        }
+    return value
+
+
+def close_all_memory_stores() -> None:
+    """Close every live MemoryStore tracked in the current process."""
+    with _LIVE_STORES_LOCK:
+        stores = tuple(_LIVE_STORES)
+    for store in stores:
+        with suppress(Exception):
+            store.close()
 
 
 class _PooledConnection:
@@ -62,6 +87,8 @@ class MemoryStore:
             threading.Thread, _PooledConnection
         ] = weakref.WeakKeyDictionary()
         self._initialize()
+        with _LIVE_STORES_LOCK:
+            _LIVE_STORES.add(self)
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(
@@ -163,7 +190,8 @@ class MemoryStore:
     def remember(self, scope: str, key: str, value: Any) -> Any:
         scope = self._validate_scope(scope)
         key = self._validate_key(key)
-        encoded = _json_value(value)
+        sanitized = _sanitize_value(value)
+        encoded = _json_value(sanitized)
         if len(encoded.encode("utf-8")) > 1_000_000:
             raise ValueError("Memory values must not exceed 1 MB.")
         with self._connection() as connection:
@@ -247,7 +275,7 @@ class MemoryStore:
     def save_record(self, namespace: str, key: str, value: Any) -> None:
         namespace = self._validate_key(namespace, "namespace")
         key = self._validate_key(key)
-        encoded = _json_value(value)
+        encoded = _json_value(_sanitize_value(value))
         if len(encoded.encode("utf-8")) > 2_000_000:
             raise ValueError("Stored records must not exceed 2 MB.")
         with self._connection() as connection:
@@ -279,7 +307,7 @@ class MemoryStore:
     def record_event(self, event_key: str, event_type: str, payload: Any) -> None:
         event_key = self._validate_key(event_key, "event_key")
         event_type = self._validate_key(event_type, "event_type")
-        encoded = _json_value(payload)
+        encoded = _json_value(_sanitize_value(payload))
         with self._connection() as connection:
             connection.execute(
                 """

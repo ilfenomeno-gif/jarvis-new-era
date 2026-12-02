@@ -270,6 +270,8 @@ GROUPS: tuple[Group, ...] = (
            {"send_message", "connector_call", "connectors_status"}),
     _group("connectors", r"github|gmail|connett|connector|drive|\bissue|pull request|\bpr\b|\bn8n\b|workflow|automatizza|automazione|integrazione",
            {"connector_call", "connectors_status", "n8n_bridge"}),
+    _group("deck", r"\b(?:presentazion[ei]|presentation|slides?|pitch(?:\s*deck)?|deck)\b",
+           {"deck_pipeline", "web_search"}),
     _group("files", r"\bfile|cartell|folder|document|\bpdf|excel|\bword\b|\btxt\b|copia|sposta|elimin|rinomin|appunti|clipboard|cestino|scarica|download|riassum|leggi il",
            {"file_controller", "large_file_reader", "file_processor", "clipboard_manager", "gestisci_testo", "deck_pipeline", "workspace_reader"}),
     _group("desktop", r"computer use|computer input|computer stop|stop computer|computer pause|pause computer|computer screenshot|usa il computer|clicc|click|digita|scrivi|\btype\b|\btast|\bpress|volume|luminos|brightness|wifi|bluetooth|monitor|desktop|mouse|schermata|finestra|window|scorciatoi|shortcut|gesti|\bmano\b",

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import json
 import os
 import platform
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import threading
 import time
+import weakref
 import webbrowser
 from datetime import UTC, datetime
 from pathlib import Path
@@ -483,7 +485,7 @@ class _BrowserSession:
         self._pw:      Playwright     | None = None
         self._context: BrowserContext | None = None
         self._page:    Page           | None = None
-        self._watched_pages: set[int] = set()
+        self._watched_pages: weakref.WeakSet[Page] = weakref.WeakSet()
         self._diagnostics: dict[str, list[dict[str, Any] | str]] = {
             "network_responses": [],
             "dom_errors": [],
@@ -496,10 +498,9 @@ class _BrowserSession:
         del records[:-50]
 
     def _watch_page(self, page: Page) -> None:
-        page_id = id(page)
-        if page_id in self._watched_pages:
+        if page in self._watched_pages:
             return
-        self._watched_pages.add(page_id)
+        self._watched_pages.add(page)
         page.on(
             "response",
             lambda response: self._record_diagnostic(
@@ -585,8 +586,18 @@ class _BrowserSession:
         return future.result(timeout=timeout)
 
     def close(self):
-        if self._loop:
-            asyncio.run_coroutine_threadsafe(self._async_close(), self._loop).result(10)
+        loop = getattr(self, "_loop", None)
+        thread = getattr(self, "_thread", None)
+        if loop is not None:
+            with contextlib.suppress(Exception):
+                asyncio.run_coroutine_threadsafe(self._async_close(), loop).result(10)
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(loop.stop)
+        if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
+            thread.join(timeout=5.0)
+        self._watched_pages.clear()
+        self._loop = None
+        self._thread = None
 
     async def _async_close(self):
         if self._context:

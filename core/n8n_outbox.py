@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Callable
 
@@ -42,6 +43,7 @@ BASE_DIR = Path(__file__).resolve().parents[1]
 CONFIG_PATH = BASE_DIR / "config" / "n8n.json"
 _DEFAULT_INTERVAL = 60.0
 _MAX_EVENTS_PER_POLL = 20
+_MAX_SEEN = 10_000
 
 
 def _load_outbox_config(path: Path = CONFIG_PATH) -> dict:
@@ -70,7 +72,7 @@ class OutboxPoller:
         self._config_path = Path(config_path)
         self._http_post = http_post          # injectable for tests
         self._audit = audit
-        self._seen: set[str] = set()
+        self._seen: OrderedDict[str, None] = OrderedDict()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -151,7 +153,9 @@ class OutboxPoller:
             eid = str(event.get("id") or text)
             if eid in self._seen:
                 continue
-            self._seen.add(eid)
+            self._seen[eid] = None
+            while len(self._seen) > _MAX_SEEN:
+                self._seen.popitem(last=False)
             delivered += 1
             if self._audit:
                 self._audit.record(tool="n8n_outbox", outcome="done",

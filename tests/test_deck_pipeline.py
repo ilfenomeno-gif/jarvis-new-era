@@ -67,11 +67,6 @@ def _fake_qa(path, slides, vision_call):
     return {}
 
 
-@pytest.mark.pre_existing(reason="ToolRouter non seleziona deck_pipeline e web_search per la richiesta")
-@pytest.mark.xfail(
-    reason="ToolRouter non seleziona deck_pipeline e web_search per la richiesta",
-    strict=False,
-)
 def test_presentation_request_is_routed_automatically_without_deck_command():
     declarations = [{"name": "deck_pipeline"}, {"name": "web_search"}]
     selected = {
