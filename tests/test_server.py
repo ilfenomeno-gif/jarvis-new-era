@@ -186,3 +186,19 @@ def test_heartbeat_prunes_rows_above_max_rows(tmp_path):
 
     assert [row[0] for row in rows] == recorded[-5:]
     assert len(rows) == 5
+
+
+def test_heartbeat_thread_can_restart_after_stop(tmp_path):
+    from server.heartbeat import HeartbeatThread
+
+    service = HeartbeatService(tmp_path / "heartbeat-restart.sqlite3", interval_seconds=0.1)
+    thread = HeartbeatThread(service)
+    thread.start()
+    assert thread.running is True
+    thread.stop(timeout=2.0)
+    assert thread.running is False
+
+    thread.start()
+    assert thread.running is True
+    thread.stop(timeout=2.0)
+    assert thread.running is False

@@ -125,7 +125,10 @@ class HeartbeatThread:
     def __init__(self, service: HeartbeatService) -> None:
         self.service = service
         self.stop_event = threading.Event()
-        self.thread = threading.Thread(
+        self.thread = self._make_thread()
+
+    def _make_thread(self) -> threading.Thread:
+        return threading.Thread(
             target=self.service.run,
             args=(self.stop_event,),
             name="jarvis-server-heartbeat",
@@ -138,6 +141,8 @@ class HeartbeatThread:
 
     def start(self) -> None:
         if not self.thread.is_alive():
+            if self.thread.ident is not None:
+                self.thread = self._make_thread()
             self.stop_event.clear()
             self.thread.start()
 

@@ -191,6 +191,10 @@ _COMMAND_TIMEOUTS = {
     "gui_screen_watchdog": 330.0,
     "multi_agent_coder": 60.0,
     "code_helper": 45.0,
+    "web_chatbot": 110.0,
+    "terminal_assistant": 75.0,
+    "study_whiteboard": 30.0,
+    "screen_assistant": 45.0,
 }
 _LIVE_KEEPALIVE_SECONDS = 60.0
 _VISION_COMMAND_TIMEOUT_SECONDS = 150.0

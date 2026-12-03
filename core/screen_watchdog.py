@@ -34,6 +34,7 @@ class ScreenWatchdog:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         audit_log: AuditLog | None = None,
+        watch_keywords: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         if (
             isinstance(duration_seconds, bool)
@@ -66,6 +67,9 @@ class ScreenWatchdog:
         self.clock = clock
         self.sleep = sleep
         self.audit_log = audit_log or AuditLog(_BASE_DIR / "config" / "audit.jsonl")
+        self.watch_keywords = tuple(
+            kw.strip() for kw in (watch_keywords or ()) if isinstance(kw, str) and kw.strip()
+        )
 
     def run(self, cancel_signal: CancelSignal | None = None) -> dict[str, Any]:
         if cancel_signal is not None and cancel_signal.is_set():
@@ -123,6 +127,15 @@ class ScreenWatchdog:
                         observations,
                         "Rilevata una schermata potenzialmente di pagamento.",
                     )
+                matched_kw = self._match_watch_keyword(text)
+                if matched_kw is not None:
+                    return self._finish(
+                        "keyword_matched",
+                        True,
+                        title,
+                        observations,
+                        f"Rilevata parola chiave monitorata sullo schermo: {matched_kw!r}.",
+                    )
                 remaining = deadline - self.clock()
                 if remaining > 0:
                     self.sleep(min(self.poll_interval_seconds, remaining))
@@ -167,6 +180,15 @@ class ScreenWatchdog:
             arguments={"window_title": title},
             detail=f"[F4] {detail}",
         )
+
+    def _match_watch_keyword(self, text: str) -> str | None:
+        if not self.watch_keywords or not text:
+            return None
+        lowered = text.casefold()
+        for kw in self.watch_keywords:
+            if kw.casefold() in lowered:
+                return kw
+        return None
 
     @staticmethod
     def _check_stop(cancel_signal: CancelSignal | None) -> None:

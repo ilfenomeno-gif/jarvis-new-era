@@ -194,3 +194,36 @@ def test_watchdog_surfaces_missing_local_tesseract_before_window_access(
             observer=observer,
             audit_log=AuditLog(tmp_path / "audit.jsonl"),
         )
+
+
+def test_watchdog_stops_with_keyword_matched_while_payment_still_wins(tmp_path):
+    frames = iter([[{"text": "Build Completato"}], [{"text": "Paga ora"}]])
+    result = ScreenWatchdog(
+        "Notepad",
+        duration_seconds=1,
+        poll_interval_seconds=0.5,
+        observer=FakeObserver(),
+        ocr=lambda **_kwargs: next(frames),
+        clock=lambda: 0,
+        sleep=lambda _seconds: None,
+        audit_log=AuditLog(tmp_path / "audit.jsonl"),
+        watch_keywords=["Completato"],
+    ).run()
+    assert result["ok"] is True
+    assert result["state"] == "keyword_matched"
+    assert result["observations"] == 1
+    assert "Completato" in result["message"]
+
+    payment_first = ScreenWatchdog(
+        "Notepad",
+        duration_seconds=1,
+        poll_interval_seconds=0.5,
+        observer=FakeObserver(),
+        ocr=lambda **_kwargs: [{"text": "Completato credit card billing"}],
+        clock=lambda: 0,
+        sleep=lambda _seconds: None,
+        audit_log=AuditLog(tmp_path / "audit.jsonl"),
+        watch_keywords=["Completato"],
+    ).run()
+    assert payment_first["ok"] is False
+    assert payment_first["state"] == "payment_screen_stop"
