@@ -1082,6 +1082,7 @@ class MainWindow(QMainWindow):
     _content_hide_sig = pyqtSignal(str)      # title prefix of the content panel to close
     _content_sig      = pyqtSignal(str, str)   # (title, text) — thread-safe content display
     _hud_browser_sig  = pyqtSignal(str)
+    _native_study_board_sig = pyqtSignal(dict)
     _reconfig_sig     = pyqtSignal()           # trigger setup overlay from any thread
     _camera_sig       = pyqtSignal(bytes)      # show camera frame preview (small overlay)
     _cam_stream_sig   = pyqtSignal(bool)       # True=start live stream, False=stop
@@ -1426,7 +1427,17 @@ class MainWindow(QMainWindow):
         self._hud_browser_loaded = False
         self._hud_cam_stack.addWidget(self._hud_browser_view)
         self._hud_browser_view.page().setBackgroundColor(QColor(C.BG))
-        self._hud_cam_stack.setCurrentWidget(self._hud_browser_view)
+
+        from ui_components.hud_host import use_html_hud
+        from ui_components.native_whiteboard import NativeStudyWhiteboard
+
+        self._native_whiteboard = NativeStudyWhiteboard(
+            on_close=self._close_native_whiteboard
+        )
+        self._hud_cam_stack.addWidget(self._native_whiteboard)
+        self._hud_cam_stack.setCurrentWidget(
+            self._hud_browser_view if use_html_hud() else self.hud
+        )
 
         self._browser_panel = self._build_browser_panel()
         self._browser_return_widget: QWidget | None = None
@@ -1532,6 +1543,7 @@ class MainWindow(QMainWindow):
         self._hud_reload_timer.start()
         self._content_sig.connect(self._show_content)
         self._hud_browser_sig.connect(self._load_hud_browser)
+        self._native_study_board_sig.connect(self._on_native_study_board_command)
         self._content_hide_sig.connect(self._hide_content_if)
         self._widget_sig.connect(self._on_widget)
         self._gev_send_sig.connect(self._on_gev_send)
@@ -1865,7 +1877,35 @@ class MainWindow(QMainWindow):
         )
 
     def _active_hud_widget(self) -> QWidget:
-        return self._hud_browser_view
+        from ui_components.hud_host import use_html_hud
+
+        if (
+            getattr(self, "_hud_browser_requested", False)
+            or getattr(self, "_hud_browser_loaded", False)
+            or use_html_hud()
+        ):
+            return self._hud_browser_view
+        return self.hud
+
+    def _close_native_whiteboard(self) -> None:
+        self._hud_cam_stack.setCurrentWidget(self._active_hud_widget())
+
+    def _on_native_study_board_command(self, payload: dict) -> None:
+        action = str(payload.get("action", "")).strip()
+        if action == "study_board_close":
+            self._native_whiteboard.clear()
+            self._close_native_whiteboard()
+            return
+        if action == "study_board_show":
+            loaded = self._native_whiteboard.load_svg(
+                title=str(payload.get("title", "Lavagna Studio")),
+                map_type=str(payload.get("map_type", "mind_map")),
+                label=str(payload.get("label", "MAPPA")),
+                svg_xml=str(payload.get("svg", "")),
+            )
+            if loaded:
+                self._hud_cam_stack.setCurrentWidget(self._native_whiteboard)
+                self._main_content_stack.setCurrentWidget(self._browser_split)
 
     def _load_hud_browser(self, url: str) -> None:
         from ui_components.hud_host import load_hud_browser
@@ -4818,6 +4858,13 @@ class JarvisUI:
     def show_hud_browser(self, url: str) -> None:
         """Load the bridge HUD in Jarvis's central UI without opening a browser."""
         self._win._hud_browser_sig.emit(str(url))
+
+    def handle_native_hud_command(self, action: str, **kwargs) -> bool:
+        """Dispatch whiteboard HUD commands onto the native PyQt6 UI thread."""
+        if action in {"study_board_show", "study_board_close"}:
+            self._win._native_study_board_sig.emit({"action": action, **kwargs})
+            return True
+        return False
 
     def load_gev(self) -> None:
         self.send_to_gev({"action": "open"})

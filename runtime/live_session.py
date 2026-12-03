@@ -117,13 +117,20 @@ async def _start_session_services(live) -> None:
         live, live._relay_task_events(), name="jarvis-task-hud-relay",
     )
     live._sync_hud_plugins()
-    try:
-        live._hud.start(window="none")
-        live.ui.show_hud_browser(live._hud.url)
-        live.ui.write_log(f"SYS: HUD available at {live._hud.url}")
-    except OSError as exc:
-        live._hud.stop()
-        live.ui.write_log(f"SYS: HUD could not start: {exc}")
+    from ui_components.hud_host import use_html_hud
+
+    if use_html_hud():
+        try:
+            live._hud.start(window="none")
+            live.ui.show_hud_browser(live._hud.url)
+            live.ui.write_log(f"SYS: HUD available at {live._hud.url}")
+        except OSError as exc:
+            live._hud.stop()
+            live.ui.write_log(f"SYS: HUD could not start: {exc}")
+    else:
+        live.ui.write_log(
+            "SYS: Native PyQt6 HUD active (set JARVIS_HTML_HUD=1 for embedded HTML HUD)."
+        )
 
     live._main_task = asyncio.current_task()
     live._reconnect_event = asyncio.Event()

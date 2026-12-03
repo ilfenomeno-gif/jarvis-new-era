@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import webbrowser
 from pathlib import Path
 
@@ -29,6 +30,13 @@ from core.page_reader import build_page_read_script
 from ui_components.theme import C
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def use_html_hud(environ: dict[str, str] | None = None) -> bool:
+    """Return True only when legacy/HTML HUD is explicitly enabled via JARVIS_HTML_HUD=1."""
+    values = os.environ if environ is None else environ
+    raw = str(values.get("JARVIS_HTML_HUD", "0") or "").strip().casefold()
+    return raw in {"1", "true", "yes", "on"}
 
 
 class _GEVWebEnginePage(QWebEnginePage):

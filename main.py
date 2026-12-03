@@ -1519,8 +1519,14 @@ class JarvisLive:
             on_notification=self._notify_task_group,
             notification_window=2.0,
         )
-        # Let tools drive the HUD 3D map (open_system, tour, run scenario, …).
-        self.ui.hud_command = self._hud.command
+        # Let tools drive the HUD (native PyQt6 whiteboard + opt-in HTML 3D map).
+        def dispatch_hud_command(action: str, **kw):
+            handler = getattr(self.ui, "handle_native_hud_command", None)
+            if callable(handler):
+                handler(action, **kw)
+            self._hud.command(action, **kw)
+
+        self.ui.hud_command = dispatch_hud_command
         set_ui_state = self.ui.set_state
 
         def set_ui_and_hud_state(state: str) -> None:
