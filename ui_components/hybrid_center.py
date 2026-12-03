@@ -1,4 +1,4 @@
-"""Self-contained HTML5 holographic orbital stage embedded as center widget in NativeJarvisHud."""
+"""Self-contained HTML5 Robotic Metallic-Blue Rings center stage for NativeJarvisHud."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ def build_hybrid_center_html(
     modules: list[dict[str, Any]],
     dependencies: dict[str, list[str]],
 ) -> str:
-    """Build a standalone, offline-safe HTML5 Canvas holographic center page."""
+    """Build the pure-black + metallic-blue segmented robotic rings HTML5 Canvas stage."""
     safe_modules = json.dumps(modules, ensure_ascii=False).replace("</", "<\\/")
     safe_deps = json.dumps(dependencies, ensure_ascii=False).replace("</", "<\\/")
 
@@ -43,15 +43,15 @@ def build_hybrid_center_html(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>JARVIS Hybrid Center</title>
+<title>JARVIS Robotic Core</title>
 <style>
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   html, body {{
     width: 100%;
     height: 100%;
     overflow: hidden;
-    background: #00060a;
-    color: #8ffcff;
+    background: #000000;
+    color: #c8ebff;
     font-family: "Segoe UI", "Consolas", monospace;
     user-select: none;
   }}
@@ -59,49 +59,42 @@ def build_hybrid_center_html(
     display: block;
     width: 100%;
     height: 100%;
-    cursor: grab;
+    background: #000000;
+    cursor: default;
     touch-action: none;
   }}
-  canvas#stage.dragging {{
-    cursor: grabbing;
-  }}
-  #hudBadge {{
+  #stateBadge {{
     position: fixed;
-    top: 10px;
-    left: 12px;
-    padding: 5px 10px;
-    border-radius: 5px;
-    border: 1px solid rgba(0, 212, 255, 0.35);
-    background: rgba(1, 13, 20, 0.78);
+    top: 8px;
+    right: 10px;
+    padding: 4px 10px;
+    border-radius: 4px;
+    border: 1px solid rgba(94, 168, 220, 0.45);
+    background: rgba(5, 13, 22, 0.85);
     font-size: 11px;
-    letter-spacing: 0.08em;
-    color: #00d4ff;
+    letter-spacing: 0.1em;
+    color: #79c4f2;
     pointer-events: none;
   }}
-  #hudBadge span {{
-    color: #7aa5b6;
-    letter-spacing: 0.02em;
-    margin-left: 8px;
-  }}
-  #statePill {{
+  #hintBadge {{
     position: fixed;
-    top: 10px;
-    right: 12px;
-    padding: 5px 10px;
-    border-radius: 5px;
-    border: 1px solid rgba(255, 107, 0, 0.38);
-    background: rgba(1, 13, 20, 0.78);
-    font-size: 11px;
-    letter-spacing: 0.08em;
-    color: #ff6b00;
+    top: 8px;
+    left: 10px;
+    padding: 4px 10px;
+    border-radius: 4px;
+    border: 1px solid rgba(58, 134, 183, 0.35);
+    background: rgba(5, 13, 22, 0.82);
+    font-size: 10px;
+    letter-spacing: 0.05em;
+    color: #6a96b5;
     pointer-events: none;
   }}
 </style>
 </head>
 <body>
 <canvas id="stage"></canvas>
-<div id="hudBadge">HOLO 3D · HTML5<span>Trascina: ruota · Rotella: zoom · Doppio click: apri sistema</span></div>
-<div id="statePill">STATO · IDLE</div>
+<div id="hintBadge">CORONA ESTERNA: PASSA IL CURSORE PER APRIRE I COMANDI · CENTRO: ORA / JARVIS</div>
+<div id="stateBadge">STATO · IDLE</div>
 <script>
 (() => {{
   const MODULES = {safe_modules};
@@ -109,54 +102,74 @@ def build_hybrid_center_html(
   const BY_ID = Object.create(null);
   MODULES.forEach((m) => {{ BY_ID[m.id] = m; }});
 
+  const PANELS = [
+    {{ id: "dati", label: "DATI" }},
+    {{ id: "sistema", label: "SISTEMA" }},
+    {{ id: "plugins", label: "PLUGINS & CONNECTIONS" }},
+  ];
+
+  const ACTIONS = [
+    {{ id: "remote", label: "REMOTE CONTROL" }},
+    {{ id: "fullscreen", label: "FULLSCREEN" }},
+    {{ id: "desktop_shortcut", label: "CREATE DESKTOP SHORTCUT" }},
+    {{ id: "autostart", label: "AUTO-START: OFF" }},
+    {{ id: "customize", label: "CUSTOMISE ASSISTANT" }},
+    {{ id: "audio", label: "AUDIO DEVICES" }},
+    {{ id: "memory", label: "MEMORY" }},
+    {{ id: "plugins", label: "PLUGINS" }},
+    {{ id: "dictation", label: "OFFLINE DICTATION" }},
+    {{ id: "gev", label: "GOD'S EYE VIEW" }},
+    {{ id: "whiteboard", label: "LAVAGNA" }},
+    {{ id: "toggle_2d_safe", label: "2D SAFE" }},
+  ];
+
+  const METRIC_ORDER = ["CPU", "MEM", "NET", "GPU", "TMP", "UP", "PROC", "OS"];
+
   const canvas = document.getElementById("stage");
   const ctx = canvas.getContext("2d", {{ alpha: false }});
-  const statePill = document.getElementById("statePill");
+  const stateBadge = document.getElementById("stateBadge");
 
   const st = {{
-    selectedId: "core",
-    viewId: null,
-    topView: false,
-    paused: false,
-    yaw: 0.58,
-    pitch: 0.42,
-    targetPitch: 0.42,
-    zoom: 1.0,
-    amp: 0.25,
-    sysState: "IDLE",
-    cpu: 0,
-    ram: 0,
-    gpu: 0,
-    hoverId: null,
-    hoverSub: null,
-    pulse: null,
-    t: 0,
-    width: 800,
+    width: 900,
     height: 600,
     dpr: 1,
-    hitTargets: [],
+    t: 0,
+    paused: false,
+    amp: 0.25,
+    sysState: "IDLE",
+    selectedId: "core",
+    viewId: null,
+    activePanel: null,
+    mx: -9999,
+    my: -9999,
+    hoverCore: 0,
+    hoverOuter: 0,
+    hoverTarget: null, // {{ kind, id, index }}
+    metrics: {{
+      CPU: {{ pct: 0, text: "0%" }},
+      MEM: {{ pct: 0, text: "0%" }},
+      NET: {{ pct: 0, text: "0 B/s" }},
+      GPU: {{ pct: 0, text: "0%" }},
+      TMP: {{ pct: 0, text: "N/D" }},
+      UP: {{ pct: 0, text: "0h" }},
+      PROC: {{ pct: 0, text: "0" }},
+      OS: {{ pct: 100, text: "WIN" }},
+    }},
+    hitRegions: [],
   }};
-
-  const STARS = Array.from({{ length: 90 }}, (_, i) => ({{
-    x: ((i * 73) % 997) / 997,
-    y: ((i * 191) % 991) / 991,
-    r: 0.6 + ((i * 37) % 10) / 7,
-    a: 0.16 + ((i * 53) % 10) / 16,
-    sp: 0.5 + ((i * 29) % 10) / 10,
-  }}));
 
   function emit(payload) {{
     try {{
       console.log("{HYBRID_MSG_PREFIX}" + JSON.stringify(payload));
     }} catch (_e) {{
-      // Ignore logging errors when host closes
+      // Ignore closed channel
     }}
   }}
 
   function resize() {{
     st.dpr = Math.min(window.devicePixelRatio || 1, 2);
-    st.width = Math.max(200, window.innerWidth || canvas.clientWidth || 800);
-    st.height = Math.max(200, window.innerHeight || canvas.clientHeight || 600);
+    st.width = Math.max(240, window.innerWidth || canvas.clientWidth || 900);
+    st.height = Math.max(220, window.innerHeight || canvas.clientHeight || 600);
     canvas.width = Math.floor(st.width * st.dpr);
     canvas.height = Math.floor(st.height * st.dpr);
     ctx.setTransform(st.dpr, 0, 0, st.dpr, 0, 0);
@@ -164,406 +177,419 @@ def build_hybrid_center_html(
   window.addEventListener("resize", resize);
   resize();
 
-  function stateColors() {{
-    const key = String(st.sysState || "IDLE").toUpperCase();
-    if (key.includes("THINK")) return {{ main: "#ff6b00", glow: "rgba(255, 107, 0, 0.34)" }};
-    if (key.includes("LISTEN")) return {{ main: "#34d399", glow: "rgba(52, 211, 153, 0.32)" }};
-    if (key.includes("SPEAK")) return {{ main: "#7af3ff", glow: "rgba(122, 243, 255, 0.38)" }};
-    return {{ main: "#00d4ff", glow: "rgba(0, 212, 255, 0.32)" }};
+  function normAngle(a) {{
+    const twoPi = Math.PI * 2;
+    let res = a % twoPi;
+    if (res < 0) res += twoPi;
+    return res;
   }}
 
-  function hexToRgba(hex, alpha) {{
-    const clean = String(hex || "#00d4ff").replace("#", "");
-    if (clean.length !== 6) return "rgba(0,212,255," + alpha + ")";
-    const r = parseInt(clean.slice(0, 2), 16);
-    const g = parseInt(clean.slice(2, 4), 16);
-    const b = parseInt(clean.slice(4, 6), 16);
-    return "rgba(" + r + "," + g + "," + b + "," + alpha + ")";
+  function angleInArc(ang, start, end) {{
+    const a = normAngle(ang);
+    const s = normAngle(start);
+    const e = normAngle(end);
+    if (s <= e) return a >= s && a <= e;
+    return a >= s || a <= e;
   }}
 
-  function drawArcReactor(cx, cy, rCore, palette) {{
-    const pulse = 1 + Math.sin(st.t * 3.1) * 0.04 + st.amp * 0.14;
-    const aura = ctx.createRadialGradient(cx, cy, 4, cx, cy, rCore * 3.0);
-    aura.addColorStop(0, palette.glow);
-    aura.addColorStop(0.55, hexToRgba(palette.main, 0.10));
-    aura.addColorStop(1, "rgba(0, 6, 10, 0)");
-    ctx.fillStyle = aura;
+  function drawSegmentedWedge(cx, cy, rIn, rOut, a0, a1, opts) {{
+    const mid = (a0 + a1) * 0.5;
+    const isHov = Boolean(opts.hovered);
+    const isAct = Boolean(opts.active);
+
+    ctx.save();
     ctx.beginPath();
-    ctx.arc(cx, cy, rCore * 3.0, 0, Math.PI * 2);
+    ctx.arc(cx, cy, rOut, a0, a1);
+    ctx.arc(cx, cy, rIn, a1, a0, true);
+    ctx.closePath();
+
+    // Steel-blue metallic radial gradient
+    const g = ctx.createRadialGradient(cx, cy, rIn, cx, cy, rOut);
+    if (isHov || isAct) {{
+      g.addColorStop(0, "rgba(28, 86, 134, 0.92)");
+      g.addColorStop(0.55, "rgba(54, 132, 192, 0.95)");
+      g.addColorStop(1, "rgba(18, 52, 84, 0.92)");
+    }} else {{
+      g.addColorStop(0, "rgba(10, 26, 44, 0.92)");
+      g.addColorStop(0.55, "rgba(24, 62, 96, 0.90)");
+      g.addColorStop(1, "rgba(8, 22, 36, 0.94)");
+    }}
+    ctx.fillStyle = g;
     ctx.fill();
 
-    // Audio-reactive radial equalizer bars
-    const bars = 36;
-    ctx.strokeStyle = hexToRgba(palette.main, 0.72);
-    ctx.lineWidth = 2;
-    for (let i = 0; i < bars; i++) {{
-      const a = (i / bars) * Math.PI * 2 + st.t * 0.45;
-      const wave = 0.35 + 0.65 * Math.abs(Math.sin(i * 0.7 + st.t * 4.2));
-      const len = 4 + wave * st.amp * 18;
-      const r0 = rCore + 6;
-      ctx.beginPath();
-      ctx.moveTo(cx + Math.cos(a) * r0, cy + Math.sin(a) * r0);
-      ctx.lineTo(cx + Math.cos(a) * (r0 + len), cy + Math.sin(a) * (r0 + len));
-      ctx.stroke();
-    }}
-
-    // Rotating segmented HUD rings
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.rotate(st.t * 0.55);
-    ctx.strokeStyle = hexToRgba(palette.main, 0.55);
-    ctx.lineWidth = 1.6;
-    ctx.setLineDash([12, 8, 4, 8]);
-    ctx.beginPath();
-    ctx.arc(0, 0, rCore * 1.48, 0, Math.PI * 2);
+    // Robotic metallic bevel border
+    ctx.strokeStyle = isAct ? "#8fe3ff" : isHov ? "#a8e6ff" : "#3a86b7";
+    ctx.lineWidth = isAct || isHov ? 2.0 : 1.25;
     ctx.stroke();
-    ctx.restore();
 
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.rotate(-st.t * 0.8);
-    ctx.strokeStyle = "rgba(255, 107, 0, 0.45)";
-    ctx.lineWidth = 1.3;
-    ctx.setLineDash([6, 10]);
+    // Specular metallic highlight arc near outer edge
+    ctx.strokeStyle = isHov || isAct ? "rgba(186, 238, 255, 0.72)" : "rgba(112, 184, 232, 0.36)";
+    ctx.lineWidth = 1.0;
     ctx.beginPath();
-    ctx.arc(0, 0, rCore * 1.24, 0, Math.PI * 2);
+    ctx.arc(cx, cy, rOut - 2.5, a0 + 0.02, a1 - 0.02);
     ctx.stroke();
-    ctx.restore();
 
-    // Telemetry arcs (CPU, RAM, GPU) around reactor
-    const metrics = [
-      {{ pct: st.cpu, r: rCore * 1.72, col: "#00d4ff" }},
-      {{ pct: st.ram, r: rCore * 1.85, col: "#34d399" }},
-      {{ pct: st.gpu, r: rCore * 1.98, col: "#ff6b00" }},
-    ];
-    metrics.forEach((m, idx) => {{
-      const val = Math.max(0, Math.min(100, Number(m.pct) || 0));
-      if (val <= 0) return;
-      const start = -Math.PI / 2 + idx * 0.4;
-      ctx.strokeStyle = m.col;
-      ctx.lineWidth = 2;
+    // Optional inner robotic notch lines at segment ends
+    const notchLen = Math.min(6, (rOut - rIn) * 0.25);
+    ctx.strokeStyle = "#66b8e8";
+    ctx.lineWidth = 1.2;
+    [a0 + 0.015, a1 - 0.015].forEach((edge) => {{
       ctx.beginPath();
-      ctx.arc(cx, cy, m.r, start, start + (val / 100) * Math.PI * 1.5);
+      ctx.moveTo(cx + Math.cos(edge) * (rIn + 2), cy + Math.sin(edge) * (rIn + 2));
+      ctx.lineTo(cx + Math.cos(edge) * (rIn + notchLen), cy + Math.sin(edge) * (rIn + notchLen));
       ctx.stroke();
     }});
 
-    // Reactor core sphere
-    const coreGrad = ctx.createRadialGradient(cx - 4, cy - 4, 2, cx, cy, rCore * pulse);
-    coreGrad.addColorStop(0, "#ffffff");
-    coreGrad.addColorStop(0.42, palette.main);
-    coreGrad.addColorStop(1, "#022536");
-    ctx.fillStyle = coreGrad;
-    ctx.beginPath();
-    ctx.arc(cx, cy, rCore * pulse, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.strokeStyle = palette.main;
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-
-    ctx.fillStyle = "#e8fdff";
-    ctx.font = "bold 10px Consolas, monospace";
-    ctx.textAlign = "center";
-    ctx.fillText("JARVIS", cx, cy + 3);
+    ctx.restore();
+    return mid;
   }}
 
-  function drawFrame() {{
+  function drawArcLabel(cx, cy, r, mid, text, color, fontSpec) {{
+    ctx.save();
+    ctx.translate(cx + Math.cos(mid) * r, cy + Math.sin(mid) * r);
+    let rot = mid + Math.PI * 0.5;
+    // Keep text upright on lower semicircle
+    const deg = normAngle(mid);
+    if (deg > 0.15 && deg < Math.PI - 0.15) {{
+      rot -= Math.PI;
+    }}
+    ctx.rotate(rot);
+    ctx.fillStyle = color;
+    ctx.font = fontSpec;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, 0, 0);
+    ctx.restore();
+  }}
+
+  function drawRoboticFrame() {{
     const w = st.width;
     const h = st.height;
     const cx = w * 0.5;
-    const cy = h * 0.52;
-    const baseR = Math.min(w, h) * 0.40;
-    const palette = stateColors();
+    const cy = h * 0.5;
+    const maxR = Math.min(w, h) * 0.46;
 
-    // Smooth pitch interpolation
-    st.pitch += (st.targetPitch - st.pitch) * 0.14;
-    const tilt = Math.max(0.24, Math.min(1.0, Math.sin(st.pitch)));
-
-    // Background space gradient
-    const bg = ctx.createRadialGradient(cx, cy, 20, cx, cy, Math.max(w, h) * 0.72);
-    bg.addColorStop(0, "#041c2b");
-    bg.addColorStop(0.55, "#010b12");
-    bg.addColorStop(1, "#00060a");
-    ctx.fillStyle = bg;
+    // Pure black background
+    ctx.fillStyle = "#000000";
     ctx.fillRect(0, 0, w, h);
 
-    // Subtle twinkling stars
-    for (let i = 0; i < STARS.length; i++) {{
-      const s = STARS[i];
-      const tw = 0.55 + 0.45 * Math.sin(st.t * s.sp + i);
-      ctx.fillStyle = "rgba(143, 252, 255," + (s.a * tw).toFixed(3) + ")";
-      ctx.beginPath();
-      ctx.arc(s.x * w, s.y * h, s.r, 0, Math.PI * 2);
-      ctx.fill();
-    }}
+    // Subtle steel-blue ambient halo right behind rings only
+    const halo = ctx.createRadialGradient(cx, cy, maxR * 0.15, cx, cy, maxR * 1.06);
+    halo.addColorStop(0, "rgba(38, 108, 162, 0.18)");
+    halo.addColorStop(0.65, "rgba(18, 56, 90, 0.09)");
+    halo.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(cx, cy, maxR * 1.06, 0, Math.PI * 2);
+    ctx.fill();
 
-    // Subtle polar grid
-    ctx.strokeStyle = "rgba(0, 212, 255, 0.06)";
-    ctx.lineWidth = 1;
-    for (let ring = 1; ring <= 4; ring++) {{
-      const rr = baseR * (ring / 4) * st.zoom;
-      ctx.beginPath();
-      ctx.ellipse(cx, cy, rr, rr * tilt, 0, 0, Math.PI * 2);
-      ctx.stroke();
-    }}
+    // Distances from mouse for hover logic
+    const dx = st.mx - cx;
+    const dy = st.my - cy;
+    const dist = Math.hypot(dx, dy);
+    const mAng = Math.atan2(dy, dx);
 
-    st.hitTargets = [];
+    const rCore = maxR * 0.27;
+    const rP1In = maxR * 0.305;
+    const rP1Out = maxR * 0.455;
+    const rTelIn = maxR * 0.485;
+    const rTelOut = maxR * 0.675;
+    const rActInBase = maxR * 0.71;
+    const rActOutBase = maxR * 0.84;
 
-    if (st.viewId && BY_ID[st.viewId] && st.viewId !== "core") {{
-      drawSubsystem(cx, cy, baseR, tilt, palette);
-    }} else {{
-      drawSolarSystem(cx, cy, baseR, tilt, palette);
-    }}
-  }}
+    const overCore = dist <= rCore;
+    const overOuterBand = dist >= rActInBase - 12 && dist <= maxR * 1.08;
+    st.hoverCore += ((overCore ? 1 : 0) - st.hoverCore) * 0.18;
+    st.hoverOuter += ((overOuterBand ? 1 : 0) - st.hoverOuter) * 0.16;
 
-  function drawSolarSystem(cx, cy, baseR, tilt, palette) {{
-    const posById = Object.create(null);
-    posById["core"] = {{ x: cx, y: cy, z: 0 }};
+    st.hitRegions = [];
+    let currentHover = null;
 
-    const nonCore = MODULES.filter((m) => m.id !== "core");
-    const n = Math.max(1, nonCore.length);
+    // ── OUTER ROBOTIC RING: 12 System Action Petals (expands on hover) ───────
+    const actExpand = st.hoverOuter * (maxR * 0.13);
+    const actIn = rActInBase + actExpand * 0.35;
+    const actOut = rActOutBase + actExpand;
+    const actStep = (Math.PI * 2) / ACTIONS.length;
+    const actGap = 0.042;
+    const actRot = Math.sin(st.t * 0.25) * 0.015;
 
-    // Draw elliptical orbit paths first
-    nonCore.forEach((m, idx) => {{
-      const rr = baseR * (0.28 + 0.70 * ((idx + 1) / n)) * st.zoom;
-      const isSel = m.id === st.selectedId;
-      ctx.strokeStyle = isSel ? "rgba(255, 107, 0, 0.46)" : "rgba(20, 96, 122, 0.34)";
-      ctx.lineWidth = isSel ? 1.5 : 1;
-      ctx.beginPath();
-      ctx.ellipse(cx, cy, rr, rr * tilt, 0, 0, Math.PI * 2);
-      ctx.stroke();
+    ACTIONS.forEach((act, idx) => {{
+      const a0 = -Math.PI / 2 + idx * actStep + actGap * 0.5 + actRot;
+      const a1 = -Math.PI / 2 + (idx + 1) * actStep - actGap * 0.5 + actRot;
+      const hit = dist >= actIn - 4 && dist <= actOut + 6 && angleInArc(mAng, a0, a1);
+      if (hit) currentHover = {{ kind: "action", id: act.id, index: idx }};
 
-      const speed = 0.08 + (n - idx) * 0.015;
-      const ang = st.yaw + idx * 2.39996 + st.t * speed;
-      const px = cx + Math.cos(ang) * rr;
-      const py = cy + Math.sin(ang) * rr * tilt;
-      posById[m.id] = {{ x: px, y: py, z: Math.sin(ang), m: m }};
-    }});
+      const pop = hit ? 7 : 0;
+      const mid = drawSegmentedWedge(cx, cy, actIn, actOut + pop, a0, a1, {{
+        hovered: hit,
+        active: act.id === "toggle_2d_safe" && false,
+      }});
 
-    // Dependency filaments for selected node
-    const linked = DEPS[st.selectedId] || [];
-    const selPos = posById[st.selectedId] || posById["core"];
-    linked.forEach((targetId) => {{
-      const dst = posById[targetId];
-      if (!dst) return;
-      ctx.strokeStyle = "rgba(0, 212, 255, 0.55)";
-      ctx.lineWidth = 1.4;
-      ctx.setLineDash([5, 5]);
-      ctx.beginPath();
-      ctx.moveTo(selPos.x, selPos.y);
-      ctx.lineTo(dst.x, dst.y);
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }});
+      st.hitRegions.push({{
+        kind: "action",
+        id: act.id,
+        rIn: actIn - 4,
+        rOut: actOut + 10,
+        a0,
+        a1,
+      }});
 
-    // Scenario animated pulse particle between modules
-    if (st.pulse) {{
-      const age = (performance.now() - st.pulse.ts) / 1000;
-      if (age <= 1.2) {{
-        const p0 = posById[st.pulse.src] || posById["core"];
-        const p1 = posById[st.pulse.dst] || posById["core"];
-        const u = Math.min(1, age / 0.85);
-        const qx = p0.x + (p1.x - p0.x) * u;
-        const qy = p0.y + (p1.y - p0.y) * u;
-
-        ctx.strokeStyle = "rgba(255, 107, 0, 0.72)";
-        ctx.lineWidth = 2.2;
-        ctx.beginPath();
-        ctx.moveTo(p0.x, p0.y);
-        ctx.lineTo(p1.x, p1.y);
-        ctx.stroke();
-
-        const pg = ctx.createRadialGradient(qx, qy, 1, qx, qy, 11);
-        pg.addColorStop(0, "#ffffff");
-        pg.addColorStop(0.4, "#ff6b00");
-        pg.addColorStop(1, "rgba(255, 107, 0, 0)");
-        ctx.fillStyle = pg;
-        ctx.beginPath();
-        ctx.arc(qx, qy, 11, 0, Math.PI * 2);
-        ctx.fill();
+      // Show crisp short/full label: subtle ticks at rest, full text as outer ring opens
+      const rMid = (actIn + actOut + pop) * 0.5;
+      if (st.hoverOuter > 0.18 || hit) {{
+        ctx.save();
+        ctx.globalAlpha = Math.min(1, st.hoverOuter * 1.25 + (hit ? 0.5 : 0));
+        const txt = act.label.length > 15 ? act.label.slice(0, 14) + "…" : act.label;
+        drawArcLabel(
+          cx,
+          cy,
+          rMid,
+          mid,
+          hit ? act.label : txt,
+          hit ? "#ffffff" : "#bfe6ff",
+          hit ? "bold 9px Consolas, monospace" : "bold 8px Consolas, monospace"
+        );
+        ctx.restore();
       }} else {{
-        st.pulse = null;
-      }}
-    }}
-
-    // Draw Arc-Reactor center
-    const coreRad = 21 * Math.max(0.85, Math.min(1.25, st.zoom));
-    drawArcReactor(cx, cy, coreRad, palette);
-    st.hitTargets.push({{ x: cx, y: cy, r: coreRad + 6, id: "core", sub: null }});
-
-    // Depth-sort planets for clean 3D overlap
-    const sorted = Object.keys(posById)
-      .filter((id) => id !== "core")
-      .map((id) => posById[id])
-      .sort((a, b) => a.z - b.z);
-
-    sorted.forEach((entry) => {{
-      const m = entry.m;
-      const px = entry.x;
-      const py = entry.y;
-      const depthScale = 0.86 + (entry.z + 1) * 0.14;
-      const rad = (m.ghost ? 6.5 : 8.5) * depthScale;
-      const isSel = m.id === st.selectedId;
-      const isHover = m.id === st.hoverId && st.hoverSub === null;
-      const isLink = linked.includes(m.id);
-
-      // Planet glow
-      if (!m.ghost) {{
-        const glow = ctx.createRadialGradient(px, py, 1, px, py, rad * 2.3);
-        glow.addColorStop(0, hexToRgba(m.color1, isSel ? 0.52 : 0.30));
-        glow.addColorStop(1, "rgba(0,0,0,0)");
-        ctx.fillStyle = glow;
+        // Robotic mechanical pips along closed outer ring
+        ctx.fillStyle = "rgba(118, 198, 245, 0.55)";
         ctx.beginPath();
-        ctx.arc(px, py, rad * 2.3, 0, Math.PI * 2);
+        ctx.arc(cx + Math.cos(mid) * rMid, cy + Math.sin(mid) * rMid, 2.2, 0, Math.PI * 2);
         ctx.fill();
       }}
+    }});
 
-      ctx.beginPath();
-      ctx.arc(px, py, rad, 0, Math.PI * 2);
-      if (m.ghost) {{
-        ctx.strokeStyle = hexToRgba(m.color1, 0.85);
-        ctx.lineWidth = 1.5;
-        ctx.setLineDash([3, 3]);
-        ctx.stroke();
-        ctx.setLineDash([]);
-      }} else {{
-        const grad = ctx.createRadialGradient(px - rad * 0.3, py - rad * 0.3, 1, px, py, rad);
-        grad.addColorStop(0, m.color2 || "#ffffff");
-        grad.addColorStop(1, m.color1 || "#00d4ff");
-        ctx.fillStyle = grad;
-        ctx.fill();
-        ctx.strokeStyle = isSel ? "#ff6b00" : isLink ? "#ffffff" : "#00d4ff";
-        ctx.lineWidth = isSel ? 2.2 : 1.1;
-        ctx.stroke();
-      }}
-
-      if (isSel || isHover) {{
-        ctx.strokeStyle = isSel ? "#ff6b00" : "#8ffcff";
-        ctx.lineWidth = 1.6;
+    // Hover callout pill for outer action ring so long names like CREATE DESKTOP SHORTCUT are 100% legible
+    if (currentHover && currentHover.kind === "action") {{
+      const found = ACTIONS.find((a) => a.id === currentHover.id);
+      if (found) {{
+        const label = found.label;
+        ctx.save();
+        ctx.font = "bold 11px Consolas, monospace";
+        const tw = ctx.measureText(label).width + 22;
+        const bx = cx - tw * 0.5;
+        const by = cy - maxR * 0.99;
+        ctx.fillStyle = "rgba(8, 24, 40, 0.94)";
+        ctx.strokeStyle = "#79c8f5";
+        ctx.lineWidth = 1.4;
         ctx.beginPath();
-        ctx.arc(px, py, rad + 5.5, 0, Math.PI * 2);
+        ctx.roundRect(bx, by, tw, 22, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = "#e4f6ff";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(label, cx, by + 11);
+        ctx.restore();
+      }}
+    }}
+
+    // ── RING 2: Telemetry Robotic Ring (CPU, MEM, NET, GPU, TMP, UP, PROC, OS) ─
+    const telStep = (Math.PI * 2) / METRIC_ORDER.length;
+    const telGap = 0.055;
+    METRIC_ORDER.forEach((key, idx) => {{
+      const a0 = -Math.PI / 2 + idx * telStep + telGap * 0.5;
+      const a1 = -Math.PI / 2 + (idx + 1) * telStep - telGap * 0.5;
+      const hit = dist >= rTelIn && dist <= rTelOut && angleInArc(mAng, a0, a1);
+      if (hit) currentHover = {{ kind: "metric", id: key, index: idx }};
+
+      const info = st.metrics[key] || {{ pct: 0, text: "N/D" }};
+      const pct = Math.max(0, Math.min(100, Number(info.pct) || 0));
+      const mid = drawSegmentedWedge(cx, cy, rTelIn, rTelOut, a0, a1, {{
+        hovered: hit,
+        active: false,
+      }});
+
+      // Proportional metallic gauge bar inside the segment
+      const span = (a1 - a0) * (pct / 100);
+      if (pct > 0) {{
+        const barCol = pct > 90 ? "#ff4d6d" : pct > 70 ? "#ff9f43" : "#66c7ff";
+        ctx.strokeStyle = barCol;
+        ctx.lineWidth = 3.2;
+        ctx.beginPath();
+        ctx.arc(cx, cy, rTelIn + 5, a0 + 0.03, a0 + Math.max(0.03, span - 0.02));
         ctx.stroke();
       }}
 
-      ctx.fillStyle = isSel ? "#ff6b00" : isHover ? "#ffffff" : "#8ffcff";
-      ctx.font = (isSel ? "bold " : "") + "11px Consolas, monospace";
-      ctx.textAlign = "left";
-      ctx.fillText("#" + m.rk + " " + m.nm, px + rad + 6, py + 4);
-
-      st.hitTargets.push({{ x: px, y: py, r: rad + 6, id: m.id, sub: null }});
+      drawArcLabel(
+        cx,
+        cy,
+        rTelIn + (rTelOut - rTelIn) * 0.62,
+        mid,
+        key,
+        "#78bce8",
+        "bold 9px Consolas, monospace"
+      );
+      drawArcLabel(
+        cx,
+        cy,
+        rTelIn + (rTelOut - rTelIn) * 0.34,
+        mid,
+        String(info.text || "N/D").slice(0, 7),
+        "#e2f5ff",
+        "bold 9px Consolas, monospace"
+      );
     }});
-  }}
 
-  function drawSubsystem(cx, cy, baseR, tilt, palette) {{
-    const mod = BY_ID[st.viewId] || BY_ID["core"];
-    const rMain = 22 * Math.max(0.85, Math.min(1.2, st.zoom));
-    drawArcReactor(cx, cy, rMain, {{ main: mod.color1 || palette.main, glow: hexToRgba(mod.color1, 0.35) }});
-    ctx.fillStyle = "#e2fbff";
-    ctx.font = "bold 12px Consolas, monospace";
-    ctx.textAlign = "left";
-    ctx.fillText(mod.nm + " · SISTEMA LOCALE", cx + rMain + 12, cy + 4);
-    st.hitTargets.push({{ x: cx, y: cy, r: rMain + 8, id: "core", sub: null }});
+    // ── RING 1: 3 Cut Robotic Panel Arcs (DATI, SISTEMA, PLUGINS & CONNECTIONS) ─
+    const panStep = (Math.PI * 2) / PANELS.length;
+    const panGap = 0.095;
+    PANELS.forEach((p, idx) => {{
+      const a0 = -Math.PI / 2 + idx * panStep + panGap * 0.5;
+      const a1 = -Math.PI / 2 + (idx + 1) * panStep - panGap * 0.5;
+      const hit = dist >= rP1In && dist <= rP1Out && angleInArc(mAng, a0, a1);
+      const active = st.activePanel === p.id;
+      if (hit) currentHover = {{ kind: "panel", id: p.id, index: idx }};
 
-    const subs = Array.isArray(mod.m) ? mod.m : [];
-    subs.forEach((label, idx) => {{
-      const rr = baseR * (0.34 + idx * 0.22) * st.zoom;
-      ctx.strokeStyle = "rgba(0, 212, 255, 0.28)";
-      ctx.lineWidth = 1.1;
-      ctx.beginPath();
-      ctx.ellipse(cx, cy, rr, rr * tilt, 0, 0, Math.PI * 2);
-      ctx.stroke();
+      const mid = drawSegmentedWedge(
+        cx,
+        cy,
+        rP1In,
+        rP1Out + (hit || active ? 3 : 0),
+        a0,
+        a1,
+        {{ hovered: hit, active }}
+      );
 
-      const ang = idx * 2.1 + st.yaw + st.t * (0.32 / (1 + idx * 0.35));
-      const sx = cx + Math.cos(ang) * rr;
-      const sy = cy + Math.sin(ang) * rr * tilt;
-      const isHover = st.hoverId === mod.id && st.hoverSub === idx;
+      st.hitRegions.push({{
+        kind: "panel",
+        id: p.id,
+        rIn: rP1In,
+        rOut: rP1Out + 4,
+        a0,
+        a1,
+      }});
 
-      ctx.fillStyle = mod.color2 || "#00d4ff";
-      ctx.beginPath();
-      ctx.arc(sx, sy, 9.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = isHover ? "#ff6b00" : "#8ffcff";
-      ctx.lineWidth = isHover ? 2.2 : 1.3;
-      ctx.stroke();
-
-      ctx.fillStyle = isHover ? "#ffffff" : "#8ffcff";
-      ctx.font = "11px Consolas, monospace";
-      ctx.textAlign = "left";
-      const txt = label.length > 34 ? label.slice(0, 32) + "…" : label;
-      ctx.fillText(txt, sx + 14, sy + 4);
-
-      st.hitTargets.push({{ x: sx, y: sy, r: 14, id: mod.id, sub: idx }});
+      const label = p.id === "plugins" ? "PLUGINS & CONN." : p.label;
+      drawArcLabel(
+        cx,
+        cy,
+        (rP1In + rP1Out) * 0.5,
+        mid,
+        label,
+        active || hit ? "#ffffff" : "#a8defc",
+        "bold 10px Consolas, monospace"
+      );
     }});
-  }}
 
-  function findHit(x, y) {{
-    for (let i = st.hitTargets.length - 1; i >= 0; i--) {{
-      const h = st.hitTargets[i];
-      const dx = x - h.x;
-      const dy = y - h.y;
-      if (dx * dx + dy * dy <= h.r * h.r) return h;
-    }}
-    return null;
-  }}
+    // ── CENTER CIRCLE: Robotic metallic core + Live Clock + Hover "JARVIS" ──
+    // Rotating robotic cut ring framing the core
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(st.t * 0.45);
+    ctx.strokeStyle = "#4fa2d8";
+    ctx.lineWidth = 2.0;
+    ctx.setLineDash([18, 9, 6, 9]);
+    ctx.beginPath();
+    ctx.arc(0, 0, rCore + 4, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
 
-  let drag = null;
-  canvas.addEventListener("pointerdown", (e) => {{
-    drag = {{ x: e.clientX, y: e.clientY, moved: 0 }};
-    canvas.classList.add("dragging");
-  }});
-  window.addEventListener("pointermove", (e) => {{
-    const rect = canvas.getBoundingClientRect();
-    const lx = e.clientX - rect.left;
-    const ly = e.clientY - rect.top;
-    if (drag) {{
-      const dx = e.clientX - drag.x;
-      const dy = e.clientY - drag.y;
-      drag.x = e.clientX;
-      drag.y = e.clientY;
-      drag.moved += Math.hypot(dx, dy);
-      st.yaw += dx * 0.008;
-      st.targetPitch = Math.max(0.18, Math.min(1.48, st.targetPitch + dy * 0.006));
-      return;
+    // Audio-reactive metallic ticks inside rim
+    const tickCount = 32;
+    for (let i = 0; i < tickCount; i++) {{
+      const a = (i / tickCount) * Math.PI * 2 - st.t * 0.25;
+      const wave = 0.35 + 0.65 * Math.abs(Math.sin(i * 0.8 + st.t * 4.5));
+      const len = 3 + wave * st.amp * 10;
+      ctx.strokeStyle = i % 2 === 0 ? "rgba(115, 200, 248, 0.85)" : "rgba(54, 130, 186, 0.65)";
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(a) * (rCore - len - 3), cy + Math.sin(a) * (rCore - len - 3));
+      ctx.lineTo(cx + Math.cos(a) * (rCore - 3), cy + Math.sin(a) * (rCore - 3));
+      ctx.stroke();
     }}
-    const hit = findHit(lx, ly);
-    st.hoverId = hit ? hit.id : null;
-    st.hoverSub = hit ? hit.sub : null;
-    canvas.style.cursor = hit ? "pointer" : "grab";
-  }});
-  window.addEventListener("pointerup", (e) => {{
-    canvas.classList.remove("dragging");
-    if (!drag) return;
-    const moved = drag.moved;
-    drag = null;
-    if (moved > 6) return;
-    const rect = canvas.getBoundingClientRect();
-    const hit = findHit(e.clientX - rect.left, e.clientY - rect.top);
-    if (!hit) return;
-    if (hit.sub !== null) {{
-      emit({{ type: "pick_sub", id: hit.id, index: hit.sub }});
-    }} else if (st.viewId && hit.id === "core") {{
-      st.viewId = null;
-      st.selectedId = "core";
-      emit({{ type: "open_system", id: null }});
+
+    // Core disc gradient
+    const coreGrad = ctx.createRadialGradient(cx, cy - rCore * 0.25, 4, cx, cy, rCore);
+    coreGrad.addColorStop(0, st.hoverCore > 0.2 ? "#143757" : "#0b2238");
+    coreGrad.addColorStop(0.75, "#051220");
+    coreGrad.addColorStop(1, "#020810");
+    ctx.fillStyle = coreGrad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, rCore, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = st.hoverCore > 0.2 ? "#8fe3ff" : "#3a86b7";
+    ctx.lineWidth = 2.2;
+    ctx.stroke();
+
+    // Inner robotic corner arcs
+    for (let q = 0; q < 4; q++) {{
+      const qa = q * (Math.PI * 0.5) + st.t * 0.15;
+      ctx.strokeStyle = "rgba(140, 220, 255, 0.65)";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(cx, cy, rCore - 8, qa - 0.26, qa + 0.26);
+      ctx.stroke();
+    }}
+
+    // Live clock string
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, "0");
+    const mm = String(now.getMinutes()).padStart(2, "0");
+    const ss = String(now.getSeconds()).padStart(2, "0");
+    const clockStr = hh + ":" + mm + ":" + ss;
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+
+    if (st.hoverCore > 0.08) {{
+      // Reveal "JARVIS" cleanly above the live clock when hovered
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, st.hoverCore * 1.4);
+      const lift = st.hoverCore * Math.min(14, rCore * 0.22);
+      ctx.fillStyle = "#c8f0ff";
+      ctx.font = "bold " + Math.max(13, Math.round(rCore * 0.27)) + "px Consolas, monospace";
+      ctx.fillText("JARVIS", cx, cy - lift * 0.95);
+      ctx.restore();
+
+      const drop = st.hoverCore * Math.min(13, rCore * 0.20);
+      ctx.fillStyle = "#7cc8f5";
+      ctx.font = "bold " + Math.max(11, Math.round(rCore * 0.20)) + "px Consolas, monospace";
+      ctx.fillText(clockStr, cx, cy + drop);
     }} else {{
-      st.selectedId = hit.id;
-      emit({{ type: "pick", id: hit.id }});
+      // At rest: center circle shows the time crisp and centered
+      ctx.fillStyle = "#b8e6ff";
+      ctx.font = "bold " + Math.max(13, Math.round(rCore * 0.25)) + "px Consolas, monospace";
+      ctx.fillText(clockStr, cx, cy);
+    }}
+
+    st.hoverTarget = currentHover;
+    canvas.style.cursor = currentHover ? "pointer" : overCore ? "crosshair" : "default";
+  }}
+
+  canvas.addEventListener("pointermove", (e) => {{
+    const rect = canvas.getBoundingClientRect();
+    st.mx = e.clientX - rect.left;
+    st.my = e.clientY - rect.top;
+  }});
+  canvas.addEventListener("pointerleave", () => {{
+    st.mx = -9999;
+    st.my = -9999;
+  }});
+  canvas.addEventListener("click", (e) => {{
+    const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const cx = st.width * 0.5;
+    const cy = st.height * 0.5;
+    const dist = Math.hypot(x - cx, y - cy);
+    const ang = Math.atan2(y - cy, x - cx);
+
+    for (let i = st.hitRegions.length - 1; i >= 0; i--) {{
+      const reg = st.hitRegions[i];
+      if (dist >= reg.rIn && dist <= reg.rOut && angleInArc(ang, reg.a0, reg.a1)) {{
+        if (reg.kind === "panel") {{
+          st.activePanel = st.activePanel === reg.id ? null : reg.id;
+          emit({{ type: "open_panel", panel: reg.id }});
+          return;
+        }}
+        if (reg.kind === "action") {{
+          emit({{ type: "system_action", action: reg.id }});
+          return;
+        }}
+      }}
     }}
   }});
-  canvas.addEventListener("dblclick", (e) => {{
-    const rect = canvas.getBoundingClientRect();
-    const hit = findHit(e.clientX - rect.left, e.clientY - rect.top);
-    if (!hit || hit.sub !== null) return;
-    const nextId = hit.id === "core" ? null : hit.id;
-    st.viewId = nextId;
-    st.selectedId = hit.id;
-    emit({{ type: "open_system", id: nextId }});
-  }});
-  canvas.addEventListener("wheel", (e) => {{
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.08 : 0.92;
-    st.zoom = Math.max(0.55, Math.min(1.9, st.zoom * factor));
-  }}, {{ passive: false }});
 
   let rafId = 0;
   let lastTs = performance.now();
@@ -575,7 +601,7 @@ def build_hybrid_center_html(
     const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
     lastTs = now;
     st.t += dt;
-    drawFrame();
+    drawRoboticFrame();
     rafId = requestAnimationFrame(loop);
   }}
 
@@ -591,33 +617,45 @@ def build_hybrid_center_html(
       if (id && BY_ID[id]) st.selectedId = id;
     }},
     openSystem(id) {{
-      if (id && id !== "core" && BY_ID[id]) {{
-        st.viewId = id;
-        st.selectedId = id;
-      }} else {{
-        st.viewId = null;
-        st.selectedId = "core";
-      }}
+      st.viewId = id && id !== "core" && BY_ID[id] ? id : null;
     }},
-    triggerPulse(srcId, dstId) {{
-      st.pulse = {{ src: srcId, dst: dstId, ts: performance.now() }};
+    triggerPulse(_srcId, _dstId) {{
+      // Preserved for scenario compatibility
     }},
     setAmp(level) {{
       const v = Number(level);
       if (Number.isFinite(v)) st.amp = Math.max(0, Math.min(1, v));
     }},
-    setTopView(on) {{
-      st.topView = Boolean(on);
-      st.targetPitch = st.topView ? 1.45 : 0.42;
-    }},
+    setTopView(_on) {{}},
     setState(name) {{
       st.sysState = String(name || "IDLE").toUpperCase();
-      statePill.textContent = "STATO · " + st.sysState;
+      stateBadge.textContent = "STATO · " + st.sysState;
     }},
     setStats(cpu, ram, gpu) {{
-      if (cpu !== null && cpu !== undefined && Number.isFinite(Number(cpu))) st.cpu = Number(cpu);
-      if (ram !== null && ram !== undefined && Number.isFinite(Number(ram))) st.ram = Number(ram);
-      if (gpu !== null && gpu !== undefined && Number.isFinite(Number(gpu))) st.gpu = Number(gpu);
+      if (cpu !== null && cpu !== undefined && Number.isFinite(Number(cpu))) {{
+        st.metrics.CPU = {{ pct: Number(cpu), text: Math.round(Number(cpu)) + "%" }};
+      }}
+      if (ram !== null && ram !== undefined && Number.isFinite(Number(ram))) {{
+        st.metrics.MEM = {{ pct: Number(ram), text: Math.round(Number(ram)) + "%" }};
+      }}
+      if (gpu !== null && gpu !== undefined && Number.isFinite(Number(gpu))) {{
+        st.metrics.GPU = {{ pct: Number(gpu), text: Math.round(Number(gpu)) + "%" }};
+      }}
+    }},
+    setFullStats(metrics) {{
+      if (!metrics || typeof metrics !== "object") return;
+      METRIC_ORDER.forEach((k) => {{
+        const entry = metrics[k];
+        if (entry && typeof entry === "object") {{
+          st.metrics[k] = {{
+            pct: Number.isFinite(Number(entry.pct)) ? Number(entry.pct) : 0,
+            text: String(entry.text !== undefined ? entry.text : "N/D"),
+          }};
+        }}
+      }});
+    }},
+    setActivePanel(panelId) {{
+      st.activePanel = panelId ? String(panelId) : null;
     }},
     setPaused(paused) {{
       st.paused = Boolean(paused);
@@ -679,9 +717,9 @@ class HybridHtmlCenterView(QWebEngineView):
         self._pending_calls: dict[str, tuple[Any, ...]] = {}
 
         page = _HybridCenterPage(self, on_message)
-        page.setBackgroundColor(QColor("#00060a"))
+        page.setBackgroundColor(QColor("#000000"))
         self.setPage(page)
-        self.setMinimumSize(320, 260)
+        self.setMinimumSize(360, 300)
 
         self._js_dispatch_sig.connect(
             self._execute_js_on_gui_thread, Qt.ConnectionType.QueuedConnection
@@ -770,6 +808,12 @@ class HybridHtmlCenterView(QWebEngineView):
 
     def set_stats(self, cpu: Any, ram: Any, gpu: Any) -> None:
         self._call_js("setStats", cpu, ram, gpu)
+
+    def set_full_stats(self, metrics: dict[str, dict[str, Any]]) -> None:
+        self._call_js("setFullStats", metrics)
+
+    def set_active_panel(self, panel: str | None) -> None:
+        self._call_js("setActivePanel", panel)
 
     def set_paused(self, paused: bool) -> None:
         self._call_js("setPaused", bool(paused))

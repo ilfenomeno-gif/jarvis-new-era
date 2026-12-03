@@ -312,7 +312,7 @@ class NativeOrbitalCanvas(QWidget):
         try:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             w, h = self.width(), self.height()
-            painter.fillRect(0, 0, w, h, QColor("#00060a"))
+            painter.fillRect(0, 0, w, h, QColor("#000000"))
             self._hit_targets.clear()
 
             if self.low_cpu and self._safe_pixmap is not None and not self._safe_pixmap.isNull():
@@ -474,30 +474,30 @@ class NativeJarvisHud(QWidget):
         self.setObjectName("NativeJarvisHud")
         self.setStyleSheet(
             """
-            QWidget#NativeJarvisHud { background: #00060a; color: #8ffcff; }
+            QWidget#NativeJarvisHud { background: #000000; color: #c8ebff; }
             QFrame.HudCard {
-                background: #021018;
-                border: 1px solid #14607a;
+                background: #050b12;
+                border: 1px solid #2b6b96;
                 border-radius: 6px;
             }
             QPushButton {
-                background: #041824; color: #00d4ff;
-                border: 1px solid #14607a; border-radius: 4px;
+                background: #081829; color: #79c4f2;
+                border: 1px solid #2b6b96; border-radius: 4px;
                 padding: 4px 9px; font-family: 'Courier New'; font-size: 11px; font-weight: bold;
             }
-            QPushButton:hover { border-color: #00d4ff; background: #07283b; }
-            QPushButton:checked { background: #ff6b00; color: #021018; border-color: #ff6b00; }
+            QPushButton:hover { border-color: #79c4f2; background: #0d2742; color: #ffffff; }
+            QPushButton:checked { background: #3a86b7; color: #000000; border-color: #8fe3ff; }
             QListWidget, QTextBrowser, QLineEdit, QComboBox {
-                background: #010d14; color: #8ffcff;
-                border: 1px solid #14607a; border-radius: 4px;
+                background: #02060b; color: #c8ebff;
+                border: 1px solid #2b6b96; border-radius: 4px;
                 font-family: 'Courier New'; font-size: 12px;
             }
-            QTabWidget::pane { border: 1px solid #14607a; background: #021018; }
+            QTabWidget::pane { border: 1px solid #2b6b96; background: #050b12; }
             QTabBar::tab {
-                background: #010d14; color: #7aa5b6; padding: 5px 8px;
-                border: 1px solid #14607a; font-family: 'Courier New'; font-size: 10px; font-weight: bold;
+                background: #03080e; color: #6a96b5; padding: 5px 8px;
+                border: 1px solid #2b6b96; font-family: 'Courier New'; font-size: 10px; font-weight: bold;
             }
-            QTabBar::tab:selected { background: #00d4ff; color: #00060a; }
+            QTabBar::tab:selected { background: #3a86b7; color: #000000; }
             """
         )
 
@@ -520,6 +520,7 @@ class NativeJarvisHud(QWidget):
 
         self._left_panel = self._build_left_panel()
         self._left_panel.setFixedWidth(250)
+        self._left_panel.hide()
         mid.addWidget(self._left_panel)
 
         center_col = QVBoxLayout()
@@ -540,13 +541,16 @@ class NativeJarvisHud(QWidget):
             self._center_stack.addWidget(self.html_center)
             self._center_stack.setCurrentWidget(self.html_center)
             self.orbital.stop_timer()
-        center_col.addWidget(self._center_stack, stretch=1)
+        center_col.addWidget(self._center_stack, stretch=3)
         self._detail_card = self._build_detail_card()
         center_col.addWidget(self._detail_card)
+        self._chat_panel = self._build_bottom_chat_panel()
+        center_col.addWidget(self._chat_panel, stretch=1)
         mid.addLayout(center_col, stretch=1)
 
         self._right_panel = self._build_right_panel()
         self._right_panel.setFixedWidth(365)
+        self._right_panel.hide()
         mid.addWidget(self._right_panel)
 
         root.addLayout(mid, stretch=1)
@@ -597,13 +601,13 @@ class NativeJarvisHud(QWidget):
 
         self._dot_left = QPushButton("● Metriche")
         self._dot_left.setCheckable(True)
-        self._dot_left.setChecked(True)
+        self._dot_left.setChecked(False)
         self._dot_left.toggled.connect(self._left_panel_toggle)
         lay.addWidget(self._dot_left)
 
-        self._dot_right = QPushButton("● Chat/Dati")
+        self._dot_right = QPushButton("● Pannelli")
         self._dot_right.setCheckable(True)
-        self._dot_right.setChecked(True)
+        self._dot_right.setChecked(False)
         self._dot_right.toggled.connect(self._right_panel_toggle)
         lay.addWidget(self._dot_right)
 
@@ -689,46 +693,78 @@ class NativeJarvisHud(QWidget):
         lay.addWidget(self._pop_mechs)
         return card
 
+    def _build_bottom_chat_panel(self) -> QFrame:
+        panel = QFrame()
+        panel.setProperty("class", "HudCard")
+        panel.setMaximumHeight(195)
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(10, 6, 10, 6)
+        lay.setSpacing(4)
+
+        self._chat_view = QTextBrowser()
+        self._chat_view.setOpenExternalLinks(False)
+        lay.addWidget(self._chat_view, stretch=1)
+
+        in_row = QHBoxLayout()
+        self._chat_input = QLineEdit()
+        self._chat_input.setPlaceholderText("Scrivi a JARVIS…")
+        self._chat_input.returnPressed.connect(self._submit_chat)
+        in_row.addWidget(self._chat_input, stretch=1)
+        self._chat_send = QPushButton("▶ INVIA")
+        self._chat_send.clicked.connect(self._submit_chat)
+        in_row.addWidget(self._chat_send)
+        lay.addLayout(in_row)
+
+        foot_row = QHBoxLayout()
+        self._task_label = QLabel("TaskRunner: 0% - idle")
+        self._task_label.setStyleSheet("color: #6a96b5; font-size: 10px;")
+        foot_row.addWidget(self._task_label)
+        self._task_bar = QProgressBar()
+        self._task_bar.setRange(0, 100)
+        self._task_bar.setValue(0)
+        self._task_bar.setTextVisible(False)
+        self._task_bar.setFixedHeight(5)
+        self._task_bar.setStyleSheet(
+            "QProgressBar { background: #020810; border: 0; } "
+            "QProgressBar::chunk { background: #5ea8dc; }"
+        )
+        foot_row.addWidget(self._task_bar, stretch=1)
+        lay.addLayout(foot_row)
+        return panel
+
     def _build_right_panel(self) -> QFrame:
         frame = QFrame()
         frame.setProperty("class", "HudCard")
         lay = QVBoxLayout(frame)
         lay.setContentsMargins(6, 6, 6, 6)
 
+        drawer_head = QHBoxLayout()
+        drawer_title = QLabel("PANNELLO CONTROLLO")
+        drawer_title.setStyleSheet("color: #79c4f2; font-size: 11px; font-weight: bold;")
+        drawer_head.addWidget(drawer_title)
+        drawer_head.addStretch(1)
+        close_drawer_btn = QPushButton("×")
+        close_drawer_btn.clicked.connect(lambda: self.open_side_panel(None))
+        drawer_head.addWidget(close_drawer_btn)
+        lay.addLayout(drawer_head)
+
         self.tabs = QTabWidget()
         lay.addWidget(self.tabs)
 
-        # Tab 1: CHAT
+        # Tab 1: CHAT shortcut note (live chat lives directly below the central ring)
         chat_tab = QWidget()
         chat_lay = QVBoxLayout(chat_tab)
-        chat_lay.setSpacing(6)
-        self._chat_view = QTextBrowser()
-        self._chat_view.setOpenExternalLinks(False)
-        chat_lay.addWidget(self._chat_view, stretch=1)
-
-        in_row = QHBoxLayout()
-        self._chat_input = QLineEdit()
-        self._chat_input.setPlaceholderText("Chiedi a Jarvis")
-        self._chat_input.returnPressed.connect(self._submit_chat)
-        in_row.addWidget(self._chat_input, stretch=1)
-        self._chat_send = QPushButton("▶")
-        self._chat_send.clicked.connect(self._submit_chat)
-        in_row.addWidget(self._chat_send)
-        chat_lay.addLayout(in_row)
-
-        self._task_label = QLabel("TaskRunner: 0% - idle")
-        self._task_label.setStyleSheet("color: #7aa5b6; font-size: 11px;")
-        chat_lay.addWidget(self._task_label)
-        self._task_bar = QProgressBar()
-        self._task_bar.setRange(0, 100)
-        self._task_bar.setValue(0)
-        self._task_bar.setTextVisible(False)
-        self._task_bar.setFixedHeight(6)
-        self._task_bar.setStyleSheet(
-            "QProgressBar { background: #010d14; border: 0; } "
-            "QProgressBar::chunk { background: #ff6b00; }"
+        chat_lay.setSpacing(8)
+        chat_note = QLabel(
+            "La chat principale di JARVIS è sempre visibile sotto il cerchio centrale."
         )
-        chat_lay.addWidget(self._task_bar)
+        chat_note.setWordWrap(True)
+        chat_note.setStyleSheet("color: #c8ebff; font-size: 12px;")
+        chat_lay.addWidget(chat_note)
+        focus_btn = QPushButton("Vai alla Chat")
+        focus_btn.clicked.connect(lambda: self._chat_input.setFocus())
+        chat_lay.addWidget(focus_btn)
+        chat_lay.addStretch(1)
         self.tabs.addTab(chat_tab, "CHAT")
 
         # Tab 2: DATI
@@ -898,8 +934,43 @@ class NativeJarvisHud(QWidget):
             "Centro HTML5 riavviato troppo spesso: attivo fallback PyQt6 nativo."
         )
 
+    def open_side_panel(self, panel_id: str | None) -> None:
+        """Open, switch, or toggle the side drawer for ``dati``, ``sistema``, or ``plugins``."""
+        mapping = {"chat": 0, "dati": 1, "sistema": 2, "plugins": 3}
+        key = str(panel_id or "").strip().lower()
+        if not key or key not in mapping:
+            self._right_panel.setVisible(False)
+            self._dot_right.blockSignals(True)
+            self._dot_right.setChecked(False)
+            self._dot_right.blockSignals(False)
+            if self.html_center is not None:
+                self.html_center.set_active_panel(None)
+            return
+
+        target_idx = mapping[key]
+        if not self._right_panel.isHidden() and self.tabs.currentIndex() == target_idx:
+            self.open_side_panel(None)
+            return
+        self.tabs.setCurrentIndex(target_idx)
+        self._right_panel.setVisible(True)
+        self._dot_right.blockSignals(True)
+        self._dot_right.setChecked(True)
+        self._dot_right.blockSignals(False)
+        if self.html_center is not None:
+            self.html_center.set_active_panel(key)
+
     def _handle_html_center_message(self, payload: dict[str, Any]) -> None:
         kind = str(payload.get("type", "")).strip()
+        if kind == "open_panel":
+            self.open_side_panel(str(payload.get("panel") or ""))
+            return
+        if kind == "system_action":
+            action = str(payload.get("action") or "").strip().lower()
+            if action == "toggle_2d_safe":
+                self._low_cpu_btn.click()
+            elif action:
+                self._dispatch_system_action(action)
+            return
         if kind == "pick":
             mid = payload.get("id")
             if mid:
@@ -923,13 +994,18 @@ class NativeJarvisHud(QWidget):
 
     def _right_panel_toggle(self, visible: bool) -> None:
         self._right_panel.setVisible(visible)
+        if not visible and self.html_center is not None:
+            self.html_center.set_active_panel(None)
 
     def _bar_toggle(self, visible: bool) -> None:
         self._bar_frame.setVisible(visible)
 
     def set_hud_visible(self, visible: bool) -> None:
-        for w in (self._header_frame, self._left_panel, self._right_panel, self._bar_frame):
+        for w in (self._header_frame, self._chat_panel, self._bar_frame):
             w.setVisible(visible)
+        if not visible:
+            self._left_panel.setVisible(False)
+            self._right_panel.setVisible(False)
         self._restore_btn.setVisible(not visible)
         if self.html_center is not None:
             self.html_center.set_paused(not visible or self._low_cpu_btn.isChecked())
@@ -1182,6 +1258,12 @@ class NativeJarvisHud(QWidget):
             self._symbiosis_label.setPlainText(json.dumps(symbiosis, indent=2, ensure_ascii=False))
         if self.html_center is not None:
             self.html_center.set_stats(s.get("cpu"), s.get("ram"), s.get("gpu"))
+            if hasattr(self.html_center, "set_full_stats"):
+                full_metrics = {
+                    key: {"pct": g._pct, "text": g._text}
+                    for key, g in self._gauges.items()
+                }
+                self.html_center.set_full_stats(full_metrics)
 
     def handle_command(self, action: str, **kwargs: Any) -> bool:
         if action == "open_system":

@@ -1898,6 +1898,11 @@ class MainWindow(QMainWindow):
     def _close_native_whiteboard(self) -> None:
         self._hud_cam_stack.setCurrentWidget(self._active_hud_widget())
 
+    def _open_native_whiteboard(self) -> None:
+        board = getattr(self, "_native_whiteboard", None)
+        if board is not None:
+            self._hud_cam_stack.setCurrentWidget(board)
+
     def _on_native_study_board_command(self, payload: dict) -> None:
         action = str(payload.get("action", "")).strip()
         if action == "study_board_close":
@@ -3674,6 +3679,8 @@ class MainWindow(QMainWindow):
             "audio": "_open_audio_devices",
             "memory": "_open_memory_panel",
             "plugins": "_open_plugin_manager",
+            "gev": "show_gev_tab",
+            "whiteboard": "_open_native_whiteboard",
         }
         key = str(action).strip().lower()
         method = dispatch.get(key)

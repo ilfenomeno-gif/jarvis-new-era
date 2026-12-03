@@ -201,6 +201,32 @@ def test_hybrid_center_html_offline_and_valid_js(tmp_path):
     assert "https://" not in html
     assert "http://" not in html
     assert "window.jarvisStage" in html
+    assert "#000000" in html
+    for token in (
+        "JARVIS",
+        "DATI",
+        "SISTEMA",
+        "PLUGINS",
+        "CPU",
+        "MEM",
+        "NET",
+        "GPU",
+        "TMP",
+        "UP",
+        "PROC",
+        "OS",
+        "REMOTE CONTROL",
+        "FULLSCREEN",
+        "CREATE DESKTOP SHORTCUT",
+        "AUTO-START: OFF",
+        "CUSTOMISE ASSISTANT",
+        "AUDIO DEVICES",
+        "MEMORY",
+        "OFFLINE DICTATION",
+        "GOD'S EYE VIEW",
+        "LAVAGNA",
+    ):
+        assert token in html
     for mod in MODULES:
         assert mod["id"] in html
 
@@ -259,6 +285,12 @@ def test_native_hud_hybrid_center_bridge_and_safe_fallback(monkeypatch):
         def set_stats(self, cpu, ram, gpu):
             calls.append(("set_stats", (cpu, ram, gpu)))
 
+        def set_full_stats(self, metrics):
+            calls.append(("set_full_stats", (sorted(metrics.keys()),)))
+
+        def set_active_panel(self, panel):
+            calls.append(("set_active_panel", (panel,)))
+
         def set_paused(self, paused):
             calls.append(("set_paused", (paused,)))
 
@@ -288,6 +320,17 @@ def test_native_hud_hybrid_center_bridge_and_safe_fallback(monkeypatch):
         assert ("set_state", ("THINKING",)) in calls
         hud.update_stats({"cpu": 55, "ram": 62, "gpu": 18})
         assert ("set_stats", (55, 62, 18)) in calls
+        assert any(name == "set_full_stats" for name, _ in calls)
+
+        # Panel drawer starts hidden and opens onto the clicked robotic ring panel
+        assert hud._right_panel.isHidden() is True
+        hud._handle_html_center_message({"type": "open_panel", "panel": "dati"})
+        assert hud._right_panel.isHidden() is False
+        assert hud.tabs.currentIndex() == 1
+        assert ("set_active_panel", ("dati",)) in calls
+        hud._handle_html_center_message({"type": "open_panel", "panel": "dati"})
+        assert hud._right_panel.isHidden() is True
+        assert ("set_active_panel", (None,)) in calls
 
         # 2D Safe button switches to native QPainter canvas and pauses HTML center
         hud._low_cpu_btn.click()
@@ -443,3 +486,39 @@ def test_2d_safe_mode_loads_and_renders_jarvis_image(monkeypatch):
     finally:
         canvas.stop_timer()
         canvas.close()
+
+
+def test_robotic_ring_actions_and_main_window_dispatch(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication
+
+    import ui as ui_module
+    from ui_components.native_hud import NativeJarvisHud
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    assert app is not None
+
+    actions: list[str] = []
+    hud = NativeJarvisHud(use_html_center=False, on_system_action=actions.append)
+    try:
+        hud._handle_html_center_message({"type": "system_action", "action": "gev"})
+        hud._handle_html_center_message({"type": "system_action", "action": "whiteboard"})
+        assert actions == ["gev", "whiteboard"]
+
+        assert hud.orbital.low_cpu is False
+        hud._handle_html_center_message({"type": "system_action", "action": "toggle_2d_safe"})
+        assert hud.orbital.low_cpu is True
+    finally:
+        hud.stop_timers()
+        hud.close()
+
+    # MainWindow._system_action routes "gev" and "whiteboard"
+    called: list[str] = []
+    fake_win = SimpleNamespace(
+        show_gev_tab=lambda: called.append("show_gev_tab"),
+        _open_native_whiteboard=lambda: called.append("open_whiteboard"),
+        _log_sig=SimpleNamespace(emit=lambda msg: called.append(f"ERR:{msg}")),
+    )
+    ui_module.MainWindow._system_action(fake_win, "gev")
+    ui_module.MainWindow._system_action(fake_win, "whiteboard")
+    assert called == ["show_gev_tab", "open_whiteboard"]
