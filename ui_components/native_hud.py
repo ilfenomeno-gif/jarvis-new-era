@@ -1353,6 +1353,52 @@ class NativeJarvisHud(QWidget):
         if action == "map_view":
             self.set_hud_visible(True)
             return True
+        if action == "open_ring":
+            ring = kwargs.get("ring")
+            section = kwargs.get("section")
+            sub_index = kwargs.get("sub_index")
+            if self.html_center is not None and hasattr(self.html_center, "open_ring"):
+                self.html_center.open_ring(ring, section=section, sub_index=sub_index)
+            if ring:
+                self._log_label.setText(f"Anello aperto: {str(ring).upper()}")
+            return True
+        if action == "close_ring":
+            if self.html_center is not None and hasattr(self.html_center, "close_ring"):
+                self.html_center.close_ring()
+            self.open_side_panel(None)
+            self._log_label.setText("Anelli chiusi.")
+            return True
+        if action == "zoom":
+            if self.html_center is not None and hasattr(self.html_center, "set_zoom"):
+                self.html_center.set_zoom(
+                    level=kwargs.get("level"),
+                    delta=kwargs.get("delta"),
+                    reset=bool(kwargs.get("reset", False)),
+                )
+            return True
+        if action == "open_panel":
+            panel = str(kwargs.get("panel") or "").strip().lower()
+            self.open_side_panel(None if panel in {"", "close", "none"} else panel)
+            return True
+        if action == "toggle_2d_safe":
+            on = kwargs.get("on")
+            if isinstance(on, bool):
+                self._low_cpu_btn.setChecked(on)
+            else:
+                self._low_cpu_btn.click()
+            return True
+        if action == "ring_action":
+            target = str(kwargs.get("target") or "").strip().lower()
+            if target == "toggle_2d_safe":
+                self._low_cpu_btn.click()
+                return True
+            if target == "export_json":
+                self.export_data_json()
+                return True
+            if target:
+                self._dispatch_system_action(target)
+                return True
+            return False
         if action == "top_view":
             on = self.orbital.set_top_view(kwargs.get("on"))
             self._top_btn.setChecked(on)

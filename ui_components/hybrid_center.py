@@ -1004,6 +1004,62 @@ def build_hybrid_center_html(
       st.activeSecIdx = null;
       st.activeSubIdx = null;
     }},
+    openRing(ringId, section, subIndex) {{
+      const key = String(ringId || "").trim().toLowerCase();
+      if (!key || key === "close" || key === "none") {{
+        st.openArc = null;
+        st.activeSecIdx = null;
+        st.activeSubIdx = null;
+        st.detailText = "";
+        return;
+      }}
+      st.openArc = key;
+      st.activeSecIdx = null;
+      st.activeSubIdx = null;
+      const secs = buildArcSections(key);
+      if (section !== null && section !== undefined && section !== "") {{
+        let idx = -1;
+        if (typeof section === "number" && Number.isInteger(section)) {{
+          if (section >= 0 && section < secs.length) idx = section;
+        }} else {{
+          const q = String(section).trim().toLowerCase();
+          idx = secs.findIndex(
+            (s) =>
+              String(s.id || "").toLowerCase() === q ||
+              String(s.label || "").toLowerCase().includes(q)
+          );
+        }}
+        if (idx >= 0 && secs[idx]) {{
+          st.activeSecIdx = idx;
+          st.detailText = secs[idx].label || "";
+          const items = Array.isArray(secs[idx].items) ? secs[idx].items : [];
+          if (
+            typeof subIndex === "number" &&
+            Number.isInteger(subIndex) &&
+            subIndex >= 0 &&
+            subIndex < items.length
+          ) {{
+            st.activeSubIdx = subIndex;
+            st.detailText = String(items[subIndex]);
+          }}
+        }}
+      }} else {{
+        st.detailText = key.toUpperCase() + " · Seleziona un punto dall'arco";
+      }}
+    }},
+    setZoom(level, delta, reset) {{
+      if (reset) {{
+        resetView();
+        return;
+      }}
+      if (typeof level === "number" && Number.isFinite(level)) {{
+        setZoom(level);
+        return;
+      }}
+      if (typeof delta === "number" && Number.isFinite(delta)) {{
+        setZoom(st.targetZoom + delta);
+      }}
+    }},
     setPaused(paused) {{
       st.paused = Boolean(paused);
       if (!st.paused) ensureRunning();
@@ -1170,6 +1226,26 @@ class HybridHtmlCenterView(QWebEngineView):
 
     def set_active_panel(self, panel: str | None) -> None:
         self._call_js("setActivePanel", panel)
+
+    def open_ring(
+        self,
+        ring_id: str | None,
+        section: int | str | None = None,
+        sub_index: int | None = None,
+    ) -> None:
+        self._call_js("openRing", ring_id, section, sub_index)
+
+    def close_ring(self) -> None:
+        self._call_js("openRing", None, None, None)
+
+    def set_zoom(
+        self,
+        *,
+        level: float | None = None,
+        delta: float | None = None,
+        reset: bool = False,
+    ) -> None:
+        self._call_js("setZoom", level, delta, bool(reset))
 
     def set_paused(self, paused: bool) -> None:
         self._call_js("setPaused", bool(paused))

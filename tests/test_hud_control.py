@@ -86,3 +86,36 @@ def test_hud_html_handles_command():
     assert "function handleCommand" in html
     assert 'openSystem(m.id)' in html
     assert "run(m.scenario)" in html
+
+
+def test_robotic_ring_actions_validation_and_dispatch():
+    p = _Player()
+    assert hc.hud_control(
+        {"action": "open_ring", "ring": "dati", "section": "moduli", "sub_index": 2},
+        player=p,
+    ).startswith("status=done")
+    assert p.commands[-1] == (
+        "open_ring",
+        {"ring": "dati", "section": "moduli", "sub_index": 2},
+    )
+    assert hc.hud_control({"action": "open_ring", "ring": "bad"}, player=p).startswith("status=failed")
+
+    assert hc.hud_control({"action": "close_ring"}, player=p).startswith("status=done")
+    assert p.commands[-1] == ("close_ring", {})
+
+    assert hc.hud_control({"action": "zoom", "level": 1.6}, player=p).startswith("status=done")
+    assert p.commands[-1] == ("zoom", {"level": 1.6})
+    assert hc.hud_control({"action": "zoom", "reset": True}, player=p).startswith("status=done")
+    assert p.commands[-1] == ("zoom", {"reset": True})
+    assert hc.hud_control({"action": "zoom"}, player=p).startswith("status=failed")
+
+    assert hc.hud_control({"action": "open_panel", "panel": "sistema"}, player=p).startswith("status=done")
+    assert p.commands[-1] == ("open_panel", {"panel": "sistema"})
+    assert hc.hud_control({"action": "open_panel", "panel": "invalid"}, player=p).startswith("status=failed")
+
+    assert hc.hud_control({"action": "toggle_2d_safe", "on": True}, player=p).startswith("status=done")
+    assert p.commands[-1] == ("toggle_2d_safe", {"on": True})
+
+    assert hc.hud_control({"action": "ring_action", "target": "whiteboard"}, player=p).startswith("status=done")
+    assert p.commands[-1] == ("ring_action", {"target": "whiteboard"})
+    assert hc.hud_control({"action": "ring_action", "target": "unknown"}, player=p).startswith("status=failed")

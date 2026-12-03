@@ -234,6 +234,7 @@ def test_hybrid_center_html_offline_and_valid_js(tmp_path):
         "autoFit",
         "setTransform",
         "ResizeObserver",
+        "openRing",
     ):
         assert token in html
     for mod in MODULES:
@@ -603,3 +604,120 @@ def test_render_panels_hides_legacy_chrome_for_native_hud_and_live_stats(monkeyp
     finally:
         native_hud.stop_timers()
         native_hud.close()
+
+
+def test_jarvis_handle_native_hud_command_drives_rings_and_zoom(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication, QWidget
+
+    import ui as ui_module
+    import ui_components.native_hud as native_hud_mod
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    assert app is not None
+
+    ring_calls: list[tuple[str, tuple]] = []
+    sys_actions: list[str] = []
+
+    class FakeCenter(QWidget):
+        def __init__(self, modules, deps, data_sections=None, *, on_message, on_fatal_fallback=None, parent=None):
+            super().__init__(parent)
+
+        def pick(self, _mid):
+            pass
+
+        def open_system(self, _mid):
+            pass
+
+        def trigger_pulse(self, _src, _dst):
+            pass
+
+        def set_amp(self, _level):
+            pass
+
+        def set_top_view(self, _on):
+            pass
+
+        def set_state(self, _state):
+            pass
+
+        def set_stats(self, _cpu, _ram, _gpu):
+            pass
+
+        def set_full_stats(self, _metrics):
+            pass
+
+        def set_plugins(self, _items):
+            pass
+
+        def set_active_panel(self, panel):
+            ring_calls.append(("set_active_panel", (panel,)))
+
+        def open_ring(self, ring_id, section=None, sub_index=None):
+            ring_calls.append(("open_ring", (ring_id, section, sub_index)))
+
+        def close_ring(self):
+            ring_calls.append(("close_ring", ()))
+
+        def set_zoom(self, *, level=None, delta=None, reset=False):
+            ring_calls.append(("set_zoom", (level, delta, reset)))
+
+        def set_paused(self, _paused):
+            pass
+
+        def shutdown(self):
+            pass
+
+    monkeypatch.setattr(native_hud_mod, "HybridHtmlCenterView", FakeCenter)
+    hud = native_hud_mod.NativeJarvisHud(
+        use_html_center=True,
+        on_system_action=sys_actions.append,
+    )
+    try:
+        assert hud.handle_command("open_ring", ring="dati", section="moduli", sub_index=1) is True
+        assert ("open_ring", ("dati", "moduli", 1)) in ring_calls
+
+        assert hud.handle_command("zoom", level=1.5) is True
+        assert ("set_zoom", (1.5, None, False)) in ring_calls
+
+        assert hud.handle_command("open_panel", panel="sistema") is True
+        assert hud._right_panel.isHidden() is False
+        assert hud.tabs.currentIndex() == 2
+
+        assert hud.handle_command("toggle_2d_safe", on=True) is True
+        assert hud.is_html_center_active is False
+
+        assert hud.handle_command("toggle_2d_safe", on=False) is True
+        assert hud.is_html_center_active is True
+
+        assert hud.handle_command("ring_action", target="gev") is True
+        assert sys_actions == ["gev"]
+
+        assert hud.handle_command("close_ring") is True
+        assert ("close_ring", ()) in ring_calls
+        assert hud._right_panel.isHidden() is True
+    finally:
+        hud.stop_timers()
+        hud.close()
+
+    emitted: list[dict] = []
+    fake_jarvis = SimpleNamespace(
+        _win=SimpleNamespace(_native_hud_cmd_sig=SimpleNamespace(emit=emitted.append))
+    )
+    for act, kw in (
+        ("open_ring", {"ring": "sistema"}),
+        ("close_ring", {}),
+        ("zoom", {"delta": 0.25}),
+        ("open_panel", {"panel": "dati"}),
+        ("toggle_2d_safe", {"on": True}),
+        ("ring_action", {"target": "whiteboard"}),
+    ):
+        assert ui_module.JarvisUI.handle_native_hud_command(fake_jarvis, act, **kw) is True
+    assert [item["action"] for item in emitted] == [
+        "open_ring",
+        "close_ring",
+        "zoom",
+        "open_panel",
+        "toggle_2d_safe",
+        "ring_action",
+    ]

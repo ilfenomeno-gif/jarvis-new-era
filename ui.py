@@ -4934,6 +4934,12 @@ class JarvisUI:
             "set_task",
             "map_view",
             "top_view",
+            "open_ring",
+            "close_ring",
+            "zoom",
+            "open_panel",
+            "toggle_2d_safe",
+            "ring_action",
         }:
             self._win._native_hud_cmd_sig.emit({"action": action, **kwargs})
             return True
