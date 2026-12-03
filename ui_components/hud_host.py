@@ -174,6 +174,11 @@ def on_hud_browser_load_finished(window, succeeded: bool) -> None:
     window._header_panel.hide()
     window._content_panel.hide()
     window._footer_panel.hide()
+    if succeeded:
+        for attr in ("_hud_reload_timer", "_clock_tmr"):
+            timer = getattr(window, attr, None)
+            if timer is not None and hasattr(timer, "stop"):
+                timer.stop()
     window.setWindowTitle("JARVIS VII · IRIS")
     window._center_split.setSizes([window._center_split.height(), 0])
     if not succeeded:

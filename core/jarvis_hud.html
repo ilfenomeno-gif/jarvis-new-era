@@ -6,7 +6,7 @@
 <title>JARVIS Mark-LIV · Mappa 3D</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;800&family=Rajdhani:wght@400;600&display=swap">
 <style>
-:root{--bg:#00060a;--panel:rgba(1,13,20,.72);--line:#14607a;--cy:#00d4ff;--am:#ff6b00;--tx:#8ffcff;--dim:#7aa5b6;color-scheme:dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+:root{--bg:#00060a;--panel:rgba(1,13,20,.90);--line:#14607a;--cy:#00d4ff;--am:#ff6b00;--tx:#8ffcff;--dim:#7aa5b6;--hud-scale:1;color-scheme:dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
 *{box-sizing:border-box;margin:0}
 html,body{height:100%;background:var(--bg);color:var(--tx);font-family:Rajdhani,"Segoe UI",sans-serif;overflow:hidden}
 canvas#gl{position:fixed;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}
@@ -16,8 +16,7 @@ body.hud-hidden #pop{display:none!important}
 body.hud-hidden #hudRestore{display:block}
 .hud{position:fixed;inset:0;z-index:20;display:grid;grid-template-columns:minmax(200px,250px) 1fr minmax(300px,390px);grid-template-rows:auto 1fr auto;gap:12px;padding:calc(12px + env(safe-area-inset-top,0px)) 12px calc(12px + env(safe-area-inset-bottom,0px));pointer-events:none}
 body.hud-panel-left-hidden #left,body.hud-panel-info-hidden #info,body.hud-panel-bar-hidden #bar{visibility:hidden!important;opacity:0!important;pointer-events:none!important}
-.hud>.panel{contain:layout style paint}
-.panel{pointer-events:auto;background:var(--panel);border:1px solid var(--line);backdrop-filter:blur(8px);clip-path:polygon(0 0,calc(100% - 14px) 0,100% 14px,100% 100%,14px 100%,0 calc(100% - 14px));padding:12px 15px;overflow:auto;box-shadow:inset 0 0 30px rgba(77,243,255,.06)}
+.panel{pointer-events:auto;background:var(--panel);border:1px solid var(--line);clip-path:polygon(0 0,calc(100% - 14px) 0,100% 14px,100% 100%,14px 100%,0 calc(100% - 14px));padding:12px 15px;overflow:auto;box-shadow:inset 0 0 24px rgba(77,243,255,.06);transform:translateZ(0);backface-visibility:hidden}
 h1{font:800 14px Orbitron,sans-serif;letter-spacing:.16em;color:var(--cy)}
 h2{font:500 11px Orbitron,sans-serif;letter-spacing:.12em;color:var(--am);margin-bottom:8px}
 header{grid-column:1/4;display:flex;justify-content:space-between;align-items:center;gap:12px;pointer-events:auto}
@@ -97,7 +96,7 @@ body.iris-mode #hudRestore,body.iris-mode #pop{display:none!important}
 .g{text-align:center;font-size:11px;letter-spacing:.05em;color:var(--dim);line-height:1}
 .g svg{width:100%;max-width:46px;display:block;margin:0 auto 3px;overflow:visible}
 .g circle{fill:none;stroke-width:4}.g .bg{stroke:rgba(0,212,255,.15)}
-.g .fg{stroke:var(--cy);stroke-linecap:round;transform:rotate(-90deg);transform-origin:50% 50%;transition:stroke-dashoffset .6s,stroke .6s;filter:drop-shadow(0 0 3px currentColor)}
+.g .fg{stroke:var(--cy);stroke-linecap:round;transform:rotate(-90deg);transform-origin:50% 50%}
 .g text{font:600 9px Orbitron,sans-serif;fill:var(--tx);text-anchor:middle;dominant-baseline:central}
 #tr{margin-top:8px;font-size:14px;color:var(--dim)}#tr span{color:var(--tx)}
 #trb{height:4px;background:rgba(0,212,255,.15);margin-top:4px}#trb i{display:block;height:100%;width:0;background:var(--am);transition:width .4s}
@@ -317,10 +316,10 @@ M.forEach(m=>{const li=document.createElement("li");if(m.g)li.className="ghost";
  const t=document.createElement("div");t.className="tag";t.textContent=(m.rk?"#"+m.rk+" ":"")+m.nm;tags.appendChild(t);m.tag=t});
 function pick(id,open=true){if(open)setVisualMode("map");sel=id;psub=null;const m=by[id];M.forEach(k=>{k.li.classList.toggle("on",k.id===id);k.tag.classList.toggle("on",k.id===id)});
  if(!open)return;$("pn").textContent=m.nm;$("pp").textContent=m.p;$("ps").textContent=(m.rk?"#"+m.rk+" · ":"")+m.st;$("pd").textContent=m.d;$("pm").innerHTML=m.m.map(x=>`<li>${esc(x)}</li>`).join("");sysUI(id);if(view==="main"&&LK[id])$("log").innerHTML=`<b>${esc(m.nm)}</b> · collegato a: ${LK[id].map(x=>esc(by[x].nm)).join(", ")}`;$("pop").hidden=false;$("pop").classList.remove("min");$("pmn").textContent="−";$("pop").scrollTop=0;placePop(true);saveHudLayout()}
-let popWidth=0,popHeight=0;
+let popWidth=0,popHeight=0,popLastX=null,popLastY=null;
 function measurePop(){const p=$("pop");if(!p.hidden){popWidth=p.offsetWidth;popHeight=p.offsetHeight}}
 if(typeof ResizeObserver!=="undefined")new ResizeObserver(measurePop).observe($("pop"));
-function placePop(measure=false){const p=$("pop");if(p.hidden)return;if(measure||!popWidth||!popHeight)measurePop();const m=psub||by[sel],w=popWidth,h=popHeight,sx=m.sx||W/2,sy=m.sy||H/2;let x=sx+44,y=sy-h/2;if(x+w>W-8)x=sx-w-44;x=Math.max(8,Math.min(W-w-8,x));y=Math.max(8,Math.min(H-h-8,y));p.style.transform=`translate(${x}px,${y}px)`}
+function placePop(measure=false){const p=$("pop");if(p.hidden)return;if(measure||!popWidth||!popHeight)measurePop();const m=psub||by[sel],w=popWidth,h=popHeight,sx=m.sx||W/2,sy=m.sy||H/2;let x=sx+44,y=sy-h/2;if(x+w>W-8)x=sx-w-44;x=Math.round(Math.max(8,Math.min(W-w-8,x)));y=Math.round(Math.max(8,Math.min(H-h-8,y)));if(x!==popLastX||y!==popLastY){popLastX=x;popLastY=y;p.style.transform=`translate(${x}px,${y}px)`}}
 function sysUI(id){const el=$("psys");el.innerHTML="";
  if(id==="core"){const t=document.createElement("h2");t.textContent="SISTEMI SOLARI";el.appendChild(t);const g=document.createElement("div");g.className="sg";el.appendChild(g);
   M.filter(m=>m.id!=="core").forEach(m=>{const b=document.createElement("button");b.textContent=m.rk+" · "+m.nm;b.onclick=()=>openSystem(m.id);g.appendChild(b)})}
@@ -351,7 +350,7 @@ setInterval(()=>$("clock").textContent=new Date().toLocaleTimeString("it-IT"),10
 /* ---------- 3D ---------- */
 const T=THREE,reduce=matchMedia("(prefers-reduced-motion:reduce)").matches,K=reduce?0:1;
 const cv=$("gl");let R;try{R=new T.WebGLRenderer({canvas:cv,antialias:true})}catch(e){document.body.insertAdjacentHTML("beforeend","<p style='position:fixed;inset:40% 0 0;text-align:center'>WebGL non disponibile su questo dispositivo.</p>")}
-R.setPixelRatio(Math.min(devicePixelRatio||1,1.5));R.toneMapping=T.ACESFilmicToneMapping;R.toneMappingExposure=1.2;R.outputEncoding=T.sRGBEncoding;
+R.setPixelRatio(Math.min(devicePixelRatio||1,1));R.toneMapping=T.ACESFilmicToneMapping;R.toneMappingExposure=1.2;R.outputEncoding=T.sRGBEncoding;
 const sc=new T.Scene();sc.background=new T.Color(0x00060a);sc.fog=new T.FogExp2(0x00060a,.022);
 const cam=new T.PerspectiveCamera(48,1,.1,160);
 const cvs=(w,h)=>{const c=document.createElement("canvas");c.width=w;c.height=h;return c};
@@ -378,7 +377,7 @@ function sunPts(n,r0,r1,size,op,pl){const p=new Float32Array(n*3),c=new Float32A
  for(let k=0;k<n;k++){const u=Math.random()*2-1,a=Math.random()*6.283,r=r0+(r1-r0)*Math.pow(Math.random(),.6),s=Math.sqrt(1-u*u);p.set([r*s*Math.cos(a),r*u,r*s*Math.sin(a)],k*3);col.setHex(pal[Math.random()*5|0]).multiplyScalar(.5+.8*(1-(r-r0)/(r1-r0)));c.set([col.r,col.g,col.b],k*3)}
  const g=new T.BufferGeometry();g.setAttribute("position",new T.BufferAttribute(p,3));g.setAttribute("color",new T.BufferAttribute(c,3));
  return new T.Points(g,new T.PointsMaterial({size,map:dotC,vertexColors:true,transparent:true,opacity:op,blending:T.AdditiveBlending,depthWrite:false,sizeAttenuation:true}))}
-const ia=sunPts(2800,1,1.75,.17,.95),ib=sunPts(1100,1.3,1.5,.12,.9);mol.add(ia);mol.add(ib);
+const ia=sunPts(1600,1,1.75,.18,.95),ib=sunPts(700,1.3,1.5,.13,.9);mol.add(ia);mol.add(ib);
 // ------- orbite e pianeti -------
 const orb1=new T.Group(),orb2=new T.Group(),orb3=new T.Group();sc.add(orb1,orb2,orb3);
 const modMesh=[];
@@ -446,10 +445,10 @@ function frame(now){renderFrame=0;if(document.visibilityState==="hidden"||docume
  const pu=.5+.5*Math.sin(t*5);ia.material.size=.17+pu*.015+by.core.fl*.05;ib.material.size=.12+pu*.01+by.core.fl*.04;cl.intensity=3.2+pu*1.5;
  floorM.rotation.z=t*.04;orb1.rotation.y=t*.12;orb2.rotation.y=-t*.07;orb3.rotation.y=t*.04;
  M.forEach(m=>{m.fl=Math.max(0,m.fl-dt*1.2);if(m.id!=="core"){m.ring.rotation.z=t*.8;{const sl=view==="main"&&m.id===sel,lk=view==="main"&&LK[sel]&&LK[sel].includes(m.id),rm=m.ring.material,ps=.5+.5*Math.sin(t*6);rm.color.setHex(sl?0xff6b00:lk?0xffffff:m.g?0x4a6a78:0x00d4ff);rm.opacity=sl?1:lk?.55+.45*ps:m.g?.7:.7;m.ring.scale.setScalar(sl?1.18+.05*ps:lk?1.08+.04*ps:1)}if(m.pl)m.pl.rotation.y+=dt*.5*K;if(m.gl)m.gl.scale.setScalar(1.5+m.fl*1.8+(m.id===sel?.5:0));const p=wp(m.id,V),a=m.ln.geometry.attributes.position;a.setXYZ(0,0,0,0);a.setXYZ(1,p.x,p.y,p.z);a.needsUpdate=true;m.ln.material.opacity=m.g?.18:.16+m.fl*.7+(m.id===sel?.3:0)}
-  const q=wp(m.id,A).project(cam);m.sx=(q.x*.5+.5)*W;m.sy=(-q.y*.5+.5)*H;m.tag.style.transform=`translate(${(q.x*.5+.5)*W+14}px,${(-q.y*.5+.5)*H-8}px)`;m.tag.style.display=q.z<1&&m.id!=="core"?"":"none"});
- if(view!=="main"){M.forEach(m=>m.tag.style.display="none");const Y=SYS[view];vt+=0;const e=1-Math.pow(1-Math.min(1,vt*1.8),3);Y.G.scale.setScalar(e);Y.sa.rotation.y=t*.15;Y.sb.rotation.y=-t*.25;Y.sa.rotation.x=Math.sin(t*.2)*.3;
+  const q=wp(m.id,A).project(cam);const tx=Math.round((q.x*.5+.5)*W+14),ty=Math.round((-q.y*.5+.5)*H-8),vis=q.z<1&&m.id!=="core";m.sx=(q.x*.5+.5)*W;m.sy=(-q.y*.5+.5)*H;if(vis!==m._vis){m._vis=vis;m.tag.style.display=vis?"":"none"}if(vis&&(tx!==m._lx||ty!==m._ly)){m._lx=tx;m._ly=ty;m.tag.style.transform=`translate(${tx}px,${ty}px)`}});
+ if(view!=="main"){M.forEach(m=>{if(m._vis!==false){m._vis=false;m.tag.style.display="none"}});const Y=SYS[view];vt+=0;const e=1-Math.pow(1-Math.min(1,vt*1.8),3);Y.G.scale.setScalar(e);Y.sa.rotation.y=t*.15;Y.sb.rotation.y=-t*.25;Y.sa.rotation.x=Math.sin(t*.2)*.3;
   Y.orbs.forEach((og,i)=>{og.rotation.y=i*2.4+t*.3/(1+i*.35)});
-  Y.subs.forEach(s=>{s.mesh.rotation.y+=dt*.6*K;const q=s.g.getWorldPosition(A).project(cam);s.sx=(q.x*.5+.5)*W;s.sy=(-q.y*.5+.5)*H;s.tag.style.transform=`translate(${s.sx+12}px,${s.sy-8}px)`;s.tag.style.display=q.z<1?"":"none"})}
+  Y.subs.forEach(s=>{s.mesh.rotation.y+=dt*.6*K;const q=s.g.getWorldPosition(A).project(cam);s.sx=(q.x*.5+.5)*W;s.sy=(-q.y*.5+.5)*H;const tx=Math.round(s.sx+12),ty=Math.round(s.sy-8),vis=q.z<1;if(vis!==s._vis){s._vis=vis;s.tag.style.display=vis?"":"none"}if(vis&&(tx!==s._lx||ty!==s._ly)){s._lx=tx;s._ly=ty;s.tag.style.transform=`translate(${tx}px,${ty}px)`}})}
  else{const e=1-Math.pow(1-Math.min(1,vt*1.8),3);[core,orb1,orb2,orb3].forEach(o=>o.scale.setScalar(e))}
  vt+=dt;selRing.visible=view==="main"&&sel==="core";selRing.position.copy(wp(sel,V));selRing.lookAt(cam.position);selRing.scale.setScalar((sel==="core"?2.7:1)*(1+.06*Math.sin(t*6)));
  for(let i=pulses.length-1;i>=0;i--){const p=pulses[i];p.t+=dt/.9;if(p.t>=1){sc.remove(p.s);p.s.material.dispose();pulses.splice(i,1);continue}wp(p.a,A);wp(p.b,B);p.s.position.lerpVectors(A,B,p.t);p.s.position.y+=Math.sin(p.t*Math.PI)*.8;p.s.scale.setScalar(.7+Math.sin(p.t*Math.PI)*.5)}
@@ -458,7 +457,7 @@ function scheduleHudFrame(){if(!renderFrame&&document.visibilityState==="visible
 document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="hidden"){cancelAnimationFrame(renderFrame);renderFrame=0}else{last=performance.now();lastRender=0;scheduleHudFrame()}})
 
 const esc=x=>x.replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c])),norm=x=>x.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g,"");
-const TB=[...document.querySelectorAll("#tabs button")];TB.forEach(b=>b.onclick=()=>{TB.forEach(x=>x.classList.toggle("on",x===b));["chat","dati","sistema","plugins"].forEach(i=>$(i).hidden=i!==b.dataset.t)});
+const TB=[...document.querySelectorAll("#tabs button")];TB.forEach(b=>b.onclick=()=>{TB.forEach(x=>x.classList.toggle("on",x===b));["chat","dati","sistema","plugins"].forEach(i=>$(i).hidden=i!==b.dataset.t);if(b.dataset.t==="sistema"&&typeof syncSymbiosisStatus==="function")syncSymbiosisStatus()});
 const secs=[{t:"PALETTE HUD",pal:1},...DATA.sections];secs.forEach((x,i)=>$("sec").add(new Option(x.t,i)));
 function dv(i){const x=secs[i];$("dv").innerHTML=x.pal?DATA.palette.map(([n,h])=>`<div class="sw"><i style="background:${h}"></i><b>${h}</b> ${esc(n)}</div>`).join(""):x.b.map(b=>b.k==="h"?`<h2>${esc(b.t)}</h2>`:b.k==="p"?`<p>${esc(b.t)}</p>`:b.k==="ul"?`<ul>${b.i.map(y=>`<li>${esc(y)}</li>`).join("")}</ul>`:`<div class="tw"><table><tr>${b.h.map(c=>`<th>${esc(c)}</th>`).join("")}</tr>${b.r.map(r=>`<tr>${r.map(c=>`<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</table></div>`).join("")}
 $("sec").onchange=e=>dv(+e.target.value);dv(0);
@@ -508,7 +507,8 @@ window.jarvisHudMessage=(title,text)=>say("j","<small>"+esc(String(title))+"</sm
 // ── Bridge al runtime Jarvis (SSE + POST), iniettato da JARVIS VII ──────────
 const HUD_TOKEN=/*__JARVIS_HUD_TOKEN__*/"";
 const API={chat:"/api/chat",plugin:"/api/plugin",iris:"/api/iris",events:HUD_TOKEN?"/events?token="+encodeURIComponent(HUD_TOKEN):"/events",tasks:"/api/tasks"};
-let bridgeConnected=false,bridgeRetrying=false,assistantState="starting",streamingChatNode=null;
+let bridgeConnected=false,bridgeRetrying=false,assistantState="starting",streamingChatNode=null,latestSymbiosis=undefined;
+function syncSymbiosisStatus(){if($("sistema").hidden||latestSymbiosis===undefined)return;$("symbiosis-status").textContent=latestSymbiosis?JSON.stringify(latestSymbiosis,null,2):"Non disponibile"}
 const taskState=new Map();
 function hudHeaders(extra={}){return HUD_TOKEN?{...extra,"X-HUD":"1","X-HUD-Token":HUD_TOKEN}:{...extra,"X-HUD":"1"}}
 async function post(path,payload){const r=await fetch(path,{method:"POST",headers:hudHeaders({"Content-Type":"application/json"}),body:JSON.stringify(payload)});if(!r.ok)throw new Error("Bridge HTTP "+r.status)}
@@ -557,7 +557,7 @@ async function showTaskDetails(taskId){const task=taskState.get(taskId);if(!task
 }
 $("symbiosis-clipboard-reveal").onclick=async()=>{const output=$("symbiosis-clipboard");if(output.textContent){output.textContent="";return}try{const response=await fetch("/api/symbiosis/clipboard",{headers:hudHeaders(),cache:"no-store"});if(!response.ok)throw new Error(`HTTP ${response.status}`);const data=await response.json();output.textContent=data.items.map(item=>`${item.timestamp} · ${item.type}\n${item.content}`).join("\n\n")||"Nessun appunto salvato."}catch(error){output.textContent="Appunti non disponibili: "+error.message}};
 document.querySelectorAll("#symbiosis-network-controls [data-network]").forEach(button=>button.onclick=async()=>{const output=$("symbiosis-network");try{const response=await fetch("/api/symbiosis/network/"+button.dataset.network,{headers:hudHeaders(),cache:"no-store"});if(!response.ok)throw new Error(`HTTP ${response.status}`);output.textContent=JSON.stringify(await response.json(),null,2)}catch(error){output.textContent="Rete non disponibile: "+error.message}});$("symbiosis-network-hide").onclick=()=>{$("symbiosis-network").textContent=""};
-function handleEvent(m){switch(m.type){case"hello":bridgeConnected=true;assistantState=m.state||"starting";showBridgeState();handleBootState(assistantState);renderStats(m.stats);renderPlugins(m.plugins);setTaskSnapshot(m.tasks);if(m.runtime){const t=m.runtime.task||{};setTR(t.progress,t.status)}if(m.speaking)amp=.8;break;case"stats":renderStats(m.stats);$("symbiosis-status").textContent=m.symbiosis?JSON.stringify(m.symbiosis,null,2):"Non disponibile";break;case"plugins":renderPlugins(m.items);break;case"state":assistantState=m.state||"unknown";showBridgeState();handleBootState(assistantState);break;case"speak":amp=m.on?(Number.isFinite(m.level)?Math.max(0,Math.min(1,m.level)):.8):0;break;case"chat":{const node=say(m.role==="user"?"u":(m.role==="system"?"system":"j"),"");renderChatMarkdown(node,String(m.text));break}case"chat_stream":if(m.phase==="start"){streamingChatNode=say("j","");streamingChatNode.dataset.raw=""}else if(m.phase==="append"&&streamingChatNode){streamingChatNode.dataset.raw+=String(m.text||"");renderChatMarkdown(streamingChatNode,streamingChatNode.dataset.raw);$("msgs").scrollTop=1e9}else if(m.phase==="end"){streamingChatNode=null}break;case"runtime":const t=m.runtime&&m.runtime.task||{};setTR(t.progress,t.status);break;case"task_snapshot":setTaskSnapshot(m.tasks);break;case"task_event":handleTaskEvent(m.event);break;case"command":handleCommand(m);break;case"shutdown":bridgeConnected=false;showBridgeState();break}}
+function handleEvent(m){switch(m.type){case"hello":bridgeConnected=true;assistantState=m.state||"starting";showBridgeState();handleBootState(assistantState);renderStats(m.stats);renderPlugins(m.plugins);setTaskSnapshot(m.tasks);if(m.runtime){const t=m.runtime.task||{};setTR(t.progress,t.status)}if(m.speaking)amp=.8;break;case"stats":renderStats(m.stats);latestSymbiosis=m.symbiosis??null;syncSymbiosisStatus();break;case"plugins":renderPlugins(m.items);break;case"state":assistantState=m.state||"unknown";showBridgeState();handleBootState(assistantState);break;case"speak":amp=m.on?(Number.isFinite(m.level)?Math.max(0,Math.min(1,m.level)):.8):0;break;case"chat":{const node=say(m.role==="user"?"u":(m.role==="system"?"system":"j"),"");renderChatMarkdown(node,String(m.text));break}case"chat_stream":if(m.phase==="start"){streamingChatNode=say("j","");streamingChatNode.dataset.raw=""}else if(m.phase==="append"&&streamingChatNode){streamingChatNode.dataset.raw+=String(m.text||"");renderChatMarkdown(streamingChatNode,streamingChatNode.dataset.raw);$("msgs").scrollTop=1e9}else if(m.phase==="end"){streamingChatNode=null}break;case"runtime":const t=m.runtime&&m.runtime.task||{};setTR(t.progress,t.status);break;case"task_snapshot":setTaskSnapshot(m.tasks);break;case"task_event":handleTaskEvent(m.event);break;case"command":handleCommand(m);break;case"shutdown":bridgeConnected=false;showBridgeState();break}}
 // Jarvis guida la mappa 3D e Interface Studio: comandi dal runtime.
 const STUDIO_SCENE_PREFIX="jarvis.hud.studio.scene.";
 const studioState={editMode:false,labels:new Map(),shapes:[],scene:null};
@@ -637,7 +637,7 @@ document.querySelectorAll("[data-panel-target]").forEach(button=>button.onclick=
  setHudPanel(id,document.body.classList.contains(`hud-panel-${id}-hidden`));
  saveHudLayout()
 });
-function applyHudScale(value){const scale=Math.max(60,Math.min(140,Number(value)||100))/100;document.querySelectorAll(".panel").forEach(panel=>panel.style.fontSize=scale+"em");document.querySelector(".hud").style.zoom=scale}
+function applyHudScale(value){const scale=Math.max(60,Math.min(140,Number(value)||100))/100;document.documentElement.style.setProperty("--hud-scale",String(scale));document.querySelectorAll(".panel").forEach(panel=>{panel.style.fontSize=scale+"em"})}
 applyHudScale($("scale").value);
 $("hudHide").onclick=()=>{document.body.classList.add("hud-hidden");saveHudLayout()};
 $("hudRestore").onclick=()=>{document.body.classList.remove("hud-hidden");saveHudLayout()};

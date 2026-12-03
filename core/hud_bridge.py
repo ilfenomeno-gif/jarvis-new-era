@@ -544,7 +544,7 @@ class HudBridge:
                     logging.getLogger(__name__).exception("[SYMBIOSIS][HUD] Lettura stato non riuscita")
             self._broadcast({"type": "stats", "stats": s, "gpu_name": gpu_name,
                              "symbiosis": symbiosis})
-            self._stop.wait(1.0)
+            self._stop.wait(2.0)
 
 
 if __name__ == "__main__":  # prova rapida: python hud_bridge.py
