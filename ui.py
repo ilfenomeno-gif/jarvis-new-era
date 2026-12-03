@@ -1419,6 +1419,9 @@ class MainWindow(QMainWindow):
         self._hud_browser_view.loadFinished.connect(
             self._on_hud_browser_load_finished
         )
+        self._hud_browser_view.renderProcessTerminated.connect(
+            self._on_hud_render_process_terminated
+        )
         self._hud_browser_requested = False
         self._hud_browser_loaded = False
         self._hud_cam_stack.addWidget(self._hud_browser_view)
@@ -1873,6 +1876,11 @@ class MainWindow(QMainWindow):
         from ui_components.hud_host import on_hud_browser_load_finished
 
         on_hud_browser_load_finished(self, succeeded)
+
+    def _on_hud_render_process_terminated(self, status, exit_code: int) -> None:
+        from ui_components.hud_host import on_hud_render_process_terminated
+
+        on_hud_render_process_terminated(self, status, exit_code)
 
     def _viewer3d_set_hover(self, name: str, text: str) -> None:
         self._viewer3d_hover_state = {"name": name, "text": text}

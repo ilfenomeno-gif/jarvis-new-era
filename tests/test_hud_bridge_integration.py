@@ -629,7 +629,8 @@ def test_hud_panel_visibility_is_persistent_and_iris_chat_is_centered():
     assert "body.hud-panel-left-hidden #left,body.hud-panel-info-hidden #info" in html
     assert "visibility:hidden!important;opacity:0!important;pointer-events:none!important" in html
     assert "body.iris-mode #info{display:flex!important;visibility:visible!important" in html
-    assert "contain:layout style paint" in html
+    assert "transform:translateZ(0)" in html
+    assert "isolation:isolate" in html
     assert 'placeholder="Chiedi a Jarvis"' in html
     assert "body.iris-mode #msgs,body.iris-mode #task-dots{display:none!important}" in html
     assert "body.iris-mode .m small{display:none!important}" in html

@@ -161,6 +161,7 @@ def load_hud_browser(window, url: str) -> None:
     ):
         window._log_sig.emit("SYS: HUD browser URL must use the local Jarvis bridge.")
         return
+    window._hud_browser_url = url
     window._hud_browser_requested = True
     window._hud_browser_view.load(target)
 
@@ -175,6 +176,7 @@ def on_hud_browser_load_finished(window, succeeded: bool) -> None:
     window._content_panel.hide()
     window._footer_panel.hide()
     if succeeded:
+        window._hud_render_retries = 0
         for attr in ("_hud_reload_timer", "_clock_tmr"):
             timer = getattr(window, attr, None)
             if timer is not None and hasattr(timer, "stop"):
@@ -189,6 +191,27 @@ def on_hud_browser_load_finished(window, succeeded: bool) -> None:
         window._log_sig.emit(
             "ERR: Embedded HUD failed to load; the legacy HUD remains disabled."
         )
+
+
+def on_hud_render_process_terminated(window, status, exit_code: int) -> bool:
+    """Auto-recover the embedded HUD Chromium renderer up to 3 times on crash."""
+    if status == QWebEnginePage.RenderProcessTerminationStatus.NormalTerminationStatus:
+        return False
+    retries = getattr(window, "_hud_render_retries", 0) + 1
+    window._hud_render_retries = retries
+    url = getattr(window, "_hud_browser_url", None)
+    if retries <= 3 and url:
+        window._log_sig.emit(
+            f"WARN: HUD WebEngine renderer terminated (status={status}, code={exit_code}); "
+            f"reloading ({retries}/3)..."
+        )
+        load_hud_browser(window, url)
+        return True
+    window._log_sig.emit(
+        f"ERR: HUD WebEngine renderer terminated repeatedly (status={status}, code={exit_code}); "
+        "automatic reload halted."
+    )
+    return False
 
 
 def build_browser_panel(window, *, on_show_gemini_chat) -> QWidget:
