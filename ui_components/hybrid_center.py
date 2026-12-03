@@ -1,4 +1,4 @@
-"""Self-contained HTML5 Robotic Metallic-Blue Rings center stage for NativeJarvisHud."""
+"""Self-contained HTML5 Robotic Metallic-Blue Rings center stage with zoom & fan-out arcs."""
 
 from __future__ import annotations
 
@@ -33,10 +33,12 @@ def parse_hybrid_console_message(message: str) -> dict[str, Any] | None:
 def build_hybrid_center_html(
     modules: list[dict[str, Any]],
     dependencies: dict[str, list[str]],
+    data_sections: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Build the pure-black + metallic-blue segmented robotic rings HTML5 Canvas stage."""
+    """Build the pure-black + metallic-blue robotic rings UI with clickable arc menus & zoom."""
     safe_modules = json.dumps(modules, ensure_ascii=False).replace("</", "<\\/")
     safe_deps = json.dumps(dependencies, ensure_ascii=False).replace("</", "<\\/")
+    safe_sections = json.dumps(data_sections or [], ensure_ascii=False).replace("</", "<\\/")
 
     return f"""<!DOCTYPE html>
 <html lang="it">
@@ -63,18 +65,35 @@ def build_hybrid_center_html(
     cursor: default;
     touch-action: none;
   }}
-  #stateBadge {{
+  canvas#stage.panning {{
+    cursor: grabbing;
+  }}
+  #topRightCtl {{
     position: fixed;
     top: 8px;
     right: 10px;
-    padding: 4px 10px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    z-index: 10;
+  }}
+  .ctl-btn, #stateBadge {{
+    padding: 4px 8px;
     border-radius: 4px;
-    border: 1px solid rgba(94, 168, 220, 0.45);
-    background: rgba(5, 13, 22, 0.85);
-    font-size: 11px;
-    letter-spacing: 0.1em;
-    color: #79c4f2;
-    pointer-events: none;
+    border: 1px solid rgba(58, 134, 183, 0.55);
+    background: rgba(5, 13, 22, 0.88);
+    font-size: 10px;
+    font-family: "Consolas", monospace;
+    letter-spacing: 0.08em;
+    color: #8fd3ff;
+  }}
+  .ctl-btn {{
+    cursor: pointer;
+  }}
+  .ctl-btn:hover {{
+    border-color: #a8e6ff;
+    color: #ffffff;
+    background: rgba(16, 46, 76, 0.94);
   }}
   #hintBadge {{
     position: fixed;
@@ -83,22 +102,28 @@ def build_hybrid_center_html(
     padding: 4px 10px;
     border-radius: 4px;
     border: 1px solid rgba(58, 134, 183, 0.35);
-    background: rgba(5, 13, 22, 0.82);
+    background: rgba(5, 13, 22, 0.85);
     font-size: 10px;
-    letter-spacing: 0.05em;
-    color: #6a96b5;
+    letter-spacing: 0.04em;
+    color: #79b8e0;
     pointer-events: none;
   }}
 </style>
 </head>
 <body>
 <canvas id="stage"></canvas>
-<div id="hintBadge">CORONA ESTERNA: PASSA IL CURSORE PER APRIRE I COMANDI · CENTRO: ORA / JARVIS</div>
-<div id="stateBadge">STATO · IDLE</div>
+<div id="hintBadge">CLICCA UN ANELLO PER APRIRE LE SEZIONI · ROTELLA: ZOOM · TRASCINA: MUOVI</div>
+<div id="topRightCtl">
+  <button class="ctl-btn" id="zoomOutBtn" title="Zoom -">−</button>
+  <button class="ctl-btn" id="zoomResetBtn" title="Reset Zoom">100%</button>
+  <button class="ctl-btn" id="zoomInBtn" title="Zoom +">+</button>
+  <div id="stateBadge">STATO · IDLE</div>
+</div>
 <script>
 (() => {{
   const MODULES = {safe_modules};
   const DEPS = {safe_deps};
+  const DATA_SECTIONS = {safe_sections};
   const BY_ID = Object.create(null);
   MODULES.forEach((m) => {{ BY_ID[m.id] = m; }});
 
@@ -124,14 +149,25 @@ def build_hybrid_center_html(
   ];
 
   const METRIC_ORDER = ["CPU", "MEM", "NET", "GPU", "TMP", "UP", "PROC", "OS"];
+  const PALETTE_ITEMS = [
+    "Sfondo puro #000000",
+    "Blu acciaio scuro #0c2236",
+    "Blu robotico #1d4e78",
+    "Blu metallico #3a86b7",
+    "Riflesso ciano #66b8e8",
+    "Bagliore attivo #a6dcff",
+  ];
 
   const canvas = document.getElementById("stage");
   const ctx = canvas.getContext("2d", {{ alpha: false }});
   const stateBadge = document.getElementById("stateBadge");
+  const zoomOutBtn = document.getElementById("zoomOutBtn");
+  const zoomResetBtn = document.getElementById("zoomResetBtn");
+  const zoomInBtn = document.getElementById("zoomInBtn");
 
   const st = {{
-    width: 900,
-    height: 600,
+    width: 960,
+    height: 620,
     dpr: 1,
     t: 0,
     paused: false,
@@ -139,12 +175,22 @@ def build_hybrid_center_html(
     sysState: "IDLE",
     selectedId: "core",
     viewId: null,
-    activePanel: null,
+    openArc: null,        // null | "dati" | "sistema" | "plugins" | "telemetry"
+    activeSecIdx: null,   // level-2 section index inside openArc
+    activeSubIdx: null,   // level-3 sub-item index
+    detailText: "",
+    plugins: [],
+    zoom: 1.0,
+    targetZoom: 1.0,
+    panX: 0,
+    panY: 0,
     mx: -9999,
     my: -9999,
     hoverCore: 0,
     hoverOuter: 0,
-    hoverTarget: null, // {{ kind, id, index }}
+    arcAnim: 0,
+    subAnim: 0,
+    hoverTarget: null,
     metrics: {{
       CPU: {{ pct: 0, text: "0%" }},
       MEM: {{ pct: 0, text: "0%" }},
@@ -168,14 +214,27 @@ def build_hybrid_center_html(
 
   function resize() {{
     st.dpr = Math.min(window.devicePixelRatio || 1, 2);
-    st.width = Math.max(240, window.innerWidth || canvas.clientWidth || 900);
-    st.height = Math.max(220, window.innerHeight || canvas.clientHeight || 600);
+    st.width = Math.max(240, window.innerWidth || canvas.clientWidth || 960);
+    st.height = Math.max(220, window.innerHeight || canvas.clientHeight || 620);
     canvas.width = Math.floor(st.width * st.dpr);
     canvas.height = Math.floor(st.height * st.dpr);
-    ctx.setTransform(st.dpr, 0, 0, st.dpr, 0, 0);
   }}
   window.addEventListener("resize", resize);
   resize();
+
+  function setZoom(nextZoom) {{
+    st.targetZoom = Math.max(0.65, Math.min(2.4, Number(nextZoom) || 1.0));
+    zoomResetBtn.textContent = Math.round(st.targetZoom * 100) + "%";
+  }}
+  function resetView() {{
+    st.targetZoom = 1.0;
+    st.panX = 0;
+    st.panY = 0;
+    zoomResetBtn.textContent = "100%";
+  }}
+  zoomOutBtn.addEventListener("click", () => setZoom(st.targetZoom - 0.18));
+  zoomInBtn.addEventListener("click", () => setZoom(st.targetZoom + 0.18));
+  zoomResetBtn.addEventListener("click", resetView);
 
   function normAngle(a) {{
     const twoPi = Math.PI * 2;
@@ -185,6 +244,8 @@ def build_hybrid_center_html(
   }}
 
   function angleInArc(ang, start, end) {{
+    const span = end - start;
+    if (span >= Math.PI * 2 - 0.001) return true;
     const a = normAngle(ang);
     const s = normAngle(start);
     const e = normAngle(end);
@@ -192,65 +253,50 @@ def build_hybrid_center_html(
     return a >= s || a <= e;
   }}
 
-  function drawSegmentedWedge(cx, cy, rIn, rOut, a0, a1, opts) {{
+  function drawSegmentedWedge(rIn, rOut, a0, a1, opts) {{
     const mid = (a0 + a1) * 0.5;
     const isHov = Boolean(opts.hovered);
     const isAct = Boolean(opts.active);
 
     ctx.save();
     ctx.beginPath();
-    ctx.arc(cx, cy, rOut, a0, a1);
-    ctx.arc(cx, cy, rIn, a1, a0, true);
+    ctx.arc(0, 0, rOut, a0, a1);
+    ctx.arc(0, 0, rIn, a1, a0, true);
     ctx.closePath();
 
-    // Steel-blue metallic radial gradient
-    const g = ctx.createRadialGradient(cx, cy, rIn, cx, cy, rOut);
+    const g = ctx.createRadialGradient(0, 0, rIn, 0, 0, rOut);
     if (isHov || isAct) {{
-      g.addColorStop(0, "rgba(28, 86, 134, 0.92)");
-      g.addColorStop(0.55, "rgba(54, 132, 192, 0.95)");
-      g.addColorStop(1, "rgba(18, 52, 84, 0.92)");
+      g.addColorStop(0, "rgba(28, 88, 138, 0.94)");
+      g.addColorStop(0.55, "rgba(58, 140, 204, 0.96)");
+      g.addColorStop(1, "rgba(18, 56, 90, 0.94)");
     }} else {{
-      g.addColorStop(0, "rgba(10, 26, 44, 0.92)");
-      g.addColorStop(0.55, "rgba(24, 62, 96, 0.90)");
-      g.addColorStop(1, "rgba(8, 22, 36, 0.94)");
+      g.addColorStop(0, "rgba(8, 22, 38, 0.93)");
+      g.addColorStop(0.55, "rgba(22, 58, 92, 0.92)");
+      g.addColorStop(1, "rgba(7, 19, 32, 0.95)");
     }}
     ctx.fillStyle = g;
     ctx.fill();
 
-    // Robotic metallic bevel border
-    ctx.strokeStyle = isAct ? "#8fe3ff" : isHov ? "#a8e6ff" : "#3a86b7";
-    ctx.lineWidth = isAct || isHov ? 2.0 : 1.25;
+    ctx.strokeStyle = isAct ? "#a8e8ff" : isHov ? "#c8f2ff" : "#3a86b7";
+    ctx.lineWidth = isAct || isHov ? 2.0 : 1.2;
     ctx.stroke();
 
-    // Specular metallic highlight arc near outer edge
-    ctx.strokeStyle = isHov || isAct ? "rgba(186, 238, 255, 0.72)" : "rgba(112, 184, 232, 0.36)";
+    ctx.strokeStyle = isHov || isAct ? "rgba(205, 244, 255, 0.78)" : "rgba(112, 184, 232, 0.34)";
     ctx.lineWidth = 1.0;
     ctx.beginPath();
-    ctx.arc(cx, cy, rOut - 2.5, a0 + 0.02, a1 - 0.02);
+    ctx.arc(0, 0, rOut - 2.2, a0 + 0.015, a1 - 0.015);
     ctx.stroke();
-
-    // Optional inner robotic notch lines at segment ends
-    const notchLen = Math.min(6, (rOut - rIn) * 0.25);
-    ctx.strokeStyle = "#66b8e8";
-    ctx.lineWidth = 1.2;
-    [a0 + 0.015, a1 - 0.015].forEach((edge) => {{
-      ctx.beginPath();
-      ctx.moveTo(cx + Math.cos(edge) * (rIn + 2), cy + Math.sin(edge) * (rIn + 2));
-      ctx.lineTo(cx + Math.cos(edge) * (rIn + notchLen), cy + Math.sin(edge) * (rIn + notchLen));
-      ctx.stroke();
-    }});
 
     ctx.restore();
     return mid;
   }}
 
-  function drawArcLabel(cx, cy, r, mid, text, color, fontSpec) {{
+  function drawArcLabel(r, mid, text, color, fontSpec) {{
     ctx.save();
-    ctx.translate(cx + Math.cos(mid) * r, cy + Math.sin(mid) * r);
+    ctx.translate(Math.cos(mid) * r, Math.sin(mid) * r);
     let rot = mid + Math.PI * 0.5;
-    // Keep text upright on lower semicircle
     const deg = normAngle(mid);
-    if (deg > 0.15 && deg < Math.PI - 0.15) {{
+    if (deg > 0.12 && deg < Math.PI - 0.12) {{
       rot -= Math.PI;
     }}
     ctx.rotate(rot);
@@ -262,194 +308,244 @@ def build_hybrid_center_html(
     ctx.restore();
   }}
 
+  function buildArcSections(arcId) {{
+    if (arcId === "dati") {{
+      const list = [
+        {{ id: "sec_palette", label: "PALETTE HUD", items: PALETTE_ITEMS }},
+        {{ id: "sec_modules", label: "MODULI (" + MODULES.length + ")", isModules: true, items: MODULES.map((m) => m.nm) }},
+      ];
+      DATA_SECTIONS.forEach((sec, idx) => {{
+        list.push({{
+          id: "sec_data_" + idx,
+          label: String(sec.t || ("SEZIONE " + (idx + 1))).replace(/^\\d+\\.\\s*/, ""),
+          items: Array.isArray(sec.items) ? sec.items : [],
+        }});
+      }});
+      list.push({{ id: "export_json", label: "ESPORTA JSON", directAction: "export_json", items: [] }});
+      return list;
+    }}
+    if (arcId === "sistema") {{
+      return ACTIONS.map((a) => ({{
+        id: a.id,
+        label: a.label,
+        directAction: a.id,
+        items: [],
+      }}));
+    }}
+    if (arcId === "plugins") {{
+      const list = [
+        {{ id: "connections", label: "INTEGRAZIONI", directAction: "connections", items: [] }},
+        {{ id: "plugins", label: "GESTIONE PLUGINS", directAction: "plugins", items: [] }},
+      ];
+      st.plugins.forEach((p, idx) => {{
+        const label = typeof p === "string" ? p : String((p && p.name) || ("PLUGIN " + (idx + 1)));
+        const ok = typeof p === "object" && p !== null ? p.enabled !== false : true;
+        list.push({{
+          id: "plug_" + idx,
+          label: (ok ? "✓ " : "✗ ") + label,
+          items: [ok ? "Stato: attivo" : "Stato: disattivato", "Gestisci nella scheda Plugins"],
+        }});
+      }});
+      if (st.plugins.length === 0) {{
+        list.push({{
+          id: "plug_empty",
+          label: "SYNC PLUGINS",
+          items: ["Nessun plugin sincronizzato", "Apri Integrazioni o Plugins per configurare"],
+        }});
+      }}
+      return list;
+    }}
+    if (arcId === "telemetry") {{
+      return METRIC_ORDER.map((k) => ({{
+        id: "tel_" + k,
+        label: k + " · " + (st.metrics[k] ? st.metrics[k].text : "N/D"),
+        items: [
+          "Metrica: " + k,
+          "Valore attuale: " + (st.metrics[k] ? st.metrics[k].text : "N/D"),
+          "Utilizzo: " + Math.round((st.metrics[k] ? st.metrics[k].pct : 0)) + "%",
+        ],
+      }}));
+    }}
+    return [];
+  }}
+
+  function wrapLines(text, maxChars) {{
+    const words = String(text || "").split(/\\s+/).filter(Boolean);
+    const out = [];
+    let cur = "";
+    words.forEach((w) => {{
+      if ((cur + " " + w).trim().length <= maxChars) {{
+        cur = (cur + " " + w).trim();
+      }} else {{
+        if (cur) out.push(cur);
+        cur = w;
+      }}
+    }});
+    if (cur) out.push(cur);
+    return out.slice(0, 3);
+  }}
+
   function drawRoboticFrame() {{
     const w = st.width;
     const h = st.height;
-    const cx = w * 0.5;
-    const cy = h * 0.5;
-    const maxR = Math.min(w, h) * 0.46;
+    const baseMaxR = Math.min(w, h) * 0.44;
 
-    // Pure black background
+    st.zoom += (st.targetZoom - st.zoom) * 0.18;
+    st.arcAnim += ((st.openArc ? 1 : 0) - st.arcAnim) * 0.18;
+    st.subAnim += ((st.activeSecIdx !== null ? 1 : 0) - st.subAnim) * 0.18;
+
     ctx.fillStyle = "#000000";
     ctx.fillRect(0, 0, w, h);
 
-    // Subtle steel-blue ambient halo right behind rings only
-    const halo = ctx.createRadialGradient(cx, cy, maxR * 0.15, cx, cy, maxR * 1.06);
-    halo.addColorStop(0, "rgba(38, 108, 162, 0.18)");
-    halo.addColorStop(0.65, "rgba(18, 56, 90, 0.09)");
+    // Transform pointer screen coordinates into centered zoomed coordinates
+    const originX = w * 0.5 + st.panX;
+    const originY = h * 0.5 + st.panY;
+    const wx = (st.mx - originX) / st.zoom;
+    const wy = (st.my - originY) / st.zoom;
+    const dist = Math.hypot(wx, wy);
+    const mAng = Math.atan2(wy, wx);
+
+    ctx.save();
+    ctx.translate(originX, originY);
+    ctx.scale(st.zoom, st.zoom);
+
+    const rCore = baseMaxR * 0.22;
+    const rP1In = baseMaxR * 0.255;
+    const rP1Out = baseMaxR * 0.39;
+    const rTelIn = baseMaxR * 0.415;
+    const rTelOut = baseMaxR * 0.57;
+    const rActInBase = baseMaxR * 0.60;
+    const rActOutBase = baseMaxR * 0.715;
+
+    const overCore = dist <= rCore;
+    const overOuterBand = !st.openArc && dist >= rActInBase - 10 && dist <= rActOutBase + baseMaxR * 0.18;
+    st.hoverCore += ((overCore ? 1 : 0) - st.hoverCore) * 0.18;
+    st.hoverOuter += ((overOuterBand ? 1 : 0) - st.hoverOuter) * 0.16;
+
+    // Steel-blue radial aura only under rings
+    const halo = ctx.createRadialGradient(0, 0, rCore * 0.4, 0, 0, baseMaxR * 1.15);
+    halo.addColorStop(0, "rgba(42, 120, 178, 0.20)");
+    halo.addColorStop(0.65, "rgba(18, 56, 92, 0.08)");
     halo.addColorStop(1, "rgba(0, 0, 0, 0)");
     ctx.fillStyle = halo;
     ctx.beginPath();
-    ctx.arc(cx, cy, maxR * 1.06, 0, Math.PI * 2);
+    ctx.arc(0, 0, baseMaxR * 1.15, 0, Math.PI * 2);
     ctx.fill();
-
-    // Distances from mouse for hover logic
-    const dx = st.mx - cx;
-    const dy = st.my - cy;
-    const dist = Math.hypot(dx, dy);
-    const mAng = Math.atan2(dy, dx);
-
-    const rCore = maxR * 0.27;
-    const rP1In = maxR * 0.305;
-    const rP1Out = maxR * 0.455;
-    const rTelIn = maxR * 0.485;
-    const rTelOut = maxR * 0.675;
-    const rActInBase = maxR * 0.71;
-    const rActOutBase = maxR * 0.84;
-
-    const overCore = dist <= rCore;
-    const overOuterBand = dist >= rActInBase - 12 && dist <= maxR * 1.08;
-    st.hoverCore += ((overCore ? 1 : 0) - st.hoverCore) * 0.18;
-    st.hoverOuter += ((overOuterBand ? 1 : 0) - st.hoverOuter) * 0.16;
 
     st.hitRegions = [];
     let currentHover = null;
 
-    // ── OUTER ROBOTIC RING: 12 System Action Petals (expands on hover) ───────
-    const actExpand = st.hoverOuter * (maxR * 0.13);
-    const actIn = rActInBase + actExpand * 0.35;
+    // ── RING 3: Outer Quick-Action Ring (hover-expands when no main arc locked) ──
+    const actExpand = st.hoverOuter * (baseMaxR * 0.14);
+    const actIn = rActInBase + actExpand * 0.3;
     const actOut = rActOutBase + actExpand;
     const actStep = (Math.PI * 2) / ACTIONS.length;
-    const actGap = 0.042;
-    const actRot = Math.sin(st.t * 0.25) * 0.015;
+    const actGap = 0.04;
 
     ACTIONS.forEach((act, idx) => {{
-      const a0 = -Math.PI / 2 + idx * actStep + actGap * 0.5 + actRot;
-      const a1 = -Math.PI / 2 + (idx + 1) * actStep - actGap * 0.5 + actRot;
-      const hit = dist >= actIn - 4 && dist <= actOut + 6 && angleInArc(mAng, a0, a1);
-      if (hit) currentHover = {{ kind: "action", id: act.id, index: idx }};
+      const a0 = -Math.PI / 2 + idx * actStep + actGap * 0.5;
+      const a1 = -Math.PI / 2 + (idx + 1) * actStep - actGap * 0.5;
+      const hit = !st.openArc && dist >= actIn - 4 && dist <= actOut + 8 && angleInArc(mAng, a0, a1);
+      if (hit) currentHover = {{ kind: "action", id: act.id, label: act.label }};
 
       const pop = hit ? 7 : 0;
-      const mid = drawSegmentedWedge(cx, cy, actIn, actOut + pop, a0, a1, {{
+      const mid = drawSegmentedWedge(actIn, actOut + pop, a0, a1, {{
         hovered: hit,
-        active: act.id === "toggle_2d_safe" && false,
+        active: false,
       }});
 
-      st.hitRegions.push({{
-        kind: "action",
-        id: act.id,
-        rIn: actIn - 4,
-        rOut: actOut + 10,
-        a0,
-        a1,
-      }});
+      if (!st.openArc) {{
+        st.hitRegions.push({{
+          kind: "action",
+          id: act.id,
+          rIn: actIn - 4,
+          rOut: actOut + 10,
+          a0,
+          a1,
+        }});
+      }}
 
-      // Show crisp short/full label: subtle ticks at rest, full text as outer ring opens
       const rMid = (actIn + actOut + pop) * 0.5;
-      if (st.hoverOuter > 0.18 || hit) {{
+      if (st.hoverOuter > 0.16 && !st.openArc) {{
         ctx.save();
-        ctx.globalAlpha = Math.min(1, st.hoverOuter * 1.25 + (hit ? 0.5 : 0));
-        const txt = act.label.length > 15 ? act.label.slice(0, 14) + "…" : act.label;
+        ctx.globalAlpha = Math.min(1, st.hoverOuter * 1.25);
+        const txt = act.label.length > 14 ? act.label.slice(0, 13) + "…" : act.label;
         drawArcLabel(
-          cx,
-          cy,
           rMid,
           mid,
           hit ? act.label : txt,
-          hit ? "#ffffff" : "#bfe6ff",
+          hit ? "#ffffff" : "#bce6ff",
           hit ? "bold 9px Consolas, monospace" : "bold 8px Consolas, monospace"
         );
         ctx.restore();
       }} else {{
-        // Robotic mechanical pips along closed outer ring
         ctx.fillStyle = "rgba(118, 198, 245, 0.55)";
         ctx.beginPath();
-        ctx.arc(cx + Math.cos(mid) * rMid, cy + Math.sin(mid) * rMid, 2.2, 0, Math.PI * 2);
+        ctx.arc(Math.cos(mid) * rMid, Math.sin(mid) * rMid, 2.2, 0, Math.PI * 2);
         ctx.fill();
       }}
     }});
 
-    // Hover callout pill for outer action ring so long names like CREATE DESKTOP SHORTCUT are 100% legible
-    if (currentHover && currentHover.kind === "action") {{
-      const found = ACTIONS.find((a) => a.id === currentHover.id);
-      if (found) {{
-        const label = found.label;
-        ctx.save();
-        ctx.font = "bold 11px Consolas, monospace";
-        const tw = ctx.measureText(label).width + 22;
-        const bx = cx - tw * 0.5;
-        const by = cy - maxR * 0.99;
-        ctx.fillStyle = "rgba(8, 24, 40, 0.94)";
-        ctx.strokeStyle = "#79c8f5";
-        ctx.lineWidth = 1.4;
-        ctx.beginPath();
-        ctx.roundRect(bx, by, tw, 22, 4);
-        ctx.fill();
-        ctx.stroke();
-        ctx.fillStyle = "#e4f6ff";
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText(label, cx, by + 11);
-        ctx.restore();
-      }}
-    }}
-
-    // ── RING 2: Telemetry Robotic Ring (CPU, MEM, NET, GPU, TMP, UP, PROC, OS) ─
+    // ── RING 2: 8-Segment Live Telemetry Ring (clickable -> opens telemetry arc) ──
     const telStep = (Math.PI * 2) / METRIC_ORDER.length;
     const telGap = 0.055;
     METRIC_ORDER.forEach((key, idx) => {{
       const a0 = -Math.PI / 2 + idx * telStep + telGap * 0.5;
       const a1 = -Math.PI / 2 + (idx + 1) * telStep - telGap * 0.5;
       const hit = dist >= rTelIn && dist <= rTelOut && angleInArc(mAng, a0, a1);
-      if (hit) currentHover = {{ kind: "metric", id: key, index: idx }};
+      if (hit) currentHover = {{ kind: "telemetry", id: key, label: key }};
 
       const info = st.metrics[key] || {{ pct: 0, text: "N/D" }};
       const pct = Math.max(0, Math.min(100, Number(info.pct) || 0));
-      const mid = drawSegmentedWedge(cx, cy, rTelIn, rTelOut, a0, a1, {{
+      const mid = drawSegmentedWedge(rTelIn, rTelOut, a0, a1, {{
         hovered: hit,
-        active: false,
+        active: st.openArc === "telemetry" && st.activeSecIdx === idx,
       }});
 
-      // Proportional metallic gauge bar inside the segment
-      const span = (a1 - a0) * (pct / 100);
+      st.hitRegions.push({{
+        kind: "telemetry",
+        id: key,
+        index: idx,
+        rIn: rTelIn,
+        rOut: rTelOut,
+        a0,
+        a1,
+      }});
+
       if (pct > 0) {{
-        const barCol = pct > 90 ? "#ff4d6d" : pct > 70 ? "#ff9f43" : "#66c7ff";
+        const span = (a1 - a0) * (pct / 100);
+        const barCol = pct > 90 ? "#ff4d6d" : pct > 70 ? "#ff9f43" : "#74ccff";
         ctx.strokeStyle = barCol;
-        ctx.lineWidth = 3.2;
+        ctx.lineWidth = 3.0;
         ctx.beginPath();
-        ctx.arc(cx, cy, rTelIn + 5, a0 + 0.03, a0 + Math.max(0.03, span - 0.02));
+        ctx.arc(0, 0, rTelIn + 4, a0 + 0.025, a0 + Math.max(0.025, span - 0.02));
         ctx.stroke();
       }}
 
+      drawArcLabel(rTelIn + (rTelOut - rTelIn) * 0.64, mid, key, "#7ac2f0", "bold 8px Consolas, monospace");
       drawArcLabel(
-        cx,
-        cy,
-        rTelIn + (rTelOut - rTelIn) * 0.62,
-        mid,
-        key,
-        "#78bce8",
-        "bold 9px Consolas, monospace"
-      );
-      drawArcLabel(
-        cx,
-        cy,
         rTelIn + (rTelOut - rTelIn) * 0.34,
         mid,
         String(info.text || "N/D").slice(0, 7),
-        "#e2f5ff",
-        "bold 9px Consolas, monospace"
+        "#e6f6ff",
+        "bold 8px Consolas, monospace"
       );
     }});
 
-    // ── RING 1: 3 Cut Robotic Panel Arcs (DATI, SISTEMA, PLUGINS & CONNECTIONS) ─
+    // ── RING 1: 3 Panel Robotic Segments (DATI, SISTEMA, PLUGINS & CONNECTIONS) ──
     const panStep = (Math.PI * 2) / PANELS.length;
     const panGap = 0.095;
     PANELS.forEach((p, idx) => {{
       const a0 = -Math.PI / 2 + idx * panStep + panGap * 0.5;
       const a1 = -Math.PI / 2 + (idx + 1) * panStep - panGap * 0.5;
       const hit = dist >= rP1In && dist <= rP1Out && angleInArc(mAng, a0, a1);
-      const active = st.activePanel === p.id;
-      if (hit) currentHover = {{ kind: "panel", id: p.id, index: idx }};
+      const active = st.openArc === p.id;
+      if (hit) currentHover = {{ kind: "panel", id: p.id, label: p.label }};
 
-      const mid = drawSegmentedWedge(
-        cx,
-        cy,
-        rP1In,
-        rP1Out + (hit || active ? 3 : 0),
-        a0,
-        a1,
-        {{ hovered: hit, active }}
-      );
+      const mid = drawSegmentedWedge(rP1In, rP1Out + (hit || active ? 3 : 0), a0, a1, {{
+        hovered: hit,
+        active,
+      }});
 
       st.hitRegions.push({{
         kind: "panel",
@@ -462,67 +558,181 @@ def build_hybrid_center_html(
 
       const label = p.id === "plugins" ? "PLUGINS & CONN." : p.label;
       drawArcLabel(
-        cx,
-        cy,
         (rP1In + rP1Out) * 0.5,
         mid,
         label,
-        active || hit ? "#ffffff" : "#a8defc",
-        "bold 10px Consolas, monospace"
+        active || hit ? "#ffffff" : "#b0e0ff",
+        "bold 9px Consolas, monospace"
       );
     }});
 
+    // ── EXPANDED CLICKED ARC MENU: Sections (Level 1) + Sub-Sections (Level 2) ──
+    if (st.openArc && st.arcAnim > 0.05) {{
+      const sections = buildArcSections(st.openArc);
+      if (sections.length > 0) {{
+        const rFanIn = baseMaxR * (0.74 + 0.02 * st.arcAnim);
+        const rFanOut = baseMaxR * (0.74 + 0.23 * st.arcAnim);
+        const fanSpan = Math.PI * 1.72;
+        const fanStart = -Math.PI / 2 - fanSpan * 0.5;
+        const step = fanSpan / sections.length;
+        const gap = Math.min(0.05, step * 0.14);
+
+        // Glowing metallic guide rail connecting open sections
+        ctx.strokeStyle = "rgba(102, 184, 232, 0.55)";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(0, 0, rFanIn - 4, fanStart, fanStart + fanSpan);
+        ctx.stroke();
+
+        sections.forEach((sec, idx) => {{
+          const a0 = fanStart + idx * step + gap * 0.5;
+          const a1 = fanStart + (idx + 1) * step - gap * 0.5;
+          const isAct = st.activeSecIdx === idx;
+          const hit = dist >= rFanIn - 4 && dist <= rFanOut + 8 && angleInArc(mAng, a0, a1);
+          if (hit) currentHover = {{ kind: "arc_sec", id: sec.id, index: idx, label: sec.label }};
+
+          const mid = drawSegmentedWedge(rFanIn, rFanOut + (hit || isAct ? 6 : 0), a0, a1, {{
+            hovered: hit,
+            active: isAct,
+          }});
+
+          st.hitRegions.push({{
+            kind: "arc_sec",
+            id: sec.id,
+            index: idx,
+            section: sec,
+            rIn: rFanIn - 4,
+            rOut: rFanOut + 10,
+            a0,
+            a1,
+          }});
+
+          // Point node on the inner rail
+          const px = Math.cos(mid) * (rFanIn - 4);
+          const py = Math.sin(mid) * (rFanIn - 4);
+          ctx.fillStyle = isAct || hit ? "#ffffff" : "#74ccff";
+          ctx.beginPath();
+          ctx.arc(px, py, isAct || hit ? 4.2 : 3.0, 0, Math.PI * 2);
+          ctx.fill();
+
+          const shortLbl = sec.label.length > 16 ? sec.label.slice(0, 15) + "…" : sec.label;
+          drawArcLabel(
+            (rFanIn + rFanOut) * 0.5,
+            mid,
+            hit || isAct ? sec.label.slice(0, 20) : shortLbl,
+            hit || isAct ? "#ffffff" : "#cdeeff",
+            "bold 8.5px Consolas, monospace"
+          );
+        }});
+
+        // Level-2 sub-section arc when a section point is clicked
+        if (st.activeSecIdx !== null && sections[st.activeSecIdx]) {{
+          const activeSec = sections[st.activeSecIdx];
+          const subItems = Array.isArray(activeSec.items) ? activeSec.items : [];
+          if (subItems.length > 0 && st.subAnim > 0.05) {{
+            const rSubIn = baseMaxR * 1.01;
+            const rSubOut = baseMaxR * (1.01 + 0.19 * st.subAnim);
+            const subSpan = Math.min(Math.PI * 1.85, Math.max(Math.PI * 0.75, subItems.length * 0.24));
+            const subStart = -Math.PI / 2 - subSpan * 0.5;
+            const subStep = subSpan / subItems.length;
+            const subGap = Math.min(0.04, subStep * 0.14);
+
+            // Outer rail for Level-2 sub-points
+            ctx.strokeStyle = "rgba(166, 220, 255, 0.45)";
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.arc(0, 0, rSubIn - 3, subStart, subStart + subSpan);
+            ctx.stroke();
+
+            subItems.forEach((rawItem, sIdx) => {{
+              const itemText = typeof rawItem === "string" ? rawItem : String(rawItem);
+              const sa0 = subStart + sIdx * subStep + subGap * 0.5;
+              const sa1 = subStart + (sIdx + 1) * subStep - subGap * 0.5;
+              const sAct = st.activeSubIdx === sIdx;
+              const sHit = dist >= rSubIn - 4 && dist <= rSubOut + 8 && angleInArc(mAng, sa0, sa1);
+              if (sHit) currentHover = {{ kind: "arc_sub", index: sIdx, label: itemText }};
+
+              const sMid = drawSegmentedWedge(rSubIn, rSubOut + (sHit || sAct ? 5 : 0), sa0, sa1, {{
+                hovered: sHit,
+                active: sAct,
+              }});
+
+              st.hitRegions.push({{
+                kind: "arc_sub",
+                index: sIdx,
+                text: itemText,
+                isModules: Boolean(activeSec.isModules),
+                rIn: rSubIn - 4,
+                rOut: rSubOut + 8,
+                a0: sa0,
+                a1: sa1,
+              }});
+
+              // Sub-point dot
+              ctx.fillStyle = sAct || sHit ? "#ffffff" : "#66b8e8";
+              ctx.beginPath();
+              ctx.arc(Math.cos(sMid) * (rSubIn - 3), Math.sin(sMid) * (rSubIn - 3), 2.8, 0, Math.PI * 2);
+              ctx.fill();
+
+              const shortItem = itemText.length > 18 ? itemText.slice(0, 17) + "…" : itemText;
+              drawArcLabel(
+                (rSubIn + rSubOut) * 0.5,
+                sMid,
+                shortItem,
+                sAct || sHit ? "#ffffff" : "#bce6ff",
+                "bold 8px Consolas, monospace"
+              );
+            }});
+          }}
+        }}
+      }}
+    }}
+
     // ── CENTER CIRCLE: Robotic metallic core + Live Clock + Hover "JARVIS" ──
-    // Rotating robotic cut ring framing the core
     ctx.save();
-    ctx.translate(cx, cy);
-    ctx.rotate(st.t * 0.45);
+    ctx.rotate(st.t * 0.42);
     ctx.strokeStyle = "#4fa2d8";
     ctx.lineWidth = 2.0;
-    ctx.setLineDash([18, 9, 6, 9]);
+    ctx.setLineDash([16, 8, 5, 8]);
     ctx.beginPath();
     ctx.arc(0, 0, rCore + 4, 0, Math.PI * 2);
     ctx.stroke();
     ctx.restore();
 
-    // Audio-reactive metallic ticks inside rim
-    const tickCount = 32;
+    const tickCount = 30;
     for (let i = 0; i < tickCount; i++) {{
       const a = (i / tickCount) * Math.PI * 2 - st.t * 0.25;
       const wave = 0.35 + 0.65 * Math.abs(Math.sin(i * 0.8 + st.t * 4.5));
-      const len = 3 + wave * st.amp * 10;
+      const len = 3 + wave * st.amp * 8;
       ctx.strokeStyle = i % 2 === 0 ? "rgba(115, 200, 248, 0.85)" : "rgba(54, 130, 186, 0.65)";
-      ctx.lineWidth = 1.6;
+      ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.moveTo(cx + Math.cos(a) * (rCore - len - 3), cy + Math.sin(a) * (rCore - len - 3));
-      ctx.lineTo(cx + Math.cos(a) * (rCore - 3), cy + Math.sin(a) * (rCore - 3));
+      ctx.moveTo(Math.cos(a) * (rCore - len - 3), Math.sin(a) * (rCore - len - 3));
+      ctx.lineTo(Math.cos(a) * (rCore - 3), Math.sin(a) * (rCore - 3));
       ctx.stroke();
     }}
 
-    // Core disc gradient
-    const coreGrad = ctx.createRadialGradient(cx, cy - rCore * 0.25, 4, cx, cy, rCore);
-    coreGrad.addColorStop(0, st.hoverCore > 0.2 ? "#143757" : "#0b2238");
+    const coreGrad = ctx.createRadialGradient(0, -rCore * 0.25, 3, 0, 0, rCore);
+    coreGrad.addColorStop(0, st.hoverCore > 0.2 ? "#153d60" : "#0b2238");
     coreGrad.addColorStop(0.75, "#051220");
     coreGrad.addColorStop(1, "#020810");
     ctx.fillStyle = coreGrad;
     ctx.beginPath();
-    ctx.arc(cx, cy, rCore, 0, Math.PI * 2);
+    ctx.arc(0, 0, rCore, 0, Math.PI * 2);
     ctx.fill();
-    ctx.strokeStyle = st.hoverCore > 0.2 ? "#8fe3ff" : "#3a86b7";
+    ctx.strokeStyle = st.hoverCore > 0.2 ? "#a6e8ff" : "#3a86b7";
     ctx.lineWidth = 2.2;
     ctx.stroke();
 
-    // Inner robotic corner arcs
-    for (let q = 0; q < 4; q++) {{
-      const qa = q * (Math.PI * 0.5) + st.t * 0.15;
-      ctx.strokeStyle = "rgba(140, 220, 255, 0.65)";
-      ctx.lineWidth = 2.5;
-      ctx.beginPath();
-      ctx.arc(cx, cy, rCore - 8, qa - 0.26, qa + 0.26);
-      ctx.stroke();
-    }}
+    st.hitRegions.push({{
+      kind: "core",
+      id: "core",
+      rIn: 0,
+      rOut: rCore,
+      a0: -Math.PI,
+      a1: Math.PI,
+    }});
 
-    // Live clock string
     const now = new Date();
     const hh = String(now.getHours()).padStart(2, "0");
     const mm = String(now.getMinutes()).padStart(2, "0");
@@ -531,65 +741,179 @@ def build_hybrid_center_html(
 
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-
     if (st.hoverCore > 0.08) {{
-      // Reveal "JARVIS" cleanly above the live clock when hovered
       ctx.save();
       ctx.globalAlpha = Math.min(1, st.hoverCore * 1.4);
-      const lift = st.hoverCore * Math.min(14, rCore * 0.22);
-      ctx.fillStyle = "#c8f0ff";
-      ctx.font = "bold " + Math.max(13, Math.round(rCore * 0.27)) + "px Consolas, monospace";
-      ctx.fillText("JARVIS", cx, cy - lift * 0.95);
+      const lift = st.hoverCore * Math.min(13, rCore * 0.24);
+      ctx.fillStyle = "#d4f4ff";
+      ctx.font = "bold " + Math.max(12, Math.round(rCore * 0.28)) + "px Consolas, monospace";
+      ctx.fillText("JARVIS", 0, -lift * 0.95);
       ctx.restore();
 
-      const drop = st.hoverCore * Math.min(13, rCore * 0.20);
+      const drop = st.hoverCore * Math.min(12, rCore * 0.22);
       ctx.fillStyle = "#7cc8f5";
-      ctx.font = "bold " + Math.max(11, Math.round(rCore * 0.20)) + "px Consolas, monospace";
-      ctx.fillText(clockStr, cx, cy + drop);
+      ctx.font = "bold " + Math.max(10, Math.round(rCore * 0.21)) + "px Consolas, monospace";
+      ctx.fillText(clockStr, 0, drop);
     }} else {{
-      // At rest: center circle shows the time crisp and centered
-      ctx.fillStyle = "#b8e6ff";
-      ctx.font = "bold " + Math.max(13, Math.round(rCore * 0.25)) + "px Consolas, monospace";
-      ctx.fillText(clockStr, cx, cy);
+      ctx.fillStyle = "#c0e9ff";
+      ctx.font = "bold " + Math.max(12, Math.round(rCore * 0.26)) + "px Consolas, monospace";
+      ctx.fillText(clockStr, 0, 0);
+    }}
+
+    ctx.restore();
+
+    // Detail banner at bottom-center of canvas when hovering or selecting a sub-point
+    const bannerText = (currentHover && currentHover.label) || st.detailText;
+    if (bannerText) {{
+      const lines = wrapLines(bannerText, 78);
+      const bh = 16 + lines.length * 14;
+      const bw = Math.min(w - 32, 620);
+      const bx = (w - bw) * 0.5;
+      const by = h - bh - 8;
+      ctx.save();
+      ctx.fillStyle = "rgba(4, 14, 24, 0.90)";
+      ctx.strokeStyle = "#3a86b7";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, bh, 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = "#d4f2ff";
+      ctx.font = "bold 11px Consolas, monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      lines.forEach((ln, li) => {{
+        ctx.fillText(ln, w * 0.5, by + 15 + li * 14);
+      }});
+      ctx.restore();
     }}
 
     st.hoverTarget = currentHover;
-    canvas.style.cursor = currentHover ? "pointer" : overCore ? "crosshair" : "default";
+    canvas.style.cursor = currentHover ? "pointer" : overCore ? "pointer" : "grab";
   }}
 
-  canvas.addEventListener("pointermove", (e) => {{
+  let drag = null;
+  canvas.addEventListener("pointerdown", (e) => {{
+    drag = {{ x: e.clientX, y: e.clientY, startPanX: st.panX, startPanY: st.panY, moved: 0 }};
+  }});
+  window.addEventListener("pointermove", (e) => {{
     const rect = canvas.getBoundingClientRect();
     st.mx = e.clientX - rect.left;
     st.my = e.clientY - rect.top;
+    if (drag) {{
+      const dx = e.clientX - drag.x;
+      const dy = e.clientY - drag.y;
+      drag.moved = Math.hypot(dx, dy);
+      if (drag.moved > 5) {{
+        canvas.classList.add("panning");
+        st.panX = drag.startPanX + dx;
+        st.panY = drag.startPanY + dy;
+      }}
+    }}
   }});
-  canvas.addEventListener("pointerleave", () => {{
-    st.mx = -9999;
-    st.my = -9999;
-  }});
-  canvas.addEventListener("click", (e) => {{
+  window.addEventListener("pointerup", (e) => {{
+    canvas.classList.remove("panning");
+    if (!drag) return;
+    const moved = drag.moved;
+    drag = null;
+    if (moved > 6) return;
+
     const rect = canvas.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-    const cx = st.width * 0.5;
-    const cy = st.height * 0.5;
-    const dist = Math.hypot(x - cx, y - cy);
-    const ang = Math.atan2(y - cy, x - cx);
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const wx = (sx - (st.width * 0.5 + st.panX)) / st.zoom;
+    const wy = (sy - (st.height * 0.5 + st.panY)) / st.zoom;
+    const dist = Math.hypot(wx, wy);
+    const ang = Math.atan2(wy, wx);
 
     for (let i = st.hitRegions.length - 1; i >= 0; i--) {{
       const reg = st.hitRegions[i];
       if (dist >= reg.rIn && dist <= reg.rOut && angleInArc(ang, reg.a0, reg.a1)) {{
+        if (reg.kind === "core") {{
+          st.openArc = null;
+          st.activeSecIdx = null;
+          st.activeSubIdx = null;
+          st.detailText = "";
+          return;
+        }}
         if (reg.kind === "panel") {{
-          st.activePanel = st.activePanel === reg.id ? null : reg.id;
-          emit({{ type: "open_panel", panel: reg.id }});
+          if (st.openArc === reg.id) {{
+            st.openArc = null;
+            st.activeSecIdx = null;
+            st.activeSubIdx = null;
+            st.detailText = "";
+          }} else {{
+            st.openArc = reg.id;
+            st.activeSecIdx = null;
+            st.activeSubIdx = null;
+            st.detailText = reg.id.toUpperCase() + " · Seleziona un punto dall'arco";
+          }}
+          return;
+        }}
+        if (reg.kind === "telemetry") {{
+          st.openArc = "telemetry";
+          st.activeSecIdx = reg.index;
+          st.activeSubIdx = null;
+          const info = st.metrics[reg.id] || {{ text: "N/D" }};
+          st.detailText = reg.id + ": " + info.text;
+          return;
+        }}
+        if (reg.kind === "arc_sec") {{
+          const sec = reg.section;
+          if (sec && sec.directAction === "export_json") {{
+            st.detailText = "Esportazione JSON in corso...";
+            emit({{ type: "export_json" }});
+            return;
+          }}
+          if (sec && sec.directAction) {{
+            st.detailText = sec.label;
+            emit({{ type: "system_action", action: sec.directAction }});
+            return;
+          }}
+          if (st.activeSecIdx === reg.index) {{
+            st.activeSecIdx = null;
+            st.activeSubIdx = null;
+          }} else {{
+            st.activeSecIdx = reg.index;
+            st.activeSubIdx = null;
+            st.detailText = sec ? sec.label + " (" + (sec.items ? sec.items.length : 0) + " voci)" : "";
+          }}
+          return;
+        }}
+        if (reg.kind === "arc_sub") {{
+          st.activeSubIdx = reg.index;
+          st.detailText = reg.text;
+          if (reg.isModules && MODULES[reg.index]) {{
+            const mod = MODULES[reg.index];
+            st.detailText = "#" + mod.rk + " " + mod.nm + " — " + mod.d;
+            emit({{ type: "pick", id: mod.id }});
+          }}
           return;
         }}
         if (reg.kind === "action") {{
+          st.detailText = reg.id.toUpperCase();
           emit({{ type: "system_action", action: reg.id }});
           return;
         }}
       }}
     }}
   }});
+
+  canvas.addEventListener("dblclick", (e) => {{
+    const rect = canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const wx = (sx - (st.width * 0.5 + st.panX)) / st.zoom;
+    const wy = (sy - (st.height * 0.5 + st.panY)) / st.zoom;
+    if (Math.hypot(wx, wy) > Math.min(st.width, st.height) * 0.5) {{
+      resetView();
+    }}
+  }});
+
+  canvas.addEventListener("wheel", (e) => {{
+    e.preventDefault();
+    setZoom(st.targetZoom + (e.deltaY < 0 ? 0.14 : -0.14));
+  }}, {{ passive: false }});
 
   let rafId = 0;
   let lastTs = performance.now();
@@ -619,9 +943,7 @@ def build_hybrid_center_html(
     openSystem(id) {{
       st.viewId = id && id !== "core" && BY_ID[id] ? id : null;
     }},
-    triggerPulse(_srcId, _dstId) {{
-      // Preserved for scenario compatibility
-    }},
+    triggerPulse(_srcId, _dstId) {{}},
     setAmp(level) {{
       const v = Number(level);
       if (Number.isFinite(v)) st.amp = Math.max(0, Math.min(1, v));
@@ -654,8 +976,13 @@ def build_hybrid_center_html(
         }}
       }});
     }},
+    setPlugins(items) {{
+      st.plugins = Array.isArray(items) ? items.slice(0, 24) : [];
+    }},
     setActivePanel(panelId) {{
-      st.activePanel = panelId ? String(panelId) : null;
+      st.openArc = panelId ? String(panelId) : null;
+      st.activeSecIdx = null;
+      st.activeSubIdx = null;
     }},
     setPaused(paused) {{
       st.paused = Boolean(paused);
@@ -693,7 +1020,7 @@ class _HybridCenterPage(QWebEnginePage):
 
 
 class HybridHtmlCenterView(QWebEngineView):
-    """HTML5 Canvas holographic center stage hosted inside NativeJarvisHud."""
+    """HTML5 Canvas robotic rings stage hosted inside NativeJarvisHud."""
 
     _js_dispatch_sig = pyqtSignal(str, tuple)
 
@@ -701,6 +1028,7 @@ class HybridHtmlCenterView(QWebEngineView):
         self,
         modules: list[dict[str, Any]],
         dependencies: dict[str, list[str]],
+        data_sections: list[dict[str, Any]] | None = None,
         *,
         on_message: Callable[[dict[str, Any]], None],
         on_fatal_fallback: Callable[[], None] | None = None,
@@ -709,6 +1037,7 @@ class HybridHtmlCenterView(QWebEngineView):
         super().__init__(parent)
         self._modules = modules
         self._dependencies = dependencies
+        self._data_sections = data_sections or []
         self._on_message = on_message
         self._on_fatal_fallback = on_fatal_fallback
         self._loaded = False
@@ -730,7 +1059,11 @@ class HybridHtmlCenterView(QWebEngineView):
 
     def _load_stage_html(self) -> None:
         self._loaded = False
-        html = build_hybrid_center_html(self._modules, self._dependencies)
+        html = build_hybrid_center_html(
+            self._modules,
+            self._dependencies,
+            self._data_sections,
+        )
         self.setHtml(html, QUrl("about:blank"))
 
     def _on_load_finished(self, succeeded: bool) -> None:
@@ -811,6 +1144,9 @@ class HybridHtmlCenterView(QWebEngineView):
 
     def set_full_stats(self, metrics: dict[str, dict[str, Any]]) -> None:
         self._call_js("setFullStats", metrics)
+
+    def set_plugins(self, items: list[dict[str, Any]] | list[str]) -> None:
+        self._call_js("setPlugins", list(items or []))
 
     def set_active_panel(self, panel: str | None) -> None:
         self._call_js("setActivePanel", panel)

@@ -13,6 +13,7 @@ from core.study_maps import generate_study_map
 from ui_components.hud_host import use_html_hud, use_hybrid_html_center
 from ui_components.hybrid_center import build_hybrid_center_html, parse_hybrid_console_message
 from ui_components.native_hud_data import (
+    DATA_SECTIONS,
     DEPENDENCIES_MAP,
     MODULES,
     MODULES_BY_ID,
@@ -197,7 +198,7 @@ def test_use_hybrid_html_center_flag_and_offscreen_default():
 
 
 def test_hybrid_center_html_offline_and_valid_js(tmp_path):
-    html = build_hybrid_center_html(MODULES, DEPENDENCIES_MAP)
+    html = build_hybrid_center_html(MODULES, DEPENDENCIES_MAP, DATA_SECTIONS)
     assert "https://" not in html
     assert "http://" not in html
     assert "window.jarvisStage" in html
@@ -225,6 +226,11 @@ def test_hybrid_center_html_offline_and_valid_js(tmp_path):
         "OFFLINE DICTATION",
         "GOD'S EYE VIEW",
         "LAVAGNA",
+        "zoomInBtn",
+        "openArc",
+        "activeSecIdx",
+        "setPlugins",
+        "ESPORTA JSON",
     ):
         assert token in html
     for mod in MODULES:
@@ -259,7 +265,16 @@ def test_native_hud_hybrid_center_bridge_and_safe_fallback(monkeypatch):
     calls: list[tuple[str, tuple]] = []
 
     class FakeHtmlCenter(QWidget):
-        def __init__(self, modules, deps, *, on_message, on_fatal_fallback=None, parent=None):
+        def __init__(
+            self,
+            modules,
+            deps,
+            data_sections=None,
+            *,
+            on_message,
+            on_fatal_fallback=None,
+            parent=None,
+        ):
             super().__init__(parent)
             self._on_message = on_message
             self._on_fatal_fallback = on_fatal_fallback
@@ -288,6 +303,9 @@ def test_native_hud_hybrid_center_bridge_and_safe_fallback(monkeypatch):
         def set_full_stats(self, metrics):
             calls.append(("set_full_stats", (sorted(metrics.keys()),)))
 
+        def set_plugins(self, items):
+            calls.append(("set_plugins", (list(items),)))
+
         def set_active_panel(self, panel):
             calls.append(("set_active_panel", (panel,)))
 
@@ -301,6 +319,11 @@ def test_native_hud_hybrid_center_bridge_and_safe_fallback(monkeypatch):
     hud = native_hud_mod.NativeJarvisHud(use_html_center=True)
     try:
         assert hud.is_html_center_active is True
+        assert hud._header_frame.isHidden() is True
+        assert hud._bar_frame.isHidden() is True
+        assert hud._left_panel.isHidden() is True
+        assert hud._right_panel.isHidden() is True
+        assert hud._chat_panel.isHidden() is False
         assert "IBRIDO" in hud._title_label.text()
 
         # Simulate HTML5 center click events -> update native PyQt6 detail card & orbital
@@ -318,9 +341,17 @@ def test_native_hud_hybrid_center_bridge_and_safe_fallback(monkeypatch):
         # Runtime updates mirror to HTML5 center
         hud.set_state("thinking")
         assert ("set_state", ("THINKING",)) in calls
+        hud.set_plugins(["demo-plugin"])
+        assert ("set_plugins", (["demo-plugin"],)) in calls
+
         hud.update_stats({"cpu": 55, "ram": 62, "gpu": 18})
         assert ("set_stats", (55, 62, 18)) in calls
         assert any(name == "set_full_stats" for name, _ in calls)
+
+        exported_calls = []
+        monkeypatch.setattr(hud, "export_data_json", lambda: exported_calls.append(True))
+        hud._handle_html_center_message({"type": "export_json"})
+        assert exported_calls == [True]
 
         # Panel drawer starts hidden and opens onto the clicked robotic ring panel
         assert hud._right_panel.isHidden() is True
@@ -366,7 +397,16 @@ def test_native_hud_audio_level_from_background_thread_is_safe(monkeypatch):
     amps: list[float] = []
 
     class FakeHtmlCenter(QWidget):
-        def __init__(self, modules, deps, *, on_message, on_fatal_fallback=None, parent=None):
+        def __init__(
+            self,
+            modules,
+            deps,
+            data_sections=None,
+            *,
+            on_message,
+            on_fatal_fallback=None,
+            parent=None,
+        ):
             super().__init__(parent)
 
         def pick(self, _mid):

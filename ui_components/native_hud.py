@@ -512,9 +512,10 @@ class NativeJarvisHud(QWidget):
         root.addWidget(self._restore_btn, alignment=Qt.AlignmentFlag.AlignLeft)
 
         self._header_frame = self._build_header()
+        self._header_frame.hide()
         root.addWidget(self._header_frame)
 
-        # Middle 3-column HUD
+        # Middle HUD: clean robotic center + optional drawers
         mid = QHBoxLayout()
         mid.setSpacing(8)
 
@@ -525,6 +526,11 @@ class NativeJarvisHud(QWidget):
 
         center_col = QVBoxLayout()
         center_col.setSpacing(6)
+        self._exit_2d_safe_btn = QPushButton("↩ TORNA AGLI ANELLI")
+        self._exit_2d_safe_btn.hide()
+        self._exit_2d_safe_btn.clicked.connect(lambda: self._low_cpu_btn.click())
+        center_col.addWidget(self._exit_2d_safe_btn, alignment=Qt.AlignmentFlag.AlignRight)
+
         self._center_stack = QStackedWidget()
         self.orbital = NativeOrbitalCanvas(
             on_pick=lambda mid_id: self.pick(mid_id, open_card=True),
@@ -535,16 +541,18 @@ class NativeJarvisHud(QWidget):
             self.html_center = HybridHtmlCenterView(
                 MODULES,
                 DEPENDENCIES_MAP,
+                DATA_SECTIONS,
                 on_message=self._handle_html_center_message,
                 on_fatal_fallback=self._fallback_to_native_center,
             )
             self._center_stack.addWidget(self.html_center)
             self._center_stack.setCurrentWidget(self.html_center)
             self.orbital.stop_timer()
-        center_col.addWidget(self._center_stack, stretch=3)
+        center_col.addWidget(self._center_stack, stretch=4)
         self._detail_card = self._build_detail_card()
         center_col.addWidget(self._detail_card)
         self._chat_panel = self._build_bottom_chat_panel()
+        self._chat_panel.setMaximumHeight(175)
         center_col.addWidget(self._chat_panel, stretch=1)
         mid.addLayout(center_col, stretch=1)
 
@@ -555,8 +563,9 @@ class NativeJarvisHud(QWidget):
 
         root.addLayout(mid, stretch=1)
 
-        # Bottom control bar
+        # Bottom control bar hidden by default (controls now live in the robotic arc menu)
         self._bar_frame = self._build_bottom_bar()
+        self._bar_frame.hide()
         root.addWidget(self._bar_frame)
         self._refresh_center_mode_labels()
 
@@ -919,7 +928,9 @@ class NativeJarvisHud(QWidget):
                 self.html_center.set_paused(True)
                 self._center_stack.setCurrentWidget(self.orbital)
                 self.orbital.update()
+                self._exit_2d_safe_btn.show()
             else:
+                self._exit_2d_safe_btn.hide()
                 self.orbital.stop_timer()
                 self._center_stack.setCurrentWidget(self.html_center)
                 self.html_center.set_paused(False)
@@ -963,6 +974,9 @@ class NativeJarvisHud(QWidget):
         kind = str(payload.get("type", "")).strip()
         if kind == "open_panel":
             self.open_side_panel(str(payload.get("panel") or ""))
+            return
+        if kind == "export_json":
+            self.export_data_json()
             return
         if kind == "system_action":
             action = str(payload.get("action") or "").strip().lower()
@@ -1226,6 +1240,8 @@ class NativeJarvisHud(QWidget):
             else:
                 lines.append(f"• {item}")
         self._plugins_view.setPlainText("\n".join(lines))
+        if self.html_center is not None and hasattr(self.html_center, "set_plugins"):
+            self.html_center.set_plugins(items)
 
     def update_stats(self, stats: dict[str, Any], symbiosis: Any = None) -> None:
         s = stats or {}
