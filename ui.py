@@ -2008,9 +2008,14 @@ class MainWindow(QMainWindow):
             self._viewer3d_pending.append(script)
 
     def _render_panels(self) -> None:
+        active_native = (
+            hasattr(self, "_native_hud")
+            and self._hud_cam_stack.currentWidget() is self._native_hud
+        )
         if (
             self._hud_browser_loaded
             or self._hud_cam_stack.currentWidget() is self._hud_browser_view
+            or active_native
         ):
             for widget in (
                 self._header_panel,
@@ -2019,6 +2024,8 @@ class MainWindow(QMainWindow):
                 *self._docks.values(),
             ):
                 widget.hide()
+            if hasattr(self, "_center_split") and hasattr(self._center_split, "setSizes"):
+                self._center_split.setSizes([self._center_split.height(), 0])
             return
         widgets = {
             "header": self._header_panel,
@@ -3826,14 +3833,18 @@ class MainWindow(QMainWindow):
 
     def _show_content(self, title: str, text: str):
         """Slot — runs on Qt main thread. Updates and shows the content panel."""
-        if self._hud_browser_loaded:
-            payload_title = json.dumps(title[:48], ensure_ascii=False)
-            payload_text = json.dumps(text[:4000], ensure_ascii=False)
-            script = (
-                "if (typeof window.jarvisHudMessage === 'function') "
-                f"window.jarvisHudMessage({payload_title}, {payload_text});"
-            )
-            self._hud_browser_view.page().runJavaScript(script)
+        if (
+            self._hud_browser_loaded
+            or self._hud_cam_stack.currentWidget() is getattr(self, "_native_hud", None)
+        ):
+            if self._hud_browser_loaded:
+                payload_title = json.dumps(title[:48], ensure_ascii=False)
+                payload_text = json.dumps(text[:4000], ensure_ascii=False)
+                script = (
+                    "if (typeof window.jarvisHudMessage === 'function') "
+                    f"window.jarvisHudMessage({payload_title}, {payload_text});"
+                )
+                self._hud_browser_view.page().runJavaScript(script)
             self._content_panel.hide()
             return
         import time as _time

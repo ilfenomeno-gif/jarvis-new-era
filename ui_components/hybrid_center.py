@@ -134,18 +134,18 @@ def build_hybrid_center_html(
   ];
 
   const ACTIONS = [
-    {{ id: "remote", label: "REMOTE CONTROL" }},
-    {{ id: "fullscreen", label: "FULLSCREEN" }},
-    {{ id: "desktop_shortcut", label: "CREATE DESKTOP SHORTCUT" }},
-    {{ id: "autostart", label: "AUTO-START: OFF" }},
-    {{ id: "customize", label: "CUSTOMISE ASSISTANT" }},
-    {{ id: "audio", label: "AUDIO DEVICES" }},
-    {{ id: "memory", label: "MEMORY" }},
-    {{ id: "plugins", label: "PLUGINS" }},
-    {{ id: "dictation", label: "OFFLINE DICTATION" }},
-    {{ id: "gev", label: "GOD'S EYE VIEW" }},
-    {{ id: "whiteboard", label: "LAVAGNA" }},
-    {{ id: "toggle_2d_safe", label: "2D SAFE" }},
+    {{ id: "remote", short: "REMOTE", label: "REMOTE CONTROL" }},
+    {{ id: "fullscreen", short: "FULLSCR", label: "FULLSCREEN" }},
+    {{ id: "desktop_shortcut", short: "SHORTCUT", label: "CREATE DESKTOP SHORTCUT" }},
+    {{ id: "autostart", short: "AUTO:OFF", label: "AUTO-START: OFF" }},
+    {{ id: "customize", short: "CUSTOM", label: "CUSTOMISE ASSISTANT" }},
+    {{ id: "audio", short: "AUDIO", label: "AUDIO DEVICES" }},
+    {{ id: "memory", short: "MEMORY", label: "MEMORY" }},
+    {{ id: "plugins", short: "PLUGINS", label: "PLUGINS" }},
+    {{ id: "dictation", short: "DICTATE", label: "OFFLINE DICTATION" }},
+    {{ id: "gev", short: "GEV", label: "GOD'S EYE VIEW" }},
+    {{ id: "whiteboard", short: "LAVAGNA", label: "LAVAGNA" }},
+    {{ id: "toggle_2d_safe", short: "2D SAFE", label: "2D SAFE" }},
   ];
 
   const METRIC_ORDER = ["CPU", "MEM", "NET", "GPU", "TMP", "UP", "PROC", "OS"];
@@ -182,6 +182,7 @@ def build_hybrid_center_html(
     plugins: [],
     zoom: 1.0,
     targetZoom: 1.0,
+    autoFit: 1.0,
     panX: 0,
     panY: 0,
     mx: -9999,
@@ -220,6 +221,9 @@ def build_hybrid_center_html(
     canvas.height = Math.floor(st.height * st.dpr);
   }}
   window.addEventListener("resize", resize);
+  if (typeof ResizeObserver === "function") {{
+    new ResizeObserver(resize).observe(document.body);
+  }}
   resize();
 
   function setZoom(nextZoom) {{
@@ -291,7 +295,7 @@ def build_hybrid_center_html(
     return mid;
   }}
 
-  function drawArcLabel(r, mid, text, color, fontSpec) {{
+  function drawArcLabel(r, mid, text, color, fontSpec, maxWidth) {{
     ctx.save();
     ctx.translate(Math.cos(mid) * r, Math.sin(mid) * r);
     let rot = mid + Math.PI * 0.5;
@@ -304,7 +308,11 @@ def build_hybrid_center_html(
     ctx.font = fontSpec;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(text, 0, 0);
+    if (maxWidth > 0) {{
+      ctx.fillText(text, 0, 0, maxWidth);
+    }} else {{
+      ctx.fillText(text, 0, 0);
+    }}
     ctx.restore();
   }}
 
@@ -390,7 +398,12 @@ def build_hybrid_center_html(
     const h = st.height;
     const baseMaxR = Math.min(w, h) * 0.44;
 
+    ctx.setTransform(st.dpr, 0, 0, st.dpr, 0, 0);
+
     st.zoom += (st.targetZoom - st.zoom) * 0.18;
+    const targetFit = st.activeSecIdx !== null ? 0.74 : st.openArc ? 0.86 : 1.0;
+    st.autoFit += (targetFit - st.autoFit) * 0.16;
+    const effScale = st.zoom * st.autoFit;
     st.arcAnim += ((st.openArc ? 1 : 0) - st.arcAnim) * 0.18;
     st.subAnim += ((st.activeSecIdx !== null ? 1 : 0) - st.subAnim) * 0.18;
 
@@ -400,14 +413,14 @@ def build_hybrid_center_html(
     // Transform pointer screen coordinates into centered zoomed coordinates
     const originX = w * 0.5 + st.panX;
     const originY = h * 0.5 + st.panY;
-    const wx = (st.mx - originX) / st.zoom;
-    const wy = (st.my - originY) / st.zoom;
+    const wx = (st.mx - originX) / effScale;
+    const wy = (st.my - originY) / effScale;
     const dist = Math.hypot(wx, wy);
     const mAng = Math.atan2(wy, wx);
 
     ctx.save();
     ctx.translate(originX, originY);
-    ctx.scale(st.zoom, st.zoom);
+    ctx.scale(effScale, effScale);
 
     const rCore = baseMaxR * 0.22;
     const rP1In = baseMaxR * 0.255;
@@ -469,13 +482,14 @@ def build_hybrid_center_html(
       if (st.hoverOuter > 0.16 && !st.openArc) {{
         ctx.save();
         ctx.globalAlpha = Math.min(1, st.hoverOuter * 1.25);
-        const txt = act.label.length > 14 ? act.label.slice(0, 13) + "…" : act.label;
+        const chordMax = Math.max(24, rMid * (a1 - a0) * 0.88);
         drawArcLabel(
           rMid,
           mid,
-          hit ? act.label : txt,
+          act.short || act.label,
           hit ? "#ffffff" : "#bce6ff",
-          hit ? "bold 9px Consolas, monospace" : "bold 8px Consolas, monospace"
+          hit ? "bold 9px Consolas, monospace" : "bold 8px Consolas, monospace",
+          chordMax
         );
         ctx.restore();
       }} else {{
@@ -615,13 +629,15 @@ def build_hybrid_center_html(
           ctx.arc(px, py, isAct || hit ? 4.2 : 3.0, 0, Math.PI * 2);
           ctx.fill();
 
-          const shortLbl = sec.label.length > 16 ? sec.label.slice(0, 15) + "…" : sec.label;
+          const shortLbl = sec.label.length > 15 ? sec.label.slice(0, 14) + "…" : sec.label;
+          const rFanMid = (rFanIn + rFanOut) * 0.5;
           drawArcLabel(
-            (rFanIn + rFanOut) * 0.5,
+            rFanMid,
             mid,
-            hit || isAct ? sec.label.slice(0, 20) : shortLbl,
+            shortLbl,
             hit || isAct ? "#ffffff" : "#cdeeff",
-            "bold 8.5px Consolas, monospace"
+            "bold 8.5px Consolas, monospace",
+            Math.max(26, rFanMid * (a1 - a0) * 0.88)
           );
         }});
 
@@ -674,13 +690,15 @@ def build_hybrid_center_html(
               ctx.arc(Math.cos(sMid) * (rSubIn - 3), Math.sin(sMid) * (rSubIn - 3), 2.8, 0, Math.PI * 2);
               ctx.fill();
 
-              const shortItem = itemText.length > 18 ? itemText.slice(0, 17) + "…" : itemText;
+              const shortItem = itemText.length > 16 ? itemText.slice(0, 15) + "…" : itemText;
+              const rSubMid = (rSubIn + rSubOut) * 0.5;
               drawArcLabel(
-                (rSubIn + rSubOut) * 0.5,
+                rSubMid,
                 sMid,
                 shortItem,
                 sAct || sHit ? "#ffffff" : "#bce6ff",
-                "bold 8px Consolas, monospace"
+                "bold 8px Consolas, monospace",
+                Math.max(24, rSubMid * (sa1 - sa0) * 0.88)
               );
             }});
           }}
@@ -804,7 +822,7 @@ def build_hybrid_center_html(
       const dx = e.clientX - drag.x;
       const dy = e.clientY - drag.y;
       drag.moved = Math.hypot(dx, dy);
-      if (drag.moved > 5) {{
+      if (drag.moved > 8) {{
         canvas.classList.add("panning");
         st.panX = drag.startPanX + dx;
         st.panY = drag.startPanY + dy;
@@ -816,13 +834,14 @@ def build_hybrid_center_html(
     if (!drag) return;
     const moved = drag.moved;
     drag = null;
-    if (moved > 6) return;
+    if (moved > 8) return;
 
     const rect = canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
-    const wx = (sx - (st.width * 0.5 + st.panX)) / st.zoom;
-    const wy = (sy - (st.height * 0.5 + st.panY)) / st.zoom;
+    const effScale = st.zoom * st.autoFit;
+    const wx = (sx - (st.width * 0.5 + st.panX)) / effScale;
+    const wy = (sy - (st.height * 0.5 + st.panY)) / effScale;
     const dist = Math.hypot(wx, wy);
     const ang = Math.atan2(wy, wx);
 
@@ -903,8 +922,9 @@ def build_hybrid_center_html(
     const rect = canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
-    const wx = (sx - (st.width * 0.5 + st.panX)) / st.zoom;
-    const wy = (sy - (st.height * 0.5 + st.panY)) / st.zoom;
+    const effScale = st.zoom * st.autoFit;
+    const wx = (sx - (st.width * 0.5 + st.panX)) / effScale;
+    const wy = (sy - (st.height * 0.5 + st.panY)) / effScale;
     if (Math.hypot(wx, wy) > Math.min(st.width, st.height) * 0.5) {{
       resetView();
     }}

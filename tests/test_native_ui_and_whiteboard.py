@@ -231,6 +231,9 @@ def test_hybrid_center_html_offline_and_valid_js(tmp_path):
         "activeSecIdx",
         "setPlugins",
         "ESPORTA JSON",
+        "autoFit",
+        "setTransform",
+        "ResizeObserver",
     ):
         assert token in html
     for mod in MODULES:
@@ -562,3 +565,41 @@ def test_robotic_ring_actions_and_main_window_dispatch(monkeypatch):
     ui_module.MainWindow._system_action(fake_win, "gev")
     ui_module.MainWindow._system_action(fake_win, "whiteboard")
     assert called == ["show_gev_tab", "open_whiteboard"]
+
+
+def test_render_panels_hides_legacy_chrome_for_native_hud_and_live_stats(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication
+
+    import ui as ui_module
+    from ui_components.native_hud import NativeJarvisHud
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    assert app is not None
+
+    hidden: list[str] = []
+    sizes: list[list[int]] = []
+    native_hud = NativeJarvisHud(use_html_center=False)
+    fake_win = SimpleNamespace(
+        _native_hud=native_hud,
+        _hud_browser_view=object(),
+        _hud_browser_loaded=False,
+        _hud_cam_stack=SimpleNamespace(currentWidget=lambda: native_hud),
+        _header_panel=SimpleNamespace(hide=lambda: hidden.append("header")),
+        _content_panel=SimpleNamespace(hide=lambda: hidden.append("content")),
+        _footer_panel=SimpleNamespace(hide=lambda: hidden.append("footer")),
+        _docks={"x": SimpleNamespace(hide=lambda: hidden.append("dock"))},
+        _center_split=SimpleNamespace(height=lambda: 800, setSizes=lambda s: sizes.append(s)),
+    )
+    try:
+        ui_module.MainWindow._render_panels(fake_win)
+        assert hidden == ["header", "content", "footer", "dock"]
+        assert sizes == [[800, 0]]
+
+        native_hud._poll_live_stats()
+        assert native_hud._gauges["MEM"]._text != "N/D"
+        assert native_hud._gauges["PROC"]._text != "N/D"
+        assert native_hud._gauges["OS"]._text != "N/D"
+    finally:
+        native_hud.stop_timers()
+        native_hud.close()

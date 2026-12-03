@@ -5,10 +5,17 @@ from __future__ import annotations
 import html
 import json
 import math
+import os
+import platform
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+try:
+    import psutil
+except ImportError:  # pragma: no cover - psutil is always installed in desktop env
+    psutil = None  # type: ignore[assignment]
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, QThread, QTimer
 from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QTextCursor
@@ -588,8 +595,51 @@ class NativeJarvisHud(QWidget):
         self._audio_flush_timer.timeout.connect(self._flush_audio_level)
         self._audio_flush_timer.start()
 
+        self._prev_net: tuple[float, int] | None = None
+        self._stats_timer = QTimer(self)
+        self._stats_timer.setInterval(2000)
+        self._stats_timer.timeout.connect(self._poll_live_stats)
+        if os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() != "offscreen":
+            self._stats_timer.start()
+            QTimer.singleShot(250, self._poll_live_stats)
+
         self.pick("core", open_card=False)
         self._on_section_changed(0)
+
+    def _poll_live_stats(self) -> None:
+        if psutil is None:
+            return
+        try:
+            now = time.monotonic()
+            net_rate = 0.0
+            try:
+                counters = psutil.net_io_counters()
+                total_bytes = int(counters.bytes_sent + counters.bytes_recv)
+                if self._prev_net is not None:
+                    prev_t, prev_b = self._prev_net
+                    dt = now - prev_t
+                    if dt > 0:
+                        net_rate = max(0.0, (total_bytes - prev_b) / dt)
+                self._prev_net = (now, total_bytes)
+            except Exception:
+                pass
+
+            os_label = (
+                f"Win{platform.release()}"
+                if platform.system() == "Windows"
+                else platform.system()
+            )
+            stats: dict[str, Any] = {
+                "cpu": psutil.cpu_percent(interval=None),
+                "ram": psutil.virtual_memory().percent,
+                "net": net_rate,
+                "uptime": max(0.0, time.time() - psutil.boot_time()),
+                "processes": len(psutil.pids()),
+                "os": os_label,
+            }
+            self.update_stats(stats)
+        except Exception:
+            pass
 
     def _build_header(self) -> QFrame:
         frame = QFrame()
@@ -1316,6 +1366,7 @@ class NativeJarvisHud(QWidget):
         self._tour_timer.stop()
         self._scenario_timer.stop()
         self._audio_flush_timer.stop()
+        self._stats_timer.stop()
         self.orbital.stop_timer()
         if self.html_center is not None:
             self.html_center.shutdown()
