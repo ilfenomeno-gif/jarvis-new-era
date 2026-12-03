@@ -4504,11 +4504,15 @@ class MainWindow(QMainWindow):
     def _on_log_message(self, text: str) -> None:
         self._log.append_log(text)
         native = getattr(self, "_native_hud", None)
-        if native is not None and not str(text).startswith("SYS: Native PyQt6"):
-            if str(text).startswith("You: "):
-                native.append_chat("user", str(text)[5:])
-            elif str(text).startswith(("JARVIS:", "IRIS:")):
-                native.append_chat("assistant", str(text).split(":", 1)[1].strip())
+        raw = str(text or "").strip()
+        if native is not None and raw and not raw.startswith("SYS: Native PyQt6"):
+            lowered = raw.casefold()
+            if lowered.startswith(("you:", "tu:", "user:")):
+                native.append_chat("user", raw.split(":", 1)[1].strip())
+            elif lowered.startswith(("jarvis:", "iris:", "assistant:")):
+                native.append_chat("assistant", raw.split(":", 1)[1].strip())
+            elif lowered.startswith(("err:", "term:", "gev:")):
+                native.append_chat("system", raw)
         if text.lstrip().startswith("ERR:"):
             self._apply_state("ERROR")
 

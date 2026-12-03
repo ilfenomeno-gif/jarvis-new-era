@@ -379,3 +379,67 @@ def test_native_hud_audio_level_from_background_thread_is_safe(monkeypatch):
     finally:
         hud.stop_timers()
         hud.close()
+
+
+def test_on_log_message_forwards_titlecase_jarvis_iris_and_errors(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication
+
+    import ui as ui_module
+    from ui_components.native_hud import NativeJarvisHud
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    assert app is not None
+
+    hud = NativeJarvisHud(use_html_center=False)
+    logs: list[str] = []
+    states: list[str] = []
+    fake_win = SimpleNamespace(
+        _log=SimpleNamespace(append_log=logs.append),
+        _native_hud=hud,
+        _apply_state=states.append,
+    )
+    try:
+        ui_module.MainWindow._on_log_message(fake_win, "You: ciao")
+        ui_module.MainWindow._on_log_message(fake_win, "Jarvis: Buonasera!")
+        ui_module.MainWindow._on_log_message(fake_win, "Iris: Operativa.")
+        ui_module.MainWindow._on_log_message(fake_win, "ERR: microfono assente")
+
+        plain = hud._chat_view.toPlainText()
+        assert "[Tu] ciao" in plain
+        assert "[JARVIS] Buonasera!" in plain
+        assert "[JARVIS] Operativa." in plain
+        assert "[Sistema] ERR: microfono assente" in plain
+        assert states == ["ERROR"]
+    finally:
+        hud.stop_timers()
+        hud.close()
+
+
+def test_2d_safe_mode_loads_and_renders_jarvis_image(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtGui import QImage, QPainter
+    from PyQt6.QtWidgets import QApplication
+
+    from ui_components.native_hud import NativeOrbitalCanvas, _default_2d_safe_image_path
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    assert app is not None
+
+    img_path = _default_2d_safe_image_path()
+    assert img_path.exists()
+
+    canvas = NativeOrbitalCanvas(safe_image_path=img_path)
+    try:
+        assert canvas._safe_pixmap is not None
+        assert not canvas._safe_pixmap.isNull()
+        canvas.resize(420, 320)
+        canvas.set_low_cpu(True)
+
+        target = QImage(420, 320, QImage.Format.Format_ARGB32)
+        painter = QPainter(target)
+        canvas.render(painter)
+        painter.end()
+    finally:
+        canvas.stop_timer()
+        canvas.close()

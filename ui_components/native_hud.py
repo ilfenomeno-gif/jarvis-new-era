@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import math
 import time
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, QThread, QTimer
-from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QTextCursor
+from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QTextCursor
 from PyQt6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -43,6 +44,13 @@ from ui_components.native_hud_data import (
 )
 
 GAUGE_KEYS = ("CPU", "MEM", "NET", "GPU", "TMP", "UP", "PROC", "OS")
+
+
+def _default_2d_safe_image_path() -> Path:
+    repo_asset = Path(__file__).resolve().parent.parent / "assets" / "jarvis_2d_safe.jpg"
+    if repo_asset.exists():
+        return repo_asset
+    return Path(r"C:\Users\PC\Downloads\images (1).jpg")
 
 
 def _format_rate(value: float) -> str:
@@ -169,6 +177,7 @@ class NativeOrbitalCanvas(QWidget):
         *,
         on_pick: Callable[[str], None] | None = None,
         on_pick_sub: Callable[[dict[str, Any], int], None] | None = None,
+        safe_image_path: Path | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -178,6 +187,12 @@ class NativeOrbitalCanvas(QWidget):
         self.view_id: str | None = None  # None = main system, else subsystem solar view
         self.top_view = False
         self.low_cpu = False
+        self._safe_pixmap: QPixmap | None = None
+        img_path = Path(safe_image_path) if safe_image_path else _default_2d_safe_image_path()
+        if img_path.exists():
+            pix = QPixmap(str(img_path))
+            if not pix.isNull():
+                self._safe_pixmap = pix
         self._yaw = 0.6
         self._pitch = 0.38
         self._zoom = 1.0
@@ -298,10 +313,28 @@ class NativeOrbitalCanvas(QWidget):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             w, h = self.width(), self.height()
             painter.fillRect(0, 0, w, h, QColor("#00060a"))
+            self._hit_targets.clear()
+
+            if self.low_cpu and self._safe_pixmap is not None and not self._safe_pixmap.isNull():
+                avail_w = max(32, w - 16)
+                avail_h = max(32, h - 16)
+                scaled = self._safe_pixmap.scaled(
+                    avail_w,
+                    avail_h,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                px = (w - scaled.width()) // 2
+                py = (h - scaled.height()) // 2
+                painter.drawPixmap(px, py, scaled)
+                painter.setPen(QColor("#7aa5b6"))
+                painter.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+                painter.drawText(12, 20, "2D SAFE · J.A.R.V.I.S")
+                return
+
             cx, cy = w / 2.0, h / 2.0
             base_r = min(w, h) * 0.44
             tilt = 0.35 + 0.65 * (self._pitch / 1.35)
-            self._hit_targets.clear()
 
             # Floor radar circles
             painter.setPen(QPen(QColor(0, 212, 255, 26), 1.0))
@@ -849,6 +882,7 @@ class NativeJarvisHud(QWidget):
             if checked:
                 self.html_center.set_paused(True)
                 self._center_stack.setCurrentWidget(self.orbital)
+                self.orbital.update()
             else:
                 self.orbital.stop_timer()
                 self._center_stack.setCurrentWidget(self.html_center)
@@ -1054,9 +1088,24 @@ class NativeJarvisHud(QWidget):
     # ── Runtime / Bridge API ─────────────────────────────────────────────────
 
     def append_chat(self, role: str, text: str) -> None:
-        prefix = "Tu" if role == "user" else "Sistema" if role == "system" else "JARVIS"
-        self._chat_view.append(f"[{prefix}] {text}")
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        if role == "user":
+            prefix, color = "Tu", "#ff6b00"
+        elif role == "system":
+            prefix, color = "Sistema", "#fb7185"
+        else:
+            prefix, color = "JARVIS", "#00d4ff"
+        escaped = html.escape(clean).replace("\n", "<br>")
+        self._chat_view.append(
+            f"<div style='margin:4px 0;'>"
+            f"<b style='color:{color};'>[{prefix}]</b> "
+            f"<span style='color:#e2fbff;'>{escaped}</span>"
+            f"</div>"
+        )
         self._chat_view.moveCursor(QTextCursor.MoveOperation.End)
+        self._chat_view.ensureCursorVisible()
 
     def set_task_progress(self, progress: int | float, status: str) -> None:
         pct = max(0, min(100, int(round(progress))))
