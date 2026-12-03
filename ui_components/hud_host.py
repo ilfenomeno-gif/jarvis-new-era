@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import webbrowser
+from collections.abc import Mapping
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, Qt, QUrl, pyqtSignal, pyqtSlot
@@ -37,6 +38,23 @@ def use_html_hud(environ: dict[str, str] | None = None) -> bool:
     values = os.environ if environ is None else environ
     raw = str(values.get("JARVIS_HTML_HUD", "0") or "").strip().casefold()
     return raw in {"1", "true", "yes", "on"}
+
+
+def use_hybrid_html_center(environ: Mapping[str, str] | None = None) -> bool:
+    """Return True when the HUD should use the HTML5 center inside PyQt6 native chrome.
+
+    Enabled by default on desktop runs unless ``JARVIS_HYBRID_CENTER`` disables it.
+    Under ``QT_QPA_PLATFORM=offscreen`` it defaults to False unless explicitly opted in
+    so headless test runs do not spawn Chromium subprocesses unnecessarily.
+    """
+    values = os.environ if environ is None else environ
+    raw = str(values.get("JARVIS_HYBRID_CENTER", "") or "").strip().casefold()
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    platform = str(values.get("QT_QPA_PLATFORM", "") or "").strip().casefold()
+    return platform != "offscreen"
 
 
 class _GEVWebEnginePage(QWebEnginePage):

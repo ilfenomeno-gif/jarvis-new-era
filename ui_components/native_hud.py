@@ -23,12 +23,15 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSlider,
+    QStackedWidget,
     QTabWidget,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
 
+from ui_components.hud_host import use_hybrid_html_center
+from ui_components.hybrid_center import HybridHtmlCenterView
 from ui_components.native_hud_data import (
     DATA_SECTIONS,
     DEPENDENCIES_MAP,
@@ -409,7 +412,7 @@ class NativeOrbitalCanvas(QWidget):
 
 
 class NativeJarvisHud(QWidget):
-    """Complete native PyQt6 HUD replacing core/jarvis_hud.html without WebEngine."""
+    """Hybrid-capable HUD: PyQt6 native chrome with optional HTML5 holographic center."""
 
     def __init__(
         self,
@@ -417,6 +420,7 @@ class NativeJarvisHud(QWidget):
         on_send_text: Callable[[str], None] | None = None,
         on_system_action: Callable[[str], None] | None = None,
         symbiosis_provider: Callable[[], dict[str, Any] | None] | None = None,
+        use_html_center: bool | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -429,6 +433,8 @@ class NativeJarvisHud(QWidget):
         self._scenario_steps: list[tuple[str, str]] = []
         self._scenario_idx = 0
         self._scenario_name = ""
+        enable_html = use_hybrid_html_center() if use_html_center is None else bool(use_html_center)
+        self.html_center: HybridHtmlCenterView | None = None
 
         self.setObjectName("NativeJarvisHud")
         self.setStyleSheet(
@@ -483,11 +489,23 @@ class NativeJarvisHud(QWidget):
 
         center_col = QVBoxLayout()
         center_col.setSpacing(6)
+        self._center_stack = QStackedWidget()
         self.orbital = NativeOrbitalCanvas(
             on_pick=lambda mid_id: self.pick(mid_id, open_card=True),
             on_pick_sub=self._pick_subcomponent,
         )
-        center_col.addWidget(self.orbital, stretch=1)
+        self._center_stack.addWidget(self.orbital)
+        if enable_html:
+            self.html_center = HybridHtmlCenterView(
+                MODULES,
+                DEPENDENCIES_MAP,
+                on_message=self._handle_html_center_message,
+                on_fatal_fallback=self._fallback_to_native_center,
+            )
+            self._center_stack.addWidget(self.html_center)
+            self._center_stack.setCurrentWidget(self.html_center)
+            self.orbital.stop_timer()
+        center_col.addWidget(self._center_stack, stretch=1)
         self._detail_card = self._build_detail_card()
         center_col.addWidget(self._detail_card)
         mid.addLayout(center_col, stretch=1)
@@ -501,6 +519,7 @@ class NativeJarvisHud(QWidget):
         # Bottom control bar
         self._bar_frame = self._build_bottom_bar()
         root.addWidget(self._bar_frame)
+        self._refresh_center_mode_labels()
 
         self._clock_timer = QTimer(self)
         self._clock_timer.setInterval(1000)
@@ -526,14 +545,14 @@ class NativeJarvisHud(QWidget):
         lay = QHBoxLayout(frame)
         lay.setContentsMargins(10, 6, 10, 6)
 
-        title = QLabel("JARVIS VII · IRIS (NATIVO)")
-        title.setFont(QFont("Courier New", 11, QFont.Weight.Bold))
-        title.setStyleSheet("color: #00d4ff;")
-        lay.addWidget(title)
+        self._title_label = QLabel("JARVIS VII · IRIS (NATIVO)")
+        self._title_label.setFont(QFont("Courier New", 11, QFont.Weight.Bold))
+        self._title_label.setStyleSheet("color: #00d4ff;")
+        lay.addWidget(self._title_label)
 
-        sub = QLabel("UI PyQt6 pura · zero HTML/WebEngine · chat, sistemi, metriche e mappa")
-        sub.setStyleSheet("color: #7aa5b6; font-size: 11px;")
-        lay.addWidget(sub)
+        self._subtitle_label = QLabel("UI PyQt6 pura · chat, sistemi, metriche e mappa")
+        self._subtitle_label.setStyleSheet("color: #7aa5b6; font-size: 11px;")
+        lay.addWidget(self._subtitle_label)
         lay.addStretch(1)
 
         self._dot_left = QPushButton("● Metriche")
@@ -775,7 +794,7 @@ class NativeJarvisHud(QWidget):
         self._top_btn.clicked.connect(lambda: self.handle_command("top_view"))
         self._low_cpu_btn = QPushButton("⚡ 2D SAFE")
         self._low_cpu_btn.setCheckable(True)
-        self._low_cpu_btn.toggled.connect(self.orbital.set_low_cpu)
+        self._low_cpu_btn.toggled.connect(self._on_low_cpu_toggled)
         hide_btn = QPushButton("HUD OFF")
         hide_btn.clicked.connect(lambda: self.set_hud_visible(False))
         ctl_row.addWidget(self._top_btn)
@@ -797,6 +816,65 @@ class NativeJarvisHud(QWidget):
         lay.addLayout(ctl_col)
         return frame
 
+    @property
+    def is_html_center_active(self) -> bool:
+        """Return True when the HTML5 holographic center stage is currently displayed."""
+        return (
+            self.html_center is not None
+            and self._center_stack.currentWidget() is self.html_center
+        )
+
+    def _refresh_center_mode_labels(self) -> None:
+        if self.is_html_center_active:
+            self._title_label.setText("JARVIS VII · IRIS (IBRIDO)")
+            self._subtitle_label.setText(
+                "Centro grafico HTML5 · pannelli, chat e controlli PyQt6 nativi"
+            )
+        else:
+            self._title_label.setText("JARVIS VII · IRIS (NATIVO)")
+            self._subtitle_label.setText(
+                "UI PyQt6 pura · chat, sistemi, metriche e mappa"
+            )
+
+    def _on_low_cpu_toggled(self, checked: bool) -> None:
+        self.orbital.set_low_cpu(checked)
+        if self.html_center is not None:
+            if checked:
+                self.html_center.set_paused(True)
+                self._center_stack.setCurrentWidget(self.orbital)
+            else:
+                self.orbital.stop_timer()
+                self._center_stack.setCurrentWidget(self.html_center)
+                self.html_center.set_paused(False)
+        self._refresh_center_mode_labels()
+
+    def _fallback_to_native_center(self) -> None:
+        self._center_stack.setCurrentWidget(self.orbital)
+        if not self._low_cpu_btn.isChecked() and not self.orbital._timer.isActive():
+            self.orbital._timer.start()
+        self._refresh_center_mode_labels()
+        self._log_label.setText(
+            "Centro HTML5 riavviato troppo spesso: attivo fallback PyQt6 nativo."
+        )
+
+    def _handle_html_center_message(self, payload: dict[str, Any]) -> None:
+        kind = str(payload.get("type", "")).strip()
+        if kind == "pick":
+            mid = payload.get("id")
+            if mid:
+                self.pick(str(mid), open_card=True)
+            return
+        if kind == "pick_sub":
+            mid = str(payload.get("id") or "")
+            mod = MODULES_BY_ID.get(mid)
+            idx = payload.get("index")
+            if mod is not None and isinstance(idx, int) and not isinstance(idx, bool):
+                self._pick_subcomponent(mod, idx)
+            return
+        if kind == "open_system":
+            mid = payload.get("id")
+            self.open_system(str(mid) if mid else None)
+
     # ── Toggles & Updates ────────────────────────────────────────────────────
 
     def _left_panel_toggle(self, visible: bool) -> None:
@@ -812,6 +890,8 @@ class NativeJarvisHud(QWidget):
         for w in (self._header_frame, self._left_panel, self._right_panel, self._bar_frame):
             w.setVisible(visible)
         self._restore_btn.setVisible(not visible)
+        if self.html_center is not None:
+            self.html_center.set_paused(not visible or self._low_cpu_btn.isChecked())
 
     def _on_scale_changed(self, value: int) -> None:
         self._scale_pct = max(60, min(140, int(value)))
@@ -863,6 +943,8 @@ class NativeJarvisHud(QWidget):
         if mod is None:
             return
         self.orbital.pick(module_id)
+        if self.html_center is not None:
+            self.html_center.pick(module_id)
         for row in range(self._module_list.count()):
             item = self._module_list.item(row)
             if item.data(Qt.ItemDataRole.UserRole) == module_id:
@@ -898,6 +980,8 @@ class NativeJarvisHud(QWidget):
 
     def open_system(self, module_id: str | None) -> None:
         self.orbital.open_system(module_id)
+        if self.html_center is not None:
+            self.html_center.open_system(module_id)
         if module_id and module_id in MODULES_BY_ID and module_id != "core":
             self._log_label.setText(f"{MODULES_BY_ID[module_id]['nm']} · sistema locale")
             self.pick(module_id, open_card=False)
@@ -945,7 +1029,10 @@ class NativeJarvisHud(QWidget):
             return
         mod_id, desc = self._scenario_steps[self._scenario_idx]
         if self._scenario_idx > 0:
-            self.orbital.trigger_pulse(self._scenario_steps[self._scenario_idx - 1][0], mod_id)
+            prev_id = self._scenario_steps[self._scenario_idx - 1][0]
+            self.orbital.trigger_pulse(prev_id, mod_id)
+            if self.html_center is not None:
+                self.html_center.trigger_pulse(prev_id, mod_id)
         chips = [
             f"[{MODULES_BY_ID[mid]['nm']}]" if i == self._scenario_idx else MODULES_BY_ID[mid]["nm"]
             for i, (mid, _) in enumerate(self._scenario_steps)
@@ -971,10 +1058,16 @@ class NativeJarvisHud(QWidget):
 
     def set_audio_level(self, level: float) -> None:
         self.waveform.set_level(level)
-        self.orbital.set_amp(max(0.25, float(level)))
+        amp = max(0.25, float(level))
+        self.orbital.set_amp(amp)
+        if self.html_center is not None:
+            self.html_center.set_amp(amp)
 
     def set_state(self, state: str) -> None:
-        self._log_label.setText(f"Stato sistema: {str(state or 'IDLE').upper()}")
+        text = str(state or "IDLE").upper()
+        self._log_label.setText(f"Stato sistema: {text}")
+        if self.html_center is not None:
+            self.html_center.set_state(text)
 
     def set_plugins(self, items: list[dict[str, Any]] | list[str]) -> None:
         if not items:
@@ -1018,6 +1111,8 @@ class NativeJarvisHud(QWidget):
         self._gauges["OS"].set_value(100.0 if os_name else None, str(os_name) if os_name else "N/D")
         if symbiosis is not None:
             self._symbiosis_label.setPlainText(json.dumps(symbiosis, indent=2, ensure_ascii=False))
+        if self.html_center is not None:
+            self.html_center.set_stats(s.get("cpu"), s.get("ram"), s.get("gpu"))
 
     def handle_command(self, action: str, **kwargs: Any) -> bool:
         if action == "open_system":
@@ -1044,6 +1139,8 @@ class NativeJarvisHud(QWidget):
         if action == "top_view":
             on = self.orbital.set_top_view(kwargs.get("on"))
             self._top_btn.setChecked(on)
+            if self.html_center is not None:
+                self.html_center.set_top_view(on)
             return True
         return False
 
@@ -1052,3 +1149,5 @@ class NativeJarvisHud(QWidget):
         self._tour_timer.stop()
         self._scenario_timer.stop()
         self.orbital.stop_timer()
+        if self.html_center is not None:
+            self.html_center.shutdown()

@@ -1,13 +1,23 @@
 from __future__ import annotations
 
+import re
+import shutil
+import subprocess
 import sys
 from types import SimpleNamespace
 
 import pytest
 
 from core.study_maps import generate_study_map
-from ui_components.hud_host import use_html_hud
-from ui_components.native_hud_data import MODULES, SCENARIOS, SYSTEM_ACTIONS
+from ui_components.hud_host import use_html_hud, use_hybrid_html_center
+from ui_components.hybrid_center import build_hybrid_center_html, parse_hybrid_console_message
+from ui_components.native_hud_data import (
+    DEPENDENCIES_MAP,
+    MODULES,
+    MODULES_BY_ID,
+    SCENARIOS,
+    SYSTEM_ACTIONS,
+)
 
 pytestmark = pytest.mark.isolated
 
@@ -170,3 +180,129 @@ def test_main_ui_starts_in_native_hud_by_default(monkeypatch):
     app.processEvents()
     win._layout_timer.stop()
     win.close()
+
+
+def test_use_hybrid_html_center_flag_and_offscreen_default():
+    assert use_hybrid_html_center({}) is True
+    assert use_hybrid_html_center({"JARVIS_HYBRID_CENTER": "0"}) is False
+    assert use_hybrid_html_center({"JARVIS_HYBRID_CENTER": "false"}) is False
+    assert use_hybrid_html_center({"QT_QPA_PLATFORM": "offscreen"}) is False
+    assert (
+        use_hybrid_html_center(
+            {"QT_QPA_PLATFORM": "offscreen", "JARVIS_HYBRID_CENTER": "1"}
+        )
+        is True
+    )
+
+
+def test_hybrid_center_html_offline_and_valid_js(tmp_path):
+    html = build_hybrid_center_html(MODULES, DEPENDENCIES_MAP)
+    assert "https://" not in html
+    assert "http://" not in html
+    assert "window.jarvisStage" in html
+    for mod in MODULES:
+        assert mod["id"] in html
+
+    assert parse_hybrid_console_message("plain log") is None
+    assert parse_hybrid_console_message("HYBRID_MSG:{broken") is None
+    assert parse_hybrid_console_message('HYBRID_MSG:{"type":"pick","id":"gev"}') == {
+        "type": "pick",
+        "id": "gev",
+    }
+
+    match = re.search(r"<script>([\s\S]+?)</script>", html)
+    assert match is not None
+    node = shutil.which("node")
+    if node:
+        js_path = tmp_path / "hybrid_center_check.js"
+        js_path.write_text(match.group(1), encoding="utf-8")
+        proc = subprocess.run([node, "--check", str(js_path)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+
+
+def test_native_hud_hybrid_center_bridge_and_safe_fallback(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication, QWidget
+
+    import ui_components.native_hud as native_hud_mod
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    assert app is not None
+
+    calls: list[tuple[str, tuple]] = []
+
+    class FakeHtmlCenter(QWidget):
+        def __init__(self, modules, deps, *, on_message, on_fatal_fallback=None, parent=None):
+            super().__init__(parent)
+            self._on_message = on_message
+            self._on_fatal_fallback = on_fatal_fallback
+
+        def pick(self, mid):
+            calls.append(("pick", (mid,)))
+
+        def open_system(self, mid):
+            calls.append(("open_system", (mid,)))
+
+        def trigger_pulse(self, src, dst):
+            calls.append(("trigger_pulse", (src, dst)))
+
+        def set_amp(self, level):
+            calls.append(("set_amp", (level,)))
+
+        def set_top_view(self, on):
+            calls.append(("set_top_view", (on,)))
+
+        def set_state(self, state):
+            calls.append(("set_state", (state,)))
+
+        def set_stats(self, cpu, ram, gpu):
+            calls.append(("set_stats", (cpu, ram, gpu)))
+
+        def set_paused(self, paused):
+            calls.append(("set_paused", (paused,)))
+
+        def shutdown(self):
+            calls.append(("shutdown", ()))
+
+    monkeypatch.setattr(native_hud_mod, "HybridHtmlCenterView", FakeHtmlCenter)
+    hud = native_hud_mod.NativeJarvisHud(use_html_center=True)
+    try:
+        assert hud.is_html_center_active is True
+        assert "IBRIDO" in hud._title_label.text()
+
+        # Simulate HTML5 center click events -> update native PyQt6 detail card & orbital
+        hud._handle_html_center_message({"type": "pick", "id": "gev"})
+        assert MODULES_BY_ID["gev"]["nm"] in hud._pop_title.text()
+        assert hud._detail_card.isHidden() is False
+
+        hud._handle_html_center_message({"type": "pick_sub", "id": "gev", "index": 0})
+        assert "componente 1" in hud._pop_title.text()
+
+        hud._handle_html_center_message({"type": "open_system", "id": "gev"})
+        assert hud.orbital.view_id == "gev"
+        assert ("open_system", ("gev",)) in calls
+
+        # Runtime updates mirror to HTML5 center
+        hud.set_state("thinking")
+        assert ("set_state", ("THINKING",)) in calls
+        hud.update_stats({"cpu": 55, "ram": 62, "gpu": 18})
+        assert ("set_stats", (55, 62, 18)) in calls
+
+        # 2D Safe button switches to native QPainter canvas and pauses HTML center
+        hud._low_cpu_btn.click()
+        assert hud.is_html_center_active is False
+        assert "NATIVO" in hud._title_label.text()
+        assert ("set_paused", (True,)) in calls
+
+        # Toggling off restores HTML5 center
+        hud._low_cpu_btn.click()
+        assert hud.is_html_center_active is True
+        assert ("set_paused", (False,)) in calls
+
+        # Fatal WebEngine crash falls back automatically to native PyQt6 canvas
+        hud._fallback_to_native_center()
+        assert hud.is_html_center_active is False
+    finally:
+        hud.stop_timers()
+        assert ("shutdown", ()) in calls
+        hud.close()
