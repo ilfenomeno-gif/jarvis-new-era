@@ -33,6 +33,7 @@ memory/*.json
 *.log
 /logs/
 /data/
+data/jarvis_browser_profile/
 config/audit.jsonl
 config/harness_runs.jsonl
 /cache/3d/

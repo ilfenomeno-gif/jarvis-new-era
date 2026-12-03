@@ -48,8 +48,20 @@ class BrowserBackend(Protocol):
     def get_url(self) -> str: ...
     def get_title(self) -> str: ...
     def get_text(self, selector: str) -> str: ...
+    def get_all_texts(self, selector: str) -> list[str]: ...
     def get_input_value(self, selector: str) -> str: ...
     def go_back(self) -> str: ...
+    def go_forward(self) -> str: ...
+    def scroll_page(self, direction: str = "down", amount: int = 600) -> dict[str, int]: ...
+    def list_interactive_elements(self, limit: int = 80) -> list[dict[str, Any]]: ...
+    def read_full_page(self, max_chars: int = 24_000, section_index: int = 0) -> dict[str, Any]: ...
+    def find_and_highlight(
+        self,
+        keywords: list[str],
+        color: str = "#ffe066",
+        scroll_to_first: bool = True,
+    ) -> dict[str, Any]: ...
+    def clear_highlights(self) -> int: ...
     def set_zoom(self, direction: str) -> str: ...
     def wait_for(self, selector: str, timeout_ms: int) -> None: ...
     def screenshot(self, path: str) -> None: ...
@@ -70,6 +82,7 @@ class PlaywrightBrowser:
         headless: bool = True,
         timeout_ms: int = 10_000,
         executable_path: str | None = None,
+        user_data_dir: str | Path | None = None,
     ) -> None:
         if not isinstance(headless, bool):
             raise TypeError("headless must be a boolean.")
@@ -92,6 +105,7 @@ class PlaywrightBrowser:
         self.headless = headless
         self.timeout_ms = timeout_ms
         self.executable_path = executable_path
+        self.user_data_dir = Path(user_data_dir) if user_data_dir is not None else None
         self._playwright: Any = None
         self._browser: Any = None
         self._context: Any = None
@@ -112,10 +126,20 @@ class PlaywrightBrowser:
             launch_options: dict[str, Any] = {"headless": self.headless}
             if self.executable_path is not None:
                 launch_options["executable_path"] = self.executable_path
-            self._browser = self._playwright.chromium.launch(**launch_options)
-            self._context = self._browser.new_context()
-            self._context.grant_permissions(["clipboard-read", "clipboard-write"])
-            self._page = self._context.new_page()
+            if self.user_data_dir is not None:
+                self.user_data_dir.mkdir(parents=True, exist_ok=True)
+                self._context = self._playwright.chromium.launch_persistent_context(
+                    str(self.user_data_dir),
+                    **launch_options,
+                )
+                self._context.grant_permissions(["clipboard-read", "clipboard-write"])
+                pages = list(getattr(self._context, "pages", []) or [])
+                self._page = pages[0] if pages else self._context.new_page()
+            else:
+                self._browser = self._playwright.chromium.launch(**launch_options)
+                self._context = self._browser.new_context()
+                self._context.grant_permissions(["clipboard-read", "clipboard-write"])
+                self._page = self._context.new_page()
             self._page.set_default_timeout(self.timeout_ms)
         except Exception:
             self.close()
@@ -212,6 +236,12 @@ class PlaywrightBrowser:
             raise LookupError(f"Browser element not found: {selector}")
         return element.inner_text()
 
+    def get_all_texts(self, selector: str) -> list[str]:
+        if not isinstance(selector, str) or not selector.strip():
+            raise ValueError("selector must be non-empty text.")
+        locator = self._require_page().locator(selector)
+        return [locator.nth(i).inner_text() for i in range(locator.count())]
+
     def get_input_value(self, selector: str) -> str:
         element = self.find_element(selector)
         if element is None:
@@ -222,6 +252,213 @@ class PlaywrightBrowser:
         page = self._require_page()
         page.go_back(wait_until="domcontentloaded")
         return page.url
+
+    def go_forward(self) -> str:
+        page = self._require_page()
+        page.go_forward(wait_until="domcontentloaded")
+        return page.url
+
+    def scroll_page(self, direction: str = "down", amount: int = 600) -> dict[str, int]:
+        if direction not in {"up", "down", "top", "bottom"}:
+            raise ValueError("direction must be up, down, top, or bottom.")
+        if isinstance(amount, bool) or not isinstance(amount, int) or not 1 <= amount <= 20_000:
+            raise ValueError("amount must be an integer between 1 and 20000.")
+        page = self._require_page()
+        return page.evaluate(
+            """args => {
+                if (args.direction === "top") window.scrollTo(0, 0);
+                else if (args.direction === "bottom") window.scrollTo(0, document.body.scrollHeight);
+                else if (args.direction === "up") window.scrollBy(0, -args.amount);
+                else window.scrollBy(0, args.amount);
+                return {
+                    scroll_x: Math.round(window.scrollX),
+                    scroll_y: Math.round(window.scrollY),
+                    scroll_height: Math.round(document.body.scrollHeight || 0),
+                };
+            }""",
+            {"direction": direction, "amount": amount},
+        )
+
+    def list_interactive_elements(self, limit: int = 80) -> list[dict[str, Any]]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 300:
+            raise ValueError("limit must be an integer between 1 and 300.")
+        page = self._require_page()
+        return page.evaluate(
+            """limit => {
+                const nodes = Array.from(document.querySelectorAll(
+                    "button, a[href], input, textarea, select, [role='button'], [role='link'], [role='tab']"
+                ));
+                const out = [];
+                for (let idx = 0; idx < nodes.length && out.length < limit; idx++) {
+                    const el = nodes[idx];
+                    const style = getComputedStyle(el);
+                    if (style.display === "none" || style.visibility === "hidden") continue;
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width <= 0 && rect.height <= 0) continue;
+                    const label = (
+                        el.getAttribute("aria-label") ||
+                        el.getAttribute("placeholder") ||
+                        el.innerText ||
+                        el.textContent ||
+                        el.value ||
+                        ""
+                    ).replace(/\\s+/g, " ").trim().slice(0, 140);
+                    let selector = el.tagName.toLowerCase();
+                    if (el.id) selector += "#" + CSS.escape(el.id);
+                    else if (el.name) selector += `[name="${el.name.replace(/"/g, '\\"')}"]`;
+                    else if (el.getAttribute("aria-label")) {
+                        selector += `[aria-label="${el.getAttribute("aria-label").replace(/"/g, '\\"')}"]`;
+                    }
+                    out.push({
+                        tag: el.tagName.toLowerCase(),
+                        role: el.getAttribute("role") || el.tagName.toLowerCase(),
+                        label,
+                        text: (el.innerText || el.textContent || "").replace(/\\s+/g, " ").trim().slice(0, 140),
+                        selector,
+                        disabled: Boolean(el.disabled || el.getAttribute("aria-disabled") === "true"),
+                    });
+                }
+                return out;
+            }""",
+            limit,
+        )
+
+    def read_full_page(self, max_chars: int = 24_000, section_index: int = 0) -> dict[str, Any]:
+        if isinstance(max_chars, bool) or not isinstance(max_chars, int) or not 200 <= max_chars <= 50_000:
+            raise ValueError("max_chars must be an integer between 200 and 50000.")
+        if isinstance(section_index, bool) or not isinstance(section_index, int) or section_index < 0:
+            raise ValueError("section_index must be a non-negative integer.")
+        page = self._require_page()
+        raw = page.evaluate(
+            """() => {
+                const headings = Array.from(document.querySelectorAll("h1, h2, h3"))
+                    .map(h => (h.innerText || h.textContent || "").replace(/\\s+/g, " ").trim())
+                    .filter(Boolean)
+                    .slice(0, 60);
+                const text = (document.body ? (document.body.innerText || document.body.textContent || "") : "").trim();
+                return {
+                    url: location.href,
+                    title: document.title || "",
+                    headings,
+                    text,
+                };
+            }"""
+        )
+        full_text = str(raw.get("text", ""))
+        total_chars = len(full_text)
+        total_sections = max(1, (total_chars + max_chars - 1) // max_chars) if total_chars else 1
+        idx = min(section_index, total_sections - 1)
+        start = idx * max_chars
+        chunk = full_text[start : start + max_chars]
+        return {
+            "url": raw.get("url", ""),
+            "title": raw.get("title", ""),
+            "headings": raw.get("headings", []),
+            "text": chunk,
+            "total_chars": total_chars,
+            "section_index": idx,
+            "total_sections": total_sections,
+            "has_more": idx + 1 < total_sections,
+        }
+
+    def find_and_highlight(
+        self,
+        keywords: list[str],
+        color: str = "#ffe066",
+        scroll_to_first: bool = True,
+    ) -> dict[str, Any]:
+        cleaned = [str(k).strip() for k in (keywords or []) if str(k).strip()]
+        if not cleaned:
+            raise ValueError("keywords must contain at least one non-empty term.")
+        if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}|[a-zA-Z]{3,20}", color.strip()):
+            raise ValueError("color must be a CSS color name or 6-digit hex.")
+        page = self._require_page()
+        return page.evaluate(
+            """args => {
+                const skipTags = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEXTAREA", "INPUT", "SELECT", "MARK"]);
+                const escaped = args.keywords.map(k => k.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&"));
+                const regex = new RegExp("(" + escaped.join("|") + ")", "gi");
+                const byKeyword = Object.fromEntries(args.keywords.map(k => [k, 0]));
+                const snippets = [];
+                let firstMark = null;
+                let totalMatches = 0;
+
+                const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+                const nodes = [];
+                let node;
+                while ((node = walker.nextNode())) {
+                    if (!node.nodeValue || !node.parentElement) continue;
+                    if (skipTags.has(node.parentElement.tagName)) continue;
+                    if (regex.test(node.nodeValue)) {
+                        regex.lastIndex = 0;
+                        nodes.push(node);
+                    }
+                }
+                for (const textNode of nodes) {
+                    const value = textNode.nodeValue;
+                    regex.lastIndex = 0;
+                    let lastIndex = 0;
+                    const frag = document.createDocumentFragment();
+                    let match;
+                    while ((match = regex.exec(value)) !== null) {
+                        if (match.index > lastIndex) {
+                            frag.appendChild(document.createTextNode(value.slice(lastIndex, match.index)));
+                        }
+                        const mark = document.createElement("mark");
+                        mark.dataset.jarvisHl = "1";
+                        mark.style.background = args.color;
+                        mark.style.color = "#000";
+                        mark.style.padding = "0 2px";
+                        mark.style.borderRadius = "2px";
+                        mark.textContent = match[0];
+                        frag.appendChild(mark);
+                        if (!firstMark) firstMark = mark;
+                        totalMatches++;
+                        const matchedLower = match[0].toLowerCase();
+                        for (const kw of args.keywords) {
+                            if (kw.toLowerCase() === matchedLower) {
+                                byKeyword[kw] = (byKeyword[kw] || 0) + 1;
+                                break;
+                            }
+                        }
+                        if (snippets.length < 12) {
+                            const s0 = Math.max(0, match.index - 40);
+                            const s1 = Math.min(value.length, regex.lastIndex + 40);
+                            snippets.push(value.slice(s0, s1).replace(/\\s+/g, " ").trim());
+                        }
+                        lastIndex = regex.lastIndex;
+                    }
+                    if (lastIndex < value.length) {
+                        frag.appendChild(document.createTextNode(value.slice(lastIndex)));
+                    }
+                    textNode.parentNode.replaceChild(frag, textNode);
+                }
+                if (args.scrollToFirst && firstMark && typeof firstMark.scrollIntoView === "function") {
+                    firstMark.scrollIntoView({behavior: "smooth", block: "center"});
+                }
+                return {keywords: args.keywords, total_matches: totalMatches, by_keyword: byKeyword, snippets};
+            }""",
+            {"keywords": cleaned, "color": color.strip(), "scrollToFirst": bool(scroll_to_first)},
+        )
+
+    def clear_highlights(self) -> int:
+        page = self._require_page()
+        return int(
+            page.evaluate(
+                """() => {
+                    const marks = Array.from(document.querySelectorAll("mark[data-jarvis-hl='1']"));
+                    let removed = 0;
+                    for (const mark of marks) {
+                        const parent = mark.parentNode;
+                        if (!parent) continue;
+                        parent.replaceChild(document.createTextNode(mark.textContent || ""), mark);
+                        parent.normalize();
+                        removed++;
+                    }
+                    return removed;
+                }"""
+            )
+        )
 
     def set_zoom(self, direction: str) -> str:
         if direction not in {"in", "out", "reset"}:
@@ -358,6 +595,8 @@ class PlaywrightBrowser:
         try:
             if self._browser is not None:
                 self._browser.close()
+            elif self._context is not None:
+                self._context.close()
         finally:
             self._browser = None
             self._context = None
@@ -387,9 +626,14 @@ class MockBrowser:
         self.text_by_selector: dict[str, str] = {"#search": "Mock search result"}
         self.values: dict[str, str] = {}
         self.history: list[str] = []
+        self.forward_history: list[str] = []
         self.clipboard_text = ""
         self.selection_text = ""
         self.video_state = {"paused": True, "currentTime": 0.0, "duration": 1.0}
+        self.scroll_y = 0
+        self.interactive_elements: list[dict[str, Any]] | None = None
+        self.highlights: list[str] = []
+        self.texts_by_selector: dict[str, list[str]] = {}
 
     def start(self) -> None:
         self.started = True
@@ -401,6 +645,7 @@ class MockBrowser:
         validated = _validate_url(url)
         self.current_url = validated
         self.history.append(validated)
+        self.forward_history.clear()
         self.navigations.append(validated)
         return validated
 
@@ -459,6 +704,14 @@ class MockBrowser:
             raise LookupError(f"Browser element not found: {selector}")
         return self.text_by_selector.get(selector, "")
 
+    def get_all_texts(self, selector: str) -> list[str]:
+        if not self.started:
+            raise RuntimeError("Browser is not started.")
+        if selector in self.texts_by_selector:
+            return list(self.texts_by_selector[selector])
+        val = self.text_by_selector.get(selector)
+        return [val] if val else []
+
     def get_input_value(self, selector: str) -> str:
         if self.find_element(selector) is None:
             raise LookupError(f"Browser element not found: {selector}")
@@ -466,10 +719,108 @@ class MockBrowser:
 
     def go_back(self) -> str:
         if len(self.history) > 1:
-            self.history.pop()
+            self.forward_history.append(self.history.pop())
             self.current_url = self.history[-1]
         self.actions.append(("go_back",))
         return self.get_url()
+
+    def go_forward(self) -> str:
+        if self.forward_history:
+            nxt = self.forward_history.pop()
+            self.history.append(nxt)
+            self.current_url = nxt
+        self.actions.append(("go_forward",))
+        return self.get_url()
+
+    def scroll_page(self, direction: str = "down", amount: int = 600) -> dict[str, int]:
+        if direction not in {"up", "down", "top", "bottom"}:
+            raise ValueError("direction must be up, down, top, or bottom.")
+        if direction == "top":
+            self.scroll_y = 0
+        elif direction == "bottom":
+            self.scroll_y = 2400
+        elif direction == "up":
+            self.scroll_y = max(0, self.scroll_y - amount)
+        else:
+            self.scroll_y += amount
+        self.actions.append(("scroll", direction, amount))
+        return {"scroll_x": 0, "scroll_y": self.scroll_y, "scroll_height": 2400}
+
+    def list_interactive_elements(self, limit: int = 80) -> list[dict[str, Any]]:
+        if not self.started:
+            raise RuntimeError("Browser is not started.")
+        if self.interactive_elements is not None:
+            return list(self.interactive_elements[:limit])
+        items = []
+        for elem in sorted(self.elements):
+            if elem == "body":
+                continue
+            items.append({
+                "tag": "button" if "button" in elem else "element",
+                "role": elem.split(":", 1)[0] if ":" in elem else "element",
+                "label": elem.split(":", 1)[-1] if ":" in elem else elem,
+                "text": elem,
+                "selector": elem,
+                "disabled": False,
+            })
+        return items[:limit]
+
+    def read_full_page(self, max_chars: int = 24_000, section_index: int = 0) -> dict[str, Any]:
+        if not self.started:
+            raise RuntimeError("Browser is not started.")
+        full_text = self.text_by_selector.get("body", "")
+        total_chars = len(full_text)
+        total_sections = max(1, (total_chars + max_chars - 1) // max_chars) if total_chars else 1
+        idx = min(max(0, section_index), total_sections - 1)
+        start = idx * max_chars
+        return {
+            "url": self.get_url(),
+            "title": self.get_title(),
+            "headings": [line.strip("# ") for line in full_text.splitlines() if line.startswith("#")][:20],
+            "text": full_text[start : start + max_chars],
+            "total_chars": total_chars,
+            "section_index": idx,
+            "total_sections": total_sections,
+            "has_more": idx + 1 < total_sections,
+        }
+
+    def find_and_highlight(
+        self,
+        keywords: list[str],
+        color: str = "#ffe066",
+        scroll_to_first: bool = True,
+    ) -> dict[str, Any]:
+        if not self.started:
+            raise RuntimeError("Browser is not started.")
+        cleaned = [str(k).strip() for k in (keywords or []) if str(k).strip()]
+        if not cleaned:
+            raise ValueError("keywords must contain at least one non-empty term.")
+        body = self.text_by_selector.get("body", "")
+        by_keyword: dict[str, int] = {}
+        snippets: list[str] = []
+        total = 0
+        for kw in cleaned:
+            matches = list(re.finditer(re.escape(kw), body, flags=re.IGNORECASE))
+            by_keyword[kw] = len(matches)
+            total += len(matches)
+            for match in matches[:3]:
+                s0 = max(0, match.start() - 30)
+                s1 = min(len(body), match.end() + 30)
+                snippets.append(body[s0:s1].strip())
+        self.highlights = list(dict.fromkeys([*self.highlights, *cleaned]))
+        self.actions.append(("highlight", tuple(cleaned), color, scroll_to_first))
+        return {
+            "keywords": cleaned,
+            "total_matches": total,
+            "by_keyword": by_keyword,
+            "snippets": snippets,
+        }
+
+    def clear_highlights(self) -> int:
+        count = len(self.highlights)
+        self.highlights.clear()
+        self.actions.append(("clear_highlights",))
+        return count
 
     def set_zoom(self, direction: str) -> str:
         if direction not in {"in", "out", "reset"}:
@@ -598,11 +949,37 @@ class BrowserAutomation:
     def get_text(self, selector: str) -> str:
         return _bounded_page_text(self._call(self.backend.get_text, selector).strip())
 
+    def get_all_texts(self, selector: str) -> list[str]:
+        return list(self._call(self.backend.get_all_texts, selector))
+
     def get_input_value(self, selector: str) -> str:
         return self._call(self.backend.get_input_value, selector)
 
     def go_back(self) -> str:
         return self._call(self.backend.go_back)
+
+    def go_forward(self) -> str:
+        return self._call(self.backend.go_forward)
+
+    def scroll_page(self, direction: str = "down", amount: int = 600) -> dict[str, int]:
+        return self._call(self.backend.scroll_page, direction, amount)
+
+    def list_interactive_elements(self, limit: int = 80) -> list[dict[str, Any]]:
+        return self._call(self.backend.list_interactive_elements, limit)
+
+    def read_full_page(self, max_chars: int = 24_000, section_index: int = 0) -> dict[str, Any]:
+        return self._call(self.backend.read_full_page, max_chars, section_index)
+
+    def find_and_highlight(
+        self,
+        keywords: list[str],
+        color: str = "#ffe066",
+        scroll_to_first: bool = True,
+    ) -> dict[str, Any]:
+        return self._call(self.backend.find_and_highlight, keywords, color, scroll_to_first)
+
+    def clear_highlights(self) -> int:
+        return self._call(self.backend.clear_highlights)
 
     def set_zoom(self, direction: str) -> str:
         if direction not in {"in", "out", "reset"}:
