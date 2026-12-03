@@ -14,6 +14,8 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, TypeVar
 
+from core.process_lifecycle import attach_kill_on_close_job
+
 PROTOCOL_VERSION = 1
 MAX_MESSAGE_BYTES = 1_048_576
 DEFAULT_TIMEOUT_SECONDS = 0.5
@@ -184,6 +186,7 @@ def _run_binary_sidecar(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        attach_kill_on_close_job(process)
     except OSError as exc:
         raise SidecarError(f"Could not start sidecar ({type(exc).__name__}).") from None
 

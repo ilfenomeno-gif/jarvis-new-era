@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -317,6 +318,18 @@ def _parent_pid(process: psutil.Process) -> int:
         return 0
 
 
+def _is_zombie_alert_row(row: Mapping[str, Any]) -> bool:
+    """Return True for true UNIX zombies or anomalous unprotected orphans."""
+    status = row.get("status")
+    if status == psutil.STATUS_ZOMBIE:
+        return True
+    if status != "orphan" or row.get("protected", False):
+        return False
+    cpu = float(row.get("cpu_percent", 0.0) or 0.0)
+    ram = float(row.get("memory_percent", 0.0) or 0.0)
+    return cpu >= _DEFAULT_CPU_THRESHOLD or ram >= _DEFAULT_RAM_THRESHOLD
+
+
 def find_zombies(limit: int = _MAX_LIST_LIMIT) -> list[dict[str, Any]]:
     """Find zombies and likely orphans; PPID 0 or a missing parent is an orphan heuristic."""
     _validate_limit(limit)
@@ -330,7 +343,9 @@ def find_zombies(limit: int = _MAX_LIST_LIMIT) -> list[dict[str, Any]]:
                 issues = []
                 if status == psutil.STATUS_ZOMBIE:
                     issues.append("zombie")
-                if ppid == 0 or (ppid > 1 and not psutil.pid_exists(ppid)):
+                if not row["protected"] and (
+                    ppid == 0 or (ppid > 1 and not psutil.pid_exists(ppid))
+                ):
                     issues.append("orphan")
                 if issues:
                     found.append({**row, "ppid": ppid, "issues": issues})
@@ -822,7 +837,7 @@ class ProcessMaster:
                         if _poll_status_is_costly() else rows
                     )
                     zombies = any(
-                        row["status"] in (psutil.STATUS_ZOMBIE, "orphan")
+                        _is_zombie_alert_row(row)
                         and 0 <= time.time() - row.get("observed_at", 0)
                         <= self.refresh_interval * 2
                         for row in all_rows

@@ -1594,3 +1594,54 @@ def test_jarvis_live_single_local_voice_confirmation(monkeypatch, outcome):
     assert done.wait(2)
     assert process.stopped is (outcome == "confirm")
     assert gate.process_voice_candidate() is None
+
+
+def test_find_zombies_skips_protected_system_orphans(monkeypatch):
+    system_proc = FakeProcess(pid=4, ppid=0, name="System", status="running")
+    user_orphan = FakeProcess(pid=4321, ppid=9999, name="app.exe", status="running")
+    monkeypatch.setattr(
+        process_master.psutil,
+        "process_iter",
+        lambda: [system_proc, user_orphan],
+    )
+    monkeypatch.setattr(process_master.psutil, "pid_exists", lambda _pid: False)
+    monkeypatch.setattr(process_master, "_protected_pids", lambda: {4})
+    process_master._references.clear()
+
+    rows = process_master.find_zombies()
+
+    assert len(rows) == 1
+    assert rows[0]["pid"] == 4321
+    assert rows[0]["issues"] == ["orphan"]
+
+
+def test_is_zombie_alert_row_ignores_benign_windows_orphans():
+    benign_orphan = {
+        "status": "orphan",
+        "protected": False,
+        "cpu_percent": 1.2,
+        "memory_percent": 3.4,
+    }
+    protected_orphan = {
+        "status": "orphan",
+        "protected": True,
+        "cpu_percent": 99.0,
+        "memory_percent": 95.0,
+    }
+    runaway_orphan = {
+        "status": "orphan",
+        "protected": False,
+        "cpu_percent": 85.0,
+        "memory_percent": 5.0,
+    }
+    true_zombie = {
+        "status": process_master.psutil.STATUS_ZOMBIE,
+        "protected": False,
+        "cpu_percent": 0.0,
+        "memory_percent": 0.0,
+    }
+
+    assert process_master._is_zombie_alert_row(benign_orphan) is False
+    assert process_master._is_zombie_alert_row(protected_orphan) is False
+    assert process_master._is_zombie_alert_row(runaway_orphan) is True
+    assert process_master._is_zombie_alert_row(true_zombie) is True

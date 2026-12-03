@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import atexit
 import json
+import logging
 import threading
 from typing import Any
 
@@ -13,6 +15,7 @@ _CONFIRM_ACTIONS = {"ask", "new_chat"}
 
 _BRIDGE_LOCK = threading.Lock()
 _DEFAULT_BRIDGE: WebChatbotBridge | None = None
+_LOG = logging.getLogger(__name__)
 
 
 def _get_bridge(custom: WebChatbotBridge | None = None) -> WebChatbotBridge:
@@ -23,6 +26,23 @@ def _get_bridge(custom: WebChatbotBridge | None = None) -> WebChatbotBridge:
         if _DEFAULT_BRIDGE is None:
             _DEFAULT_BRIDGE = WebChatbotBridge()
         return _DEFAULT_BRIDGE
+
+
+def close_default_bridge() -> None:
+    """Close and clear the shared web chatbot browser bridge if initialized."""
+    global _DEFAULT_BRIDGE
+    with _BRIDGE_LOCK:
+        bridge = _DEFAULT_BRIDGE
+        _DEFAULT_BRIDGE = None
+    if bridge is None:
+        return
+    try:
+        bridge.close()
+    except Exception as exc:
+        _LOG.debug("Failed to close default web chatbot bridge: %s", type(exc).__name__)
+
+
+atexit.register(close_default_bridge)
 
 
 def web_chatbot(

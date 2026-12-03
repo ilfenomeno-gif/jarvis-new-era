@@ -1,6 +1,7 @@
 """Lazily-built singletons shared by the skill/connector actions."""
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import threading
@@ -119,9 +120,12 @@ def get_runtime() -> Runtime:
 
 
 def shutdown_runtime() -> None:
+    from actions.web_chatbot import close_default_bridge
     from core.memory_store import close_all_memory_stores
 
     if _runtime is not None:
         _runtime.watchdog.stop()
         _runtime.public_apis.stop()
+    with contextlib.suppress(Exception):
+        close_default_bridge()
     close_all_memory_stores()

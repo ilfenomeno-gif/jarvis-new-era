@@ -28,6 +28,7 @@ from pathlib import Path
 
 from core.logging_config import install_redaction_filter
 from core.model_gen import clean_prompt, model_name
+from core.process_lifecycle import attach_kill_on_close_job
 from core.viewer3d import MAX_MODEL_BYTES, MODELS_DIR
 
 BASE = Path(__file__).resolve().parent.parent
@@ -218,6 +219,7 @@ def _run_monitored(cmd: list[str], timeout: float, backend_name: str,
                 encoding="utf-8", errors="replace", creationflags=flags,
                 cwd=str(BASE), env=_worker_env(selected_backend),
             )
+            attach_kill_on_close_job(proc)
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:

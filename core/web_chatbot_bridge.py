@@ -315,3 +315,7 @@ class WebChatbotBridge:
             "profile_dir": str(default_chatbot_profile_dir()),
             "supported_providers": sorted(ADAPTERS),
         }
+
+    def close(self) -> None:
+        """Close the underlying browser backend cleanly."""
+        self.browser.close()

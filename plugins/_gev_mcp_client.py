@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from core.guardrails import trusted_internal_subprocess
+from core.process_lifecycle import attach_kill_on_close_job
 
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
@@ -78,6 +79,7 @@ class McpStdioClient:
                 bufsize=1,
                 **creation_options,
             )
+        attach_kill_on_close_job(self._process)
         self._failure = None
         try:
             if self._process_started is not None:
