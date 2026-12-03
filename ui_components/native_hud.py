@@ -1,0 +1,1054 @@
+"""Pure native PyQt6 JARVIS HUD replicating the entire HTML HUD without WebEngine."""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer
+from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QTextCursor
+from PyQt6.QtWidgets import (
+    QComboBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QProgressBar,
+    QPushButton,
+    QSlider,
+    QTabWidget,
+    QTextBrowser,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ui_components.native_hud_data import (
+    DATA_SECTIONS,
+    DEPENDENCIES_MAP,
+    MODULES,
+    MODULES_BY_ID,
+    PALETTE,
+    SCENARIOS,
+    SYSTEM_ACTIONS,
+)
+
+GAUGE_KEYS = ("CPU", "MEM", "NET", "GPU", "TMP", "UP", "PROC", "OS")
+
+
+def _format_rate(value: float) -> str:
+    if value < 1024:
+        return f"{value:.0f} B/s"
+    if value < 1_048_576:
+        return f"{value / 1024:.0f} KB/s"
+    return f"{value / 1_048_576:.1f} MB/s"
+
+
+def _format_uptime(seconds: float) -> str:
+    mins = int(seconds // 60)
+    days = mins // 1440
+    hours = (mins % 1440) // 60
+    if days:
+        return f"{days}g {hours}h"
+    return f"{hours}h {mins % 60}m"
+
+
+class NativeCircularGauge(QWidget):
+    """Crisp circular arc telemetry gauge painted with QPainter."""
+
+    def __init__(self, key: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.key = key
+        self._pct: float = 0.0
+        self._text: str = "N/D"
+        self.setMinimumSize(54, 62)
+
+    def set_value(self, pct: float | None, text: str | None = None) -> None:
+        if pct is None or not math.isfinite(pct):
+            self._pct = 0.0
+            self._text = text if text is not None else "N/D"
+        else:
+            self._pct = max(0.0, min(100.0, float(pct)))
+            self._text = text if text is not None else f"{round(self._pct)}%"
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            side = min(self.width(), self.height() - 14)
+            cx = self.width() / 2.0
+            cy = side / 2.0 + 2.0
+            radius = max(12.0, side / 2.0 - 4.0)
+            rect = QRectF(cx - radius, cy - radius, radius * 2, radius * 2)
+
+            painter.setPen(QPen(QColor(0, 212, 255, 42), 4.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawEllipse(rect)
+
+            if self._pct > 0:
+                color = (
+                    QColor("#ff3355")
+                    if self._pct > 90
+                    else QColor("#ff6b00")
+                    if self._pct > 70
+                    else QColor("#00d4ff")
+                )
+                painter.setPen(QPen(color, 4.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                span = -int(round(self._pct / 100.0 * 360 * 16))
+                painter.drawArc(rect, 90 * 16, span)
+
+            painter.setPen(QColor("#8ffcff"))
+            painter.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._text[:8])
+
+            painter.setPen(QColor("#7aa5b6"))
+            painter.setFont(QFont("Courier New", 7))
+            painter.drawText(
+                QRectF(0, self.height() - 14, self.width(), 14),
+                Qt.AlignmentFlag.AlignCenter,
+                self.key,
+            )
+        finally:
+            painter.end()
+
+
+class NativeWaveformWidget(QWidget):
+    """Lightweight QPainter microphone/speech waveform."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._amp = 0.0
+        self._phase = 0.0
+        self.setMinimumSize(140, 42)
+        self.setMaximumHeight(48)
+
+    def set_level(self, level: float) -> None:
+        self._amp = max(0.0, min(1.0, float(level)))
+        self._phase += 0.35
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            w, h = self.width(), self.height()
+            mid = h / 2.0
+            if self._amp <= 0.12:
+                painter.setPen(QPen(QColor(0, 212, 255, 110), 1.5))
+                painter.drawLine(0, int(mid), w, int(mid))
+                return
+            painter.setPen(QPen(QColor("#00d4ff"), 2.0))
+            prev = QPointF(0.0, mid)
+            for x in range(4, w + 1, 4):
+                y = (
+                    mid
+                    + math.sin(x * 0.05 + self._phase) * (mid - 6) * self._amp * math.sin(x * 0.015 + self._phase * 0.5)
+                    + math.sin(x * 0.13 - self._phase * 1.4) * 5.0 * self._amp
+                )
+                curr = QPointF(float(x), y)
+                painter.drawLine(prev, curr)
+                prev = curr
+        finally:
+            painter.end()
+
+
+class NativeOrbitalCanvas(QWidget):
+    """Interactive 2.5D orbital architecture map rendered purely via QPainter."""
+
+    def __init__(
+        self,
+        *,
+        on_pick: Callable[[str], None] | None = None,
+        on_pick_sub: Callable[[dict[str, Any], int], None] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._on_pick = on_pick
+        self._on_pick_sub = on_pick_sub
+        self.selected_id = "core"
+        self.view_id: str | None = None  # None = main system, else subsystem solar view
+        self.top_view = False
+        self.low_cpu = False
+        self._yaw = 0.6
+        self._pitch = 0.38
+        self._zoom = 1.0
+        self._t = 0.0
+        self._amp = 0.25
+        self._drag_pos: QPointF | None = None
+        self._drag_moved = 0.0
+        self._hit_targets: list[tuple[float, float, float, str, int | None]] = []
+        self._pulse_edge: tuple[str, str, float] | None = None
+
+        self.setMinimumSize(320, 260)
+        self._timer = QTimer(self)
+        self._timer.setInterval(40)  # 25 FPS max, stops cleanly in low-CPU mode
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+
+    def stop_timer(self) -> None:
+        self._timer.stop()
+
+    def set_low_cpu(self, enabled: bool) -> None:
+        self.low_cpu = bool(enabled)
+        if self.low_cpu:
+            self._timer.stop()
+        elif not self._timer.isActive():
+            self._timer.start()
+        self.update()
+
+    def set_top_view(self, on: bool | None = None) -> bool:
+        self.top_view = (not self.top_view) if on is None else bool(on)
+        self._pitch = 1.25 if self.top_view else 0.38
+        self.update()
+        return self.top_view
+
+    def set_amp(self, amp: float) -> None:
+        self._amp = max(0.0, min(1.0, float(amp)))
+        if self.low_cpu:
+            self.update()
+
+    def trigger_pulse(self, src_id: str, dst_id: str) -> None:
+        self._pulse_edge = (src_id, dst_id, time.monotonic())
+        self.update()
+
+    def pick(self, module_id: str) -> None:
+        if module_id in MODULES_BY_ID:
+            self.selected_id = module_id
+            self.update()
+
+    def open_system(self, module_id: str | None) -> None:
+        if module_id and module_id != "core" and module_id in MODULES_BY_ID:
+            self.view_id = module_id
+            self.selected_id = module_id
+        else:
+            self.view_id = None
+            self.selected_id = "core"
+        self.update()
+
+    def _tick(self) -> None:
+        if self.low_cpu or not self.isVisible():
+            return
+        self._t += 0.04
+        if self._drag_pos is None:
+            self._yaw += 0.004
+        if self._pulse_edge is not None and time.monotonic() - self._pulse_edge[2] > 0.9:
+            self._pulse_edge = None
+        self.update()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.position()
+            self._drag_moved = 0.0
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_pos is None:
+            return
+        delta = event.position() - self._drag_pos
+        self._drag_moved += abs(delta.x()) + abs(delta.y())
+        self._yaw += delta.x() * 0.008
+        self._pitch = max(0.15, min(1.35, self._pitch + delta.y() * 0.006))
+        self._drag_pos = event.position()
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_moved < 6.0:
+            pos = event.position()
+            for cx, cy, rad, target_id, sub_idx in reversed(self._hit_targets):
+                if math.hypot(pos.x() - cx, pos.y() - cy) <= rad + 8.0:
+                    if sub_idx is not None and callable(self._on_pick_sub):
+                        self._on_pick_sub(MODULES_BY_ID[target_id], sub_idx)
+                    elif callable(self._on_pick):
+                        self._on_pick(target_id)
+                    break
+        self._drag_pos = None
+
+    def wheelEvent(self, event) -> None:
+        delta = event.angleDelta().y()
+        if delta:
+            self._zoom = max(0.55, min(2.0, self._zoom + (0.08 if delta > 0 else -0.08)))
+            self.update()
+            event.accept()
+
+    def _orbit_positions(self, cx: float, cy: float, base_r: float) -> dict[str, tuple[float, float]]:
+        tilt = 0.35 + 0.65 * (self._pitch / 1.35)
+        positions: dict[str, tuple[float, float]] = {"core": (cx, cy)}
+        for ring in (1, 2, 3):
+            ring_mods = [m for m in MODULES if m["r"] == ring]
+            radius = base_r * {1: 0.36, 2: 0.62, 3: 0.90}[ring] * self._zoom
+            speed = {1: 0.35, 2: -0.22, 3: 0.14}[ring]
+            for idx, mod in enumerate(ring_mods):
+                ang = (2 * math.pi * idx / max(1, len(ring_mods))) + self._yaw + self._t * speed
+                px = cx + math.cos(ang) * radius
+                py = cy + math.sin(ang) * radius * tilt
+                positions[mod["id"]] = (px, py)
+        return positions
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            w, h = self.width(), self.height()
+            painter.fillRect(0, 0, w, h, QColor("#00060a"))
+            cx, cy = w / 2.0, h / 2.0
+            base_r = min(w, h) * 0.44
+            tilt = 0.35 + 0.65 * (self._pitch / 1.35)
+            self._hit_targets.clear()
+
+            # Floor radar circles
+            painter.setPen(QPen(QColor(0, 212, 255, 26), 1.0))
+            for frac in (0.3, 0.55, 0.85, 1.05):
+                rr = base_r * frac * self._zoom
+                painter.drawEllipse(QPointF(cx, cy), rr, rr * tilt)
+
+            if self.view_id and self.view_id in MODULES_BY_ID:
+                self._paint_subsystem(painter, cx, cy, base_r, tilt)
+                return
+
+            positions = self._orbit_positions(cx, cy, base_r)
+
+            # Dependency lines from core & linked nodes
+            linked = set(DEPENDENCIES_MAP.get(self.selected_id, []))
+            for mod in MODULES:
+                if mod["id"] == "core":
+                    continue
+                px, py = positions[mod["id"]]
+                is_sel = mod["id"] == self.selected_id
+                is_link = mod["id"] in linked
+                col = QColor("#ff6b00") if is_sel else QColor("#ffffff") if is_link else QColor(0, 212, 255, 45)
+                painter.setPen(QPen(col, 1.6 if (is_sel or is_link) else 0.9))
+                painter.drawLine(QPointF(cx, cy), QPointF(px, py))
+
+            # Animated scenario pulse
+            if self._pulse_edge is not None:
+                src, dst, started = self._pulse_edge
+                t = min(1.0, (time.monotonic() - started) / 0.9)
+                sx, sy = positions.get(src, (cx, cy))
+                dx, dy = positions.get(dst, (cx, cy))
+                px = sx + (dx - sx) * t
+                py = sy + (dy - sy) * t - math.sin(t * math.pi) * 26.0
+                painter.setBrush(QColor("#ff6b00"))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawEllipse(QPointF(px, py), 6.0, 6.0)
+
+            # Central JARVIS core
+            core_r = 18.0 + 4.0 * max(0.0, self._amp - 0.2) + 1.5 * math.sin(self._t * 2.5)
+            painter.setBrush(QColor(0, 212, 255, 55))
+            painter.setPen(QPen(QColor("#00d4ff"), 2.0))
+            painter.drawEllipse(QPointF(cx, cy), core_r + 6, core_r + 6)
+            painter.setBrush(QColor("#00d4ff"))
+            painter.drawEllipse(QPointF(cx, cy), core_r * 0.58, core_r * 0.58)
+            self._hit_targets.append((cx, cy, core_r + 6, "core", None))
+
+            # Planets + labels
+            painter.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+            for mod in MODULES:
+                if mod["id"] == "core":
+                    continue
+                px, py = positions[mod["id"]]
+                is_sel = mod["id"] == self.selected_id
+                is_link = mod["id"] in linked
+                rad = {1: 11.0, 2: 9.0, 3: 7.5}[mod["r"]]
+                col = QColor(mod["color1"])
+                if mod.get("g"):
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.setPen(QPen(col, 1.4, Qt.PenStyle.DashLine))
+                else:
+                    painter.setBrush(col)
+                    painter.setPen(QPen(QColor("#ff6b00") if is_sel else QColor("#ffffff") if is_link else QColor("#00d4ff"), 2.0 if is_sel else 1.2))
+                painter.drawEllipse(QPointF(px, py), rad, rad)
+                if is_sel:
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.setPen(QPen(QColor("#ff6b00"), 2.0))
+                    painter.drawEllipse(QPointF(px, py), rad + 5.0, rad + 5.0)
+                self._hit_targets.append((px, py, rad, mod["id"], None))
+
+                label_col = QColor("#ff6b00") if is_sel else QColor("#8ffcff")
+                painter.setPen(label_col)
+                painter.drawText(
+                    int(px + rad + 5),
+                    int(py + 4),
+                    f"#{mod['rk']} {mod['nm']}",
+                )
+        finally:
+            painter.end()
+
+    def _paint_subsystem(self, painter: QPainter, cx: float, cy: float, base_r: float, tilt: float) -> None:
+        mod = MODULES_BY_ID[self.view_id or "core"]
+        col = QColor(mod["color1"])
+        painter.setBrush(col)
+        painter.setPen(QPen(QColor("#ffffff"), 2.0))
+        painter.drawEllipse(QPointF(cx, cy), 18.0, 18.0)
+        painter.setPen(QColor("#8ffcff"))
+        painter.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
+        painter.drawText(int(cx + 24), int(cy + 4), mod["nm"])
+        self._hit_targets.append((cx, cy, 20.0, mod["id"], None))
+
+        subs = mod.get("m", [])
+        painter.setFont(QFont("Courier New", 8))
+        for idx, txt in enumerate(subs):
+            rr = base_r * (0.35 + idx * 0.24) * self._zoom
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(0, 212, 255, 65), 1.0))
+            painter.drawEllipse(QPointF(cx, cy), rr, rr * tilt)
+            ang = idx * 2.1 + self._yaw + self._t * (0.3 / (1 + idx * 0.35))
+            sx = cx + math.cos(ang) * rr
+            sy = cy + math.sin(ang) * rr * tilt
+            painter.setBrush(QColor(mod["color2"]))
+            painter.setPen(QPen(QColor("#00d4ff"), 1.5))
+            painter.drawEllipse(QPointF(sx, sy), 9.0, 9.0)
+            painter.setPen(QColor("#8ffcff"))
+            short = txt if len(txt) <= 32 else txt[:30] + "…"
+            painter.drawText(int(sx + 14), int(sy + 4), short)
+            self._hit_targets.append((sx, sy, 10.0, mod["id"], idx))
+
+
+class NativeJarvisHud(QWidget):
+    """Complete native PyQt6 HUD replacing core/jarvis_hud.html without WebEngine."""
+
+    def __init__(
+        self,
+        *,
+        on_send_text: Callable[[str], None] | None = None,
+        on_system_action: Callable[[str], None] | None = None,
+        symbiosis_provider: Callable[[], dict[str, Any] | None] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._on_send_text = on_send_text
+        self._on_system_action = on_system_action
+        self._symbiosis_provider = symbiosis_provider
+        self._scale_pct = 100
+        self._tour_active = False
+        self._tour_index = 0
+        self._scenario_steps: list[tuple[str, str]] = []
+        self._scenario_idx = 0
+        self._scenario_name = ""
+
+        self.setObjectName("NativeJarvisHud")
+        self.setStyleSheet(
+            """
+            QWidget#NativeJarvisHud { background: #00060a; color: #8ffcff; }
+            QFrame.HudCard {
+                background: #021018;
+                border: 1px solid #14607a;
+                border-radius: 6px;
+            }
+            QPushButton {
+                background: #041824; color: #00d4ff;
+                border: 1px solid #14607a; border-radius: 4px;
+                padding: 4px 9px; font-family: 'Courier New'; font-size: 11px; font-weight: bold;
+            }
+            QPushButton:hover { border-color: #00d4ff; background: #07283b; }
+            QPushButton:checked { background: #ff6b00; color: #021018; border-color: #ff6b00; }
+            QListWidget, QTextBrowser, QLineEdit, QComboBox {
+                background: #010d14; color: #8ffcff;
+                border: 1px solid #14607a; border-radius: 4px;
+                font-family: 'Courier New'; font-size: 12px;
+            }
+            QTabWidget::pane { border: 1px solid #14607a; background: #021018; }
+            QTabBar::tab {
+                background: #010d14; color: #7aa5b6; padding: 5px 8px;
+                border: 1px solid #14607a; font-family: 'Courier New'; font-size: 10px; font-weight: bold;
+            }
+            QTabBar::tab:selected { background: #00d4ff; color: #00060a; }
+            """
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(8)
+
+        # Top header bar + restore pill
+        self._restore_btn = QPushButton("MOSTRA HUD")
+        self._restore_btn.hide()
+        self._restore_btn.clicked.connect(lambda: self.set_hud_visible(True))
+        root.addWidget(self._restore_btn, alignment=Qt.AlignmentFlag.AlignLeft)
+
+        self._header_frame = self._build_header()
+        root.addWidget(self._header_frame)
+
+        # Middle 3-column HUD
+        mid = QHBoxLayout()
+        mid.setSpacing(8)
+
+        self._left_panel = self._build_left_panel()
+        self._left_panel.setFixedWidth(250)
+        mid.addWidget(self._left_panel)
+
+        center_col = QVBoxLayout()
+        center_col.setSpacing(6)
+        self.orbital = NativeOrbitalCanvas(
+            on_pick=lambda mid_id: self.pick(mid_id, open_card=True),
+            on_pick_sub=self._pick_subcomponent,
+        )
+        center_col.addWidget(self.orbital, stretch=1)
+        self._detail_card = self._build_detail_card()
+        center_col.addWidget(self._detail_card)
+        mid.addLayout(center_col, stretch=1)
+
+        self._right_panel = self._build_right_panel()
+        self._right_panel.setFixedWidth(365)
+        mid.addWidget(self._right_panel)
+
+        root.addLayout(mid, stretch=1)
+
+        # Bottom control bar
+        self._bar_frame = self._build_bottom_bar()
+        root.addWidget(self._bar_frame)
+
+        self._clock_timer = QTimer(self)
+        self._clock_timer.setInterval(1000)
+        self._clock_timer.timeout.connect(self._update_clock)
+        self._clock_timer.start()
+        self._update_clock()
+
+        self._tour_timer = QTimer(self)
+        self._tour_timer.setInterval(4500)
+        self._tour_timer.timeout.connect(self._advance_tour)
+
+        self._scenario_timer = QTimer(self)
+        self._scenario_timer.setInterval(850)
+        self._scenario_timer.timeout.connect(self._advance_scenario)
+
+        self.pick("core", open_card=False)
+        self._on_section_changed(0)
+
+    def _build_header(self) -> QFrame:
+        frame = QFrame()
+        frame.setProperty("class", "HudCard")
+        frame.setFrameShape(QFrame.Shape.StyledPanel)
+        lay = QHBoxLayout(frame)
+        lay.setContentsMargins(10, 6, 10, 6)
+
+        title = QLabel("JARVIS VII · IRIS (NATIVO)")
+        title.setFont(QFont("Courier New", 11, QFont.Weight.Bold))
+        title.setStyleSheet("color: #00d4ff;")
+        lay.addWidget(title)
+
+        sub = QLabel("UI PyQt6 pura · zero HTML/WebEngine · chat, sistemi, metriche e mappa")
+        sub.setStyleSheet("color: #7aa5b6; font-size: 11px;")
+        lay.addWidget(sub)
+        lay.addStretch(1)
+
+        self._dot_left = QPushButton("● Metriche")
+        self._dot_left.setCheckable(True)
+        self._dot_left.setChecked(True)
+        self._dot_left.toggled.connect(self._left_panel_toggle)
+        lay.addWidget(self._dot_left)
+
+        self._dot_right = QPushButton("● Chat/Dati")
+        self._dot_right.setCheckable(True)
+        self._dot_right.setChecked(True)
+        self._dot_right.toggled.connect(self._right_panel_toggle)
+        lay.addWidget(self._dot_right)
+
+        self._dot_bar = QPushButton("● Barra")
+        self._dot_bar.setCheckable(True)
+        self._dot_bar.setChecked(True)
+        self._dot_bar.toggled.connect(self._bar_toggle)
+        lay.addWidget(self._dot_bar)
+
+        self._clock_label = QLabel("--:--:--")
+        self._clock_label.setFont(QFont("Courier New", 11, QFont.Weight.Bold))
+        self._clock_label.setStyleSheet("color: #00d4ff; min-width: 72px;")
+        lay.addWidget(self._clock_label)
+        return frame
+
+    def _build_left_panel(self) -> QFrame:
+        frame = QFrame()
+        frame.setProperty("class", "HudCard")
+        lay = QVBoxLayout(frame)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(6)
+
+        grid = QGridLayout()
+        grid.setSpacing(4)
+        self._gauges: dict[str, NativeCircularGauge] = {}
+        for idx, key in enumerate(GAUGE_KEYS):
+            g = NativeCircularGauge(key)
+            self._gauges[key] = g
+            grid.addWidget(g, idx // 4, idx % 4)
+        lay.addLayout(grid)
+
+        self._module_list = QListWidget()
+        for mod in MODULES:
+            prefix = f"{mod['rk']:02d} · "
+            item = QListWidgetItem(prefix + mod["nm"])
+            item.setData(Qt.ItemDataRole.UserRole, mod["id"])
+            self._module_list.addItem(item)
+        self._module_list.itemClicked.connect(
+            lambda item: self.pick(str(item.data(Qt.ItemDataRole.UserRole)), open_card=True)
+        )
+        lay.addWidget(self._module_list, stretch=1)
+        return frame
+
+    def _build_detail_card(self) -> QFrame:
+        card = QFrame()
+        card.setProperty("class", "HudCard")
+        card.hide()
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(4)
+
+        top = QHBoxLayout()
+        self._pop_title = QLabel("JARVIS")
+        self._pop_title.setFont(QFont("Courier New", 10, QFont.Weight.Bold))
+        self._pop_title.setStyleSheet("color: #00d4ff;")
+        self._pop_status = QLabel("")
+        self._pop_status.setStyleSheet("color: #ff6b00; font-size: 11px;")
+        top.addWidget(self._pop_title)
+        top.addWidget(self._pop_status)
+        top.addStretch(1)
+
+        self._pop_sys_btn = QPushButton("▶ APRI SISTEMA")
+        self._pop_sys_btn.clicked.connect(self._toggle_selected_system)
+        top.addWidget(self._pop_sys_btn)
+
+        close_btn = QPushButton("×")
+        close_btn.clicked.connect(card.hide)
+        top.addWidget(close_btn)
+        lay.addLayout(top)
+
+        self._pop_path = QLabel("")
+        self._pop_path.setStyleSheet("color: #ff6b00; font-size: 11px;")
+        lay.addWidget(self._pop_path)
+
+        self._pop_desc = QLabel("")
+        self._pop_desc.setWordWrap(True)
+        self._pop_desc.setStyleSheet("color: #e2fbff; font-size: 11px;")
+        lay.addWidget(self._pop_desc)
+
+        self._pop_mechs = QLabel("")
+        self._pop_mechs.setWordWrap(True)
+        self._pop_mechs.setStyleSheet("color: #7aa5b6; font-size: 11px;")
+        lay.addWidget(self._pop_mechs)
+        return card
+
+    def _build_right_panel(self) -> QFrame:
+        frame = QFrame()
+        frame.setProperty("class", "HudCard")
+        lay = QVBoxLayout(frame)
+        lay.setContentsMargins(6, 6, 6, 6)
+
+        self.tabs = QTabWidget()
+        lay.addWidget(self.tabs)
+
+        # Tab 1: CHAT
+        chat_tab = QWidget()
+        chat_lay = QVBoxLayout(chat_tab)
+        chat_lay.setSpacing(6)
+        self._chat_view = QTextBrowser()
+        self._chat_view.setOpenExternalLinks(False)
+        chat_lay.addWidget(self._chat_view, stretch=1)
+
+        in_row = QHBoxLayout()
+        self._chat_input = QLineEdit()
+        self._chat_input.setPlaceholderText("Chiedi a Jarvis")
+        self._chat_input.returnPressed.connect(self._submit_chat)
+        in_row.addWidget(self._chat_input, stretch=1)
+        self._chat_send = QPushButton("▶")
+        self._chat_send.clicked.connect(self._submit_chat)
+        in_row.addWidget(self._chat_send)
+        chat_lay.addLayout(in_row)
+
+        self._task_label = QLabel("TaskRunner: 0% - idle")
+        self._task_label.setStyleSheet("color: #7aa5b6; font-size: 11px;")
+        chat_lay.addWidget(self._task_label)
+        self._task_bar = QProgressBar()
+        self._task_bar.setRange(0, 100)
+        self._task_bar.setValue(0)
+        self._task_bar.setTextVisible(False)
+        self._task_bar.setFixedHeight(6)
+        self._task_bar.setStyleSheet(
+            "QProgressBar { background: #010d14; border: 0; } "
+            "QProgressBar::chunk { background: #ff6b00; }"
+        )
+        chat_lay.addWidget(self._task_bar)
+        self.tabs.addTab(chat_tab, "CHAT")
+
+        # Tab 2: DATI
+        dati_tab = QWidget()
+        dati_lay = QVBoxLayout(dati_tab)
+        self._sec_combo = QComboBox()
+        self._sec_combo.addItem("PALETTE HUD")
+        for sec in DATA_SECTIONS:
+            self._sec_combo.addItem(sec["t"])
+        self._sec_combo.currentIndexChanged.connect(self._on_section_changed)
+        dati_lay.addWidget(self._sec_combo)
+
+        self._data_view = QTextBrowser()
+        dati_lay.addWidget(self._data_view, stretch=1)
+
+        export_btn = QPushButton("Esporta JSON")
+        export_btn.clicked.connect(lambda: self.export_data_json())
+        dati_lay.addWidget(export_btn)
+        self.tabs.addTab(dati_tab, "DATI")
+
+        # Tab 3: SISTEMA
+        sys_tab = QWidget()
+        sys_lay = QVBoxLayout(sys_tab)
+        sys_lay.setSpacing(4)
+        self._symbiosis_label = QTextBrowser()
+        self._symbiosis_label.setMaximumHeight(95)
+        self._symbiosis_label.setPlainText("SIMBIOSI: in attesa dati live")
+        sys_lay.addWidget(self._symbiosis_label)
+
+        for action, title, sub, btn_txt in SYSTEM_ACTIONS:
+            row = QHBoxLayout()
+            lbl = QLabel(f"{title} ({sub})")
+            lbl.setStyleSheet("color: #8ffcff; font-size: 11px;")
+            row.addWidget(lbl, stretch=1)
+            btn = QPushButton(btn_txt)
+            btn.clicked.connect(lambda _checked=False, a=action: self._dispatch_system_action(a))
+            row.addWidget(btn)
+            sys_lay.addLayout(row)
+        sys_lay.addStretch(1)
+        self.tabs.addTab(sys_tab, "SISTEMA")
+
+        # Tab 4: PLUGINS & CONNECTIONS
+        plug_tab = QWidget()
+        plug_lay = QVBoxLayout(plug_tab)
+        conn_btn = QPushButton("Integrazioni (Google, GitHub…) · Apri")
+        conn_btn.clicked.connect(lambda: self._dispatch_system_action("connections"))
+        plug_lay.addWidget(conn_btn)
+        self._plugins_view = QTextBrowser()
+        self._plugins_view.setPlainText("Nessun plugin sincronizzato.")
+        plug_lay.addWidget(self._plugins_view, stretch=1)
+        self.tabs.addTab(plug_tab, "PLUGINS & CONNECTIONS")
+
+        return frame
+
+    def _build_bottom_bar(self) -> QFrame:
+        frame = QFrame()
+        frame.setProperty("class", "HudCard")
+        lay = QHBoxLayout(frame)
+        lay.setContentsMargins(8, 6, 8, 6)
+        lay.setSpacing(8)
+
+        # Left nav & scenario buttons
+        left_col = QVBoxLayout()
+        nav_row = QHBoxLayout()
+        btn_home = QPushButton("◄ JARVIS")
+        btn_home.clicked.connect(lambda: self.open_system(None))
+        btn_sys = QPushButton("SISTEMI")
+        btn_sys.clicked.connect(lambda: self.pick("core", open_card=True))
+        self._tour_btn = QPushButton("TOUR")
+        self._tour_btn.clicked.connect(self.toggle_tour)
+        nav_row.addWidget(btn_home)
+        nav_row.addWidget(btn_sys)
+        nav_row.addWidget(self._tour_btn)
+        left_col.addLayout(nav_row)
+
+        scen_row = QHBoxLayout()
+        for name in SCENARIOS:
+            b = QPushButton(name)
+            b.clicked.connect(lambda _c=False, s=name: self.run_scenario(s))
+            scen_row.addWidget(b)
+        left_col.addLayout(scen_row)
+        lay.addLayout(left_col)
+
+        # Center status log
+        mid_col = QVBoxLayout()
+        self._chips_label = QLabel("")
+        self._chips_label.setStyleSheet("color: #00d4ff; font-size: 11px;")
+        self._log_label = QLabel("Sistemi online (UI PyQt6 nativa). Clicca un pianeta o avvia uno scenario.")
+        self._log_label.setStyleSheet("color: #7aa5b6; font-size: 11px;")
+        mid_col.addWidget(self._chips_label)
+        mid_col.addWidget(self._log_label)
+        lay.addLayout(mid_col, stretch=1)
+
+        # Waveform
+        self.waveform = NativeWaveformWidget()
+        lay.addWidget(self.waveform)
+
+        # View controls
+        ctl_col = QVBoxLayout()
+        ctl_row = QHBoxLayout()
+        self._top_btn = QPushButton("⬇ ALTO")
+        self._top_btn.setCheckable(True)
+        self._top_btn.clicked.connect(lambda: self.handle_command("top_view"))
+        self._low_cpu_btn = QPushButton("⚡ 2D SAFE")
+        self._low_cpu_btn.setCheckable(True)
+        self._low_cpu_btn.toggled.connect(self.orbital.set_low_cpu)
+        hide_btn = QPushButton("HUD OFF")
+        hide_btn.clicked.connect(lambda: self.set_hud_visible(False))
+        ctl_row.addWidget(self._top_btn)
+        ctl_row.addWidget(self._low_cpu_btn)
+        ctl_row.addWidget(hide_btn)
+        ctl_col.addLayout(ctl_row)
+
+        scale_row = QHBoxLayout()
+        scale_lbl = QLabel("Layout")
+        scale_lbl.setStyleSheet("color: #7aa5b6; font-size: 10px;")
+        self._scale_slider = QSlider(Qt.Orientation.Horizontal)
+        self._scale_slider.setRange(60, 140)
+        self._scale_slider.setValue(100)
+        self._scale_slider.setFixedWidth(90)
+        self._scale_slider.valueChanged.connect(self._on_scale_changed)
+        scale_row.addWidget(scale_lbl)
+        scale_row.addWidget(self._scale_slider)
+        ctl_col.addLayout(scale_row)
+        lay.addLayout(ctl_col)
+        return frame
+
+    # ── Toggles & Updates ────────────────────────────────────────────────────
+
+    def _left_panel_toggle(self, visible: bool) -> None:
+        self._left_panel.setVisible(visible)
+
+    def _right_panel_toggle(self, visible: bool) -> None:
+        self._right_panel.setVisible(visible)
+
+    def _bar_toggle(self, visible: bool) -> None:
+        self._bar_frame.setVisible(visible)
+
+    def set_hud_visible(self, visible: bool) -> None:
+        for w in (self._header_frame, self._left_panel, self._right_panel, self._bar_frame):
+            w.setVisible(visible)
+        self._restore_btn.setVisible(not visible)
+
+    def _on_scale_changed(self, value: int) -> None:
+        self._scale_pct = max(60, min(140, int(value)))
+        self._left_panel.setFixedWidth(round(250 * self._scale_pct / 100))
+        self._right_panel.setFixedWidth(round(365 * self._scale_pct / 100))
+
+    def _update_clock(self) -> None:
+        self._clock_label.setText(time.strftime("%H:%M:%S"))
+
+    def _submit_chat(self) -> None:
+        text = self._chat_input.text().strip()
+        if not text:
+            return
+        self._chat_input.clear()
+        self.append_chat("user", text)
+        if callable(self._on_send_text):
+            self._on_send_text(text)
+
+    def _dispatch_system_action(self, action: str) -> None:
+        if callable(self._on_system_action):
+            self._on_system_action(action)
+
+    def _on_section_changed(self, index: int) -> None:
+        if index == 0:
+            lines = [f"{name}: {hex_val}" for name, hex_val in PALETTE]
+            self._data_view.setPlainText("\n".join(lines))
+            return
+        sec = DATA_SECTIONS[index - 1]
+        self._data_view.setPlainText(f"{sec['t']}\n\n" + "\n• ".join(["", *sec["items"]]))
+
+    def export_data_json(self, output_dir: Path | None = None) -> Path:
+        target_dir = Path(output_dir) if output_dir else (Path.home() / "Documents" / "Jarvis")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        path = target_dir / "jarvis-hud-data.json"
+        payload = {
+            "modules": MODULES,
+            "scenarios": SCENARIOS,
+            "palette": PALETTE,
+            "sections": DATA_SECTIONS,
+        }
+        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        self._log_label.setText(f"Dati esportati in {path}")
+        return path
+
+    # ── Navigation & Scenarios ───────────────────────────────────────────────
+
+    def pick(self, module_id: str, *, open_card: bool = True) -> None:
+        mod = MODULES_BY_ID.get(module_id)
+        if mod is None:
+            return
+        self.orbital.pick(module_id)
+        for row in range(self._module_list.count()):
+            item = self._module_list.item(row)
+            if item.data(Qt.ItemDataRole.UserRole) == module_id:
+                self._module_list.setCurrentRow(row)
+                break
+        if not open_card:
+            return
+        self._pop_title.setText(f"#{mod['rk']} {mod['nm']}" if mod["rk"] else mod["nm"])
+        self._pop_status.setText(mod["st"])
+        self._pop_path.setText(mod["p"])
+        self._pop_desc.setText(mod["d"])
+        self._pop_mechs.setText("• " + "\n• ".join(mod["m"]))
+        if self.orbital.view_id == module_id:
+            self._pop_sys_btn.setText("◄ TORNA A JARVIS")
+        else:
+            self._pop_sys_btn.setText("◄ TORNA A JARVIS" if module_id == "core" and self.orbital.view_id else f"▶ APRI · {mod['nm']}")
+        self._detail_card.show()
+
+    def _pick_subcomponent(self, mod: dict[str, Any], index: int) -> None:
+        self._pop_title.setText(f"{mod['nm']} · componente {index + 1}")
+        self._pop_status.setText(mod["st"])
+        self._pop_path.setText(mod["p"])
+        self._pop_desc.setText(mod["m"][index] if 0 <= index < len(mod["m"]) else "")
+        self._pop_mechs.setText("◄ Clicca TORNA A JARVIS per vista completa")
+        self._pop_sys_btn.setText("◄ TORNA A JARVIS")
+        self._detail_card.show()
+
+    def _toggle_selected_system(self) -> None:
+        if self.orbital.view_id is not None:
+            self.open_system(None)
+        elif self.orbital.selected_id != "core":
+            self.open_system(self.orbital.selected_id)
+
+    def open_system(self, module_id: str | None) -> None:
+        self.orbital.open_system(module_id)
+        if module_id and module_id in MODULES_BY_ID and module_id != "core":
+            self._log_label.setText(f"{MODULES_BY_ID[module_id]['nm']} · sistema locale")
+            self.pick(module_id, open_card=False)
+        else:
+            self._log_label.setText("JARVIS · sistema principale")
+            self.pick("core", open_card=False)
+
+    def toggle_tour(self) -> None:
+        if self._tour_active:
+            self._tour_timer.stop()
+            self._tour_active = False
+            self._tour_btn.setText("TOUR")
+            self.open_system(None)
+            return
+        self._tour_active = True
+        self._tour_index = 0
+        self._tour_btn.setText("■ STOP")
+        self._advance_tour()
+        self._tour_timer.start()
+
+    def _advance_tour(self) -> None:
+        if self._tour_index >= len(MODULES):
+            self.toggle_tour()
+            return
+        mod = MODULES[self._tour_index]
+        self._tour_index += 1
+        self.open_system(None if mod["id"] == "core" else mod["id"])
+        self.pick(mod["id"], open_card=True)
+
+    def run_scenario(self, name: str) -> None:
+        steps = SCENARIOS.get(name)
+        if not steps:
+            return
+        self.open_system(None)
+        self._scenario_name = name
+        self._scenario_steps = list(steps)
+        self._scenario_idx = 0
+        self._advance_scenario()
+        self._scenario_timer.start()
+
+    def _advance_scenario(self) -> None:
+        if self._scenario_idx >= len(self._scenario_steps):
+            self._scenario_timer.stop()
+            self.set_task_progress(100, "done")
+            return
+        mod_id, desc = self._scenario_steps[self._scenario_idx]
+        if self._scenario_idx > 0:
+            self.orbital.trigger_pulse(self._scenario_steps[self._scenario_idx - 1][0], mod_id)
+        chips = [
+            f"[{MODULES_BY_ID[mid]['nm']}]" if i == self._scenario_idx else MODULES_BY_ID[mid]["nm"]
+            for i, (mid, _) in enumerate(self._scenario_steps)
+        ]
+        self._chips_label.setText(" → ".join(chips))
+        self._log_label.setText(f"{MODULES_BY_ID[mod_id]['nm']} · {desc}")
+        pct = round(((self._scenario_idx + 1) / len(self._scenario_steps)) * 100)
+        if self._scenario_name == "Task multi-fase":
+            self.set_task_progress(pct, "paused" if "pausa" in desc else "running")
+        self._scenario_idx += 1
+
+    # ── Runtime / Bridge API ─────────────────────────────────────────────────
+
+    def append_chat(self, role: str, text: str) -> None:
+        prefix = "Tu" if role == "user" else "Sistema" if role == "system" else "JARVIS"
+        self._chat_view.append(f"[{prefix}] {text}")
+        self._chat_view.moveCursor(QTextCursor.MoveOperation.End)
+
+    def set_task_progress(self, progress: int | float, status: str) -> None:
+        pct = max(0, min(100, int(round(progress))))
+        self._task_label.setText(f"TaskRunner: {pct}% - {status}")
+        self._task_bar.setValue(pct)
+
+    def set_audio_level(self, level: float) -> None:
+        self.waveform.set_level(level)
+        self.orbital.set_amp(max(0.25, float(level)))
+
+    def set_state(self, state: str) -> None:
+        self._log_label.setText(f"Stato sistema: {str(state or 'IDLE').upper()}")
+
+    def set_plugins(self, items: list[dict[str, Any]] | list[str]) -> None:
+        if not items:
+            self._plugins_view.setPlainText("Nessun plugin attivo.")
+            return
+        lines = []
+        for item in items:
+            if isinstance(item, dict):
+                mark = "✓" if item.get("enabled", True) else "✗"
+                lines.append(f"{mark} {item.get('name', 'plugin')}")
+            else:
+                lines.append(f"• {item}")
+        self._plugins_view.setPlainText("\n".join(lines))
+
+    def update_stats(self, stats: dict[str, Any], symbiosis: Any = None) -> None:
+        s = stats or {}
+        self._gauges["CPU"].set_value(s.get("cpu"))
+        self._gauges["MEM"].set_value(s.get("ram"))
+        net = s.get("net")
+        self._gauges["NET"].set_value(
+            min(100.0, net / 1_048_576 * 10) if isinstance(net, (int, float)) else None,
+            _format_rate(net) if isinstance(net, (int, float)) else "N/D",
+        )
+        self._gauges["GPU"].set_value(s.get("gpu"))
+        temp = s.get("temperature")
+        self._gauges["TMP"].set_value(
+            temp,
+            f"{temp:.0f}°" if isinstance(temp, (int, float)) else "N/D",
+        )
+        up = s.get("uptime")
+        self._gauges["UP"].set_value(
+            min(100.0, up / 86400 * 100) if isinstance(up, (int, float)) else None,
+            _format_uptime(up) if isinstance(up, (int, float)) else "N/D",
+        )
+        procs = s.get("processes")
+        self._gauges["PROC"].set_value(
+            min(100.0, procs / 10) if isinstance(procs, (int, float)) else None,
+            str(procs) if isinstance(procs, (int, float)) else "N/D",
+        )
+        os_name = s.get("os")
+        self._gauges["OS"].set_value(100.0 if os_name else None, str(os_name) if os_name else "N/D")
+        if symbiosis is not None:
+            self._symbiosis_label.setPlainText(json.dumps(symbiosis, indent=2, ensure_ascii=False))
+
+    def handle_command(self, action: str, **kwargs: Any) -> bool:
+        if action == "open_system":
+            self.open_system(kwargs.get("id"))
+            return True
+        if action == "pick" and kwargs.get("id"):
+            self.pick(str(kwargs["id"]), open_card=True)
+            return True
+        if action == "tour":
+            self.toggle_tour()
+            return True
+        if action == "run" and kwargs.get("scenario"):
+            self.run_scenario(str(kwargs["scenario"]))
+            return True
+        if action == "say" and kwargs.get("text"):
+            self.append_chat("assistant", str(kwargs["text"]))
+            return True
+        if action == "set_task":
+            self.set_task_progress(kwargs.get("progress", 0), str(kwargs.get("status", "idle")))
+            return True
+        if action == "map_view":
+            self.set_hud_visible(True)
+            return True
+        if action == "top_view":
+            on = self.orbital.set_top_view(kwargs.get("on"))
+            self._top_btn.setChecked(on)
+            return True
+        return False
+
+    def stop_timers(self) -> None:
+        self._clock_timer.stop()
+        self._tour_timer.stop()
+        self._scenario_timer.stop()
+        self.orbital.stop_timer()

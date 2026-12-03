@@ -1083,6 +1083,7 @@ class MainWindow(QMainWindow):
     _content_sig      = pyqtSignal(str, str)   # (title, text) — thread-safe content display
     _hud_browser_sig  = pyqtSignal(str)
     _native_study_board_sig = pyqtSignal(dict)
+    _native_hud_cmd_sig = pyqtSignal(dict)
     _reconfig_sig     = pyqtSignal()           # trigger setup overlay from any thread
     _camera_sig       = pyqtSignal(bytes)      # show camera frame preview (small overlay)
     _cam_stream_sig   = pyqtSignal(bool)       # True=start live stream, False=stop
@@ -1429,14 +1430,20 @@ class MainWindow(QMainWindow):
         self._hud_browser_view.page().setBackgroundColor(QColor(C.BG))
 
         from ui_components.hud_host import use_html_hud
+        from ui_components.native_hud import NativeJarvisHud
         from ui_components.native_whiteboard import NativeStudyWhiteboard
 
+        self._native_hud = NativeJarvisHud(
+            on_send_text=self._send_native_text,
+            on_system_action=self._system_action,
+        )
+        self._hud_cam_stack.addWidget(self._native_hud)
         self._native_whiteboard = NativeStudyWhiteboard(
             on_close=self._close_native_whiteboard
         )
         self._hud_cam_stack.addWidget(self._native_whiteboard)
         self._hud_cam_stack.setCurrentWidget(
-            self._hud_browser_view if use_html_hud() else self.hud
+            self._hud_browser_view if use_html_hud() else self._native_hud
         )
 
         self._browser_panel = self._build_browser_panel()
@@ -1544,6 +1551,7 @@ class MainWindow(QMainWindow):
         self._content_sig.connect(self._show_content)
         self._hud_browser_sig.connect(self._load_hud_browser)
         self._native_study_board_sig.connect(self._on_native_study_board_command)
+        self._native_hud_cmd_sig.connect(self._on_native_hud_command)
         self._content_hide_sig.connect(self._hide_content_if)
         self._widget_sig.connect(self._on_widget)
         self._gev_send_sig.connect(self._on_gev_send)
@@ -1885,7 +1893,7 @@ class MainWindow(QMainWindow):
             or use_html_hud()
         ):
             return self._hud_browser_view
-        return self.hud
+        return getattr(self, "_native_hud", None) or self.hud
 
     def _close_native_whiteboard(self) -> None:
         self._hud_cam_stack.setCurrentWidget(self._active_hud_widget())
@@ -1906,6 +1914,26 @@ class MainWindow(QMainWindow):
             if loaded:
                 self._hud_cam_stack.setCurrentWidget(self._native_whiteboard)
                 self._main_content_stack.setCurrentWidget(self._browser_split)
+
+    def _on_native_hud_command(self, payload: dict) -> None:
+        action = str(payload.get("action", "")).strip()
+        if action in {"study_board_show", "study_board_close"}:
+            self._on_native_study_board_command(payload)
+            return
+        native = getattr(self, "_native_hud", None)
+        if native is not None:
+            kw = {k: v for k, v in payload.items() if k != "action"}
+            native.handle_command(action, **kw)
+
+    def _send_native_text(self, txt: str) -> None:
+        clean = str(txt or "").strip()
+        if not clean:
+            return
+        self._log.append_log(f"You: {clean}")
+        if self.on_text_command:
+            threading.Thread(
+                target=self.on_text_command, args=(clean,), daemon=True
+            ).start()
 
     def _load_hud_browser(self, url: str) -> None:
         from ui_components.hud_host import load_hud_browser
@@ -2625,6 +2653,8 @@ class MainWindow(QMainWindow):
         self._page_read_pending = False
         self._page_reader_audio_sig.emit(False)
         self.hud.stop_animations()
+        if getattr(self, "_native_hud", None) is not None:
+            self._native_hud.stop_timers()
         if self._title_glow is not None:
             self._title_glow.stop()
         if self._scanline is not None:
@@ -4473,6 +4503,12 @@ class MainWindow(QMainWindow):
 
     def _on_log_message(self, text: str) -> None:
         self._log.append_log(text)
+        native = getattr(self, "_native_hud", None)
+        if native is not None and not str(text).startswith("SYS: Native PyQt6"):
+            if str(text).startswith("You: "):
+                native.append_chat("user", str(text)[5:])
+            elif str(text).startswith(("JARVIS:", "IRIS:")):
+                native.append_chat("assistant", str(text).split(":", 1)[1].strip())
         if text.lstrip().startswith("ERR:"):
             self._apply_state("ERROR")
 
@@ -4489,6 +4525,8 @@ class MainWindow(QMainWindow):
             visual_state = "idle"
         self.hud.set_jarvis_state(visual_state)
         self.hud.speaking = (state.upper() == "SPEAKING")
+        if getattr(self, "_native_hud", None) is not None:
+            self._native_hud.set_state(state)
 
     def _check_config(self) -> bool:
         if not API_FILE.exists(): return False
@@ -4818,6 +4856,8 @@ class JarvisUI:
         GIL, so no signal/lock is needed for this cosmetic value."""
         try:
             self._win.hud.set_audio_level(level)
+            if getattr(self._win, "_native_hud", None) is not None:
+                self._win._native_hud.set_audio_level(level)
         except Exception:
             pass
 
@@ -4860,9 +4900,20 @@ class JarvisUI:
         self._win._hud_browser_sig.emit(str(url))
 
     def handle_native_hud_command(self, action: str, **kwargs) -> bool:
-        """Dispatch whiteboard HUD commands onto the native PyQt6 UI thread."""
-        if action in {"study_board_show", "study_board_close"}:
-            self._win._native_study_board_sig.emit({"action": action, **kwargs})
+        """Dispatch whiteboard and native HUD commands onto the PyQt6 UI thread."""
+        if action in {
+            "study_board_show",
+            "study_board_close",
+            "open_system",
+            "pick",
+            "tour",
+            "run",
+            "say",
+            "set_task",
+            "map_view",
+            "top_view",
+        }:
+            self._win._native_hud_cmd_sig.emit({"action": action, **kwargs})
             return True
         return False
 
