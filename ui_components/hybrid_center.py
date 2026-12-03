@@ -7,7 +7,7 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-from PyQt6.QtCore import QUrl
+from PyQt6.QtCore import Qt, QThread, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor
 from PyQt6.QtWebEngineCore import QWebEnginePage
 from PyQt6.QtWebEngineWidgets import QWebEngineView
@@ -657,6 +657,8 @@ class _HybridCenterPage(QWebEnginePage):
 class HybridHtmlCenterView(QWebEngineView):
     """HTML5 Canvas holographic center stage hosted inside NativeJarvisHud."""
 
+    _js_dispatch_sig = pyqtSignal(str, tuple)
+
     def __init__(
         self,
         modules: list[dict[str, Any]],
@@ -681,6 +683,9 @@ class HybridHtmlCenterView(QWebEngineView):
         self.setPage(page)
         self.setMinimumSize(320, 260)
 
+        self._js_dispatch_sig.connect(
+            self._execute_js_on_gui_thread, Qt.ConnectionType.QueuedConnection
+        )
         self.loadFinished.connect(self._on_load_finished)
         self.renderProcessTerminated.connect(self._on_render_terminated)
         self._load_stage_html()
@@ -721,15 +726,29 @@ class HybridHtmlCenterView(QWebEngineView):
         if callable(self._on_fatal_fallback):
             self._on_fatal_fallback()
 
-    def _call_js(self, method: str, *args: Any) -> None:
+    def _execute_js_on_gui_thread(self, method: str, args: tuple[Any, ...]) -> None:
         if self._shutdown:
             return
         if not self._loaded:
             self._pending_calls[method] = args
             return
-        encoded_args = ", ".join(json.dumps(arg) for arg in args)
-        script = f"window.jarvisStage && window.jarvisStage.{method}({encoded_args});"
-        self.page().runJavaScript(script)
+        try:
+            page = self.page()
+            if page is None:
+                return
+            encoded_args = ", ".join(json.dumps(arg) for arg in args)
+            script = f"window.jarvisStage && window.jarvisStage.{method}({encoded_args});"
+            page.runJavaScript(script)
+        except RuntimeError:
+            return
+
+    def _call_js(self, method: str, *args: Any) -> None:
+        if self._shutdown:
+            return
+        if QThread.currentThread() is not self.thread():
+            self._js_dispatch_sig.emit(method, args)
+            return
+        self._execute_js_on_gui_thread(method, args)
 
     def pick(self, module_id: str) -> None:
         self._call_js("pick", module_id)

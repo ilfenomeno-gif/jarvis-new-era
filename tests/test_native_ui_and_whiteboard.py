@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -305,4 +306,76 @@ def test_native_hud_hybrid_center_bridge_and_safe_fallback(monkeypatch):
     finally:
         hud.stop_timers()
         assert ("shutdown", ()) in calls
+        hud.close()
+
+
+def test_native_hud_audio_level_from_background_thread_is_safe(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtCore import QThread
+    from PyQt6.QtWidgets import QApplication, QWidget
+
+    import ui_components.native_hud as native_hud_mod
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    assert app is not None
+
+    gui_threads: list[bool] = []
+    amps: list[float] = []
+
+    class FakeHtmlCenter(QWidget):
+        def __init__(self, modules, deps, *, on_message, on_fatal_fallback=None, parent=None):
+            super().__init__(parent)
+
+        def pick(self, _mid):
+            pass
+
+        def open_system(self, _mid):
+            pass
+
+        def trigger_pulse(self, _src, _dst):
+            pass
+
+        def set_amp(self, level):
+            gui_threads.append(QThread.currentThread() is self.thread())
+            amps.append(level)
+
+        def set_top_view(self, _on):
+            pass
+
+        def set_state(self, _state):
+            pass
+
+        def set_stats(self, _cpu, _ram, _gpu):
+            pass
+
+        def set_paused(self, _paused):
+            pass
+
+        def shutdown(self):
+            pass
+
+    monkeypatch.setattr(native_hud_mod, "HybridHtmlCenterView", FakeHtmlCenter)
+    hud = native_hud_mod.NativeJarvisHud(use_html_center=True)
+    try:
+        errors: list[BaseException] = []
+
+        def worker():
+            try:
+                for _ in range(20):
+                    hud.set_audio_level(0.75)
+            except BaseException as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join(timeout=2)
+        assert not errors
+        assert amps == []  # background thread must not touch GUI/WebEngine directly
+
+        hud._flush_audio_level()
+        app.processEvents()
+        assert amps and amps[-1] == pytest.approx(0.75)
+        assert all(gui_threads)
+    finally:
+        hud.stop_timers()
         hud.close()

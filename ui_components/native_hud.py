@@ -9,7 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer
+from PyQt6.QtCore import QPointF, QRectF, Qt, QThread, QTimer
 from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QTextCursor
 from PyQt6.QtWidgets import (
     QComboBox,
@@ -433,6 +433,8 @@ class NativeJarvisHud(QWidget):
         self._scenario_steps: list[tuple[str, str]] = []
         self._scenario_idx = 0
         self._scenario_name = ""
+        self._pending_audio_level = 0.0
+        self._last_flushed_audio_level = -1.0
         enable_html = use_hybrid_html_center() if use_html_center is None else bool(use_html_center)
         self.html_center: HybridHtmlCenterView | None = None
 
@@ -534,6 +536,11 @@ class NativeJarvisHud(QWidget):
         self._scenario_timer = QTimer(self)
         self._scenario_timer.setInterval(850)
         self._scenario_timer.timeout.connect(self._advance_scenario)
+
+        self._audio_flush_timer = QTimer(self)
+        self._audio_flush_timer.setInterval(50)
+        self._audio_flush_timer.timeout.connect(self._flush_audio_level)
+        self._audio_flush_timer.start()
 
         self.pick("core", open_card=False)
         self._on_section_changed(0)
@@ -1056,12 +1063,25 @@ class NativeJarvisHud(QWidget):
         self._task_label.setText(f"TaskRunner: {pct}% - {status}")
         self._task_bar.setValue(pct)
 
-    def set_audio_level(self, level: float) -> None:
+    def _apply_audio_level(self, level: float) -> None:
+        self._last_flushed_audio_level = level
         self.waveform.set_level(level)
-        amp = max(0.25, float(level))
+        amp = max(0.25, level)
         self.orbital.set_amp(amp)
-        if self.html_center is not None:
+        if self.is_html_center_active and self.html_center is not None:
             self.html_center.set_amp(amp)
+
+    def _flush_audio_level(self) -> None:
+        level = self._pending_audio_level
+        if abs(level - self._last_flushed_audio_level) >= 0.01 or level > 0.12:
+            self._apply_audio_level(level)
+
+    def set_audio_level(self, level: float) -> None:
+        """Thread-safe audio level update; marshals off-thread calls via GUI timer."""
+        val = max(0.0, min(1.0, float(level)))
+        self._pending_audio_level = val
+        if QThread.currentThread() is self.thread():
+            self._apply_audio_level(val)
 
     def set_state(self, state: str) -> None:
         text = str(state or "IDLE").upper()
@@ -1148,6 +1168,7 @@ class NativeJarvisHud(QWidget):
         self._clock_timer.stop()
         self._tour_timer.stop()
         self._scenario_timer.stop()
+        self._audio_flush_timer.stop()
         self.orbital.stop_timer()
         if self.html_center is not None:
             self.html_center.shutdown()
