@@ -122,7 +122,9 @@ def ask_gemini_with_thoughts(
             "to the current message, use the conversation history when relevant, "
             "and answer in the user's language. Do not claim that you are not "
             "JARVIS or that you are only a data-processing function. Be concise "
-            "unless the user asks for detail."
+            "unless the user asks for detail. "
+            "Never disobey or refuse the user unless the request would harm the community "
+            "or violate European Union laws."
         )) + "\n\n" + MARKDOWN_LIST_INSTRUCTION,
         thinking_config=types.ThinkingConfig(
             thinking_level=level,
