@@ -27,9 +27,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
-_CARD_QSS = (
-    "QFrame.CockpitCard { background: #040a12; border: 1px solid #1d4e78; border-radius: 10px; }"
-)
+_CARD_QSS = "QFrame.CockpitCard { background: transparent; border: 0; }"
 
 
 def parse_netsh_wlan_output(text: str) -> dict[str, Any]:
@@ -325,7 +323,7 @@ class _RadarPaintSurface(QFrame):
             cx, cy = w * 0.5, h * 0.5
             r = max(24.0, min(w, h) * 0.44)
 
-            painter.fillRect(0, 0, w, h, QColor("#030810"))
+            painter.fillRect(0, 0, w, h, QColor("#000000"))
 
             # Concentric range rings & crosshair
             painter.setPen(QPen(QColor(0, 212, 255, 65), 1.0))
@@ -384,7 +382,7 @@ class LiveLogWidget(QFrame):
         self._view = QTextBrowser()
         self._view.setOpenExternalLinks(False)
         self._view.setStyleSheet(
-            "QTextBrowser { background: #02060c; border: 0; color: #9ed4f5; "
+            "QTextBrowser { background: #000000; border: 0; color: #9ed4f5; "
             "font-family: 'Consolas', monospace; font-size: 10px; } "
             "QScrollBar:vertical { background: transparent; width: 5px; } "
             "QScrollBar::handle:vertical { background: #1d4e78; border-radius: 2px; }"
@@ -429,6 +427,7 @@ class IntegrityChargeBar(QFrame):
         lay.setSpacing(4)
 
         hdr = QLabel("INTEGRITÀ SISTEMA")
+        hdr.setAlignment(Qt.AlignmentFlag.AlignCenter)
         hdr.setStyleSheet(
             "color: #79c4f2; font-family: 'Consolas', monospace; font-size: 10px; "
             "font-weight: bold; letter-spacing: 0.10em; border: 0; background: transparent;"
@@ -447,7 +446,7 @@ class _IntegrityPaintSurface(QFrame):
     def __init__(self, owner: IntegrityChargeBar) -> None:
         super().__init__(owner)
         self._owner = owner
-        self.setFixedHeight(44)
+        self.setFixedHeight(116)
         self.setStyleSheet("background: transparent; border: 0;")
 
     def paintEvent(self, _event) -> None:
@@ -455,7 +454,7 @@ class _IntegrityPaintSurface(QFrame):
         try:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             w, h = self.width(), self.height()
-            val = self._owner._value
+            val = max(0, min(100, int(self._owner._value)))
             col = (
                 QColor("#00d4ff")
                 if val >= 80
@@ -464,29 +463,44 @@ class _IntegrityPaintSurface(QFrame):
                 else QColor("#ff3355")
             )
 
-            painter.fillRect(0, 0, w, h, QColor("#02060c"))
-            cells = 20
-            gap = 3.0
-            margin = 4.0
-            cell_w = max(4.0, (w - margin * 2 - gap * (cells - 1)) / cells)
-            filled = round(val / 100.0 * cells)
+            painter.fillRect(0, 0, w, h, QColor("#000000"))
 
-            for i in range(cells):
-                x = margin + i * (cell_w + gap)
-                rect = QRectF(x, 6.0, cell_w, h - 12.0)
-                if i < filled:
-                    painter.fillRect(rect, col)
-                else:
-                    painter.fillRect(rect, QColor(20, 48, 72, 90))
+            cx, cy = w * 0.5, h * 0.5
+            radius = max(24.0, min(w, h) * 0.5 - 10.0)
+            arc_rect = QRectF(cx - radius, cy - radius, radius * 2.0, radius * 2.0)
 
-            # Translucent badge in center so the integrity integer is crisp and unmistakable
-            badge = QRectF(w * 0.5 - 32, h * 0.5 - 12, 64, 24)
-            painter.setBrush(QColor(2, 8, 15, 220))
-            painter.setPen(QPen(col, 1.4))
-            painter.drawRoundedRect(badge, 4.0, 4.0)
-            painter.setPen(QColor("#ffffff"))
-            painter.setFont(QFont("Consolas", 12, QFont.Weight.Bold))
-            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, f"{val}%")
+            # Full 360-degree outer track circle
+            track_pen = QPen(QColor(22, 54, 82, 140), 7.0)
+            track_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(track_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(arc_rect)
+
+            # Subtle ambient glow behind active charge arc
+            if val > 0:
+                span = -int(round((val / 100.0) * 360.0 * 16.0))
+                glow_col = QColor(col.red(), col.green(), col.blue(), 60)
+                glow_pen = QPen(glow_col, 11.0)
+                glow_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                painter.setPen(glow_pen)
+                painter.drawArc(arc_rect, 90 * 16, span)
+
+                charge_pen = QPen(col, 7.0)
+                charge_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                painter.setPen(charge_pen)
+                painter.drawArc(arc_rect, 90 * 16, span)
+
+            # Thin inner calibration ring
+            inner_r = radius - 9.0
+            if inner_r > 12.0:
+                inner_rect = QRectF(cx - inner_r, cy - inner_r, inner_r * 2.0, inner_r * 2.0)
+                painter.setPen(QPen(QColor(col.red(), col.green(), col.blue(), 95), 1.0))
+                painter.drawEllipse(inner_rect)
+
+            # Centered percentage label
+            painter.setPen(QColor("#e8f8ff"))
+            painter.setFont(QFont("Consolas", 16, QFont.Weight.Bold))
+            painter.drawText(arc_rect, Qt.AlignmentFlag.AlignCenter, f"{val}%")
         finally:
             painter.end()
 
@@ -721,7 +735,7 @@ class _WavePaintSurface(QFrame):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             w, h = self.width(), self.height()
             mid = h * 0.5
-            painter.fillRect(0, 0, w, h, QColor("#02060c"))
+            painter.fillRect(0, 0, w, h, QColor("#000000"))
 
             # Center axis
             painter.setPen(QPen(QColor(29, 78, 120, 90), 1.0))

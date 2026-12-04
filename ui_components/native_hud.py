@@ -507,9 +507,8 @@ class NativeJarvisHud(QWidget):
             """
             QWidget#NativeJarvisHud { background: #000000; color: #c8ebff; }
             QFrame.HudCard {
-                background: #050b12;
-                border: 1px solid #2b6b96;
-                border-radius: 6px;
+                background: #000000;
+                border: 0;
             }
             QPushButton {
                 background: #081829; color: #79c4f2;
@@ -815,7 +814,7 @@ class NativeJarvisHud(QWidget):
         panel.setMaximumWidth(760)
         panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         panel.setStyleSheet(
-            "QFrame#ChatPanelFrame { background: #040a12; border: 1px solid #2b6b96; border-radius: 12px; }"
+            "QFrame#ChatPanelFrame { background: transparent; border: 0; }"
         )
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(12, 7, 12, 8)
@@ -837,9 +836,9 @@ class NativeJarvisHud(QWidget):
         head_row.addStretch(1)
 
         btn_qss = (
-            "QPushButton { background: #071320; color: #79c4f2; border: 1px solid #1d4e78; "
+            "QPushButton { background: transparent; color: #79c4f2; border: 0; "
             "border-radius: 6px; padding: 2px 8px; font-family: 'Consolas'; font-size: 10px; font-weight: bold; } "
-            "QPushButton:hover { border-color: #00d4ff; color: #ffffff; background: #0d253d; }"
+            "QPushButton:hover { color: #ffffff; background: #0d253d; }"
         )
         self._chat_size_btn = QPushButton("↕ Normale")
         self._chat_size_btn.setToolTip("Cambia altezza chat (Compatta / Normale / Espansa)")
@@ -857,7 +856,7 @@ class NativeJarvisHud(QWidget):
         self._chat_view = QTextBrowser()
         self._chat_view.setOpenExternalLinks(False)
         self._chat_view.setStyleSheet(
-            "QTextBrowser { background: #02060c; border: 0; color: #d8f2ff; "
+            "QTextBrowser { background: #000000; border: 0; color: #d8f2ff; "
             "font-family: 'Segoe UI', sans-serif; font-size: 12.5px; } "
             "QScrollBar:vertical { background: transparent; width: 6px; margin: 2px 0; } "
             "QScrollBar::handle:vertical { background: #2b6b96; border-radius: 3px; min-height: 20px; } "
@@ -881,9 +880,9 @@ class NativeJarvisHud(QWidget):
         self._chat_input = QLineEdit()
         self._chat_input.setPlaceholderText("Scrivi a JARVIS…")
         self._chat_input.setStyleSheet(
-            "QLineEdit { background: #030a13; color: #e2f6ff; border: 1px solid #2b6b96; "
-            "border-radius: 14px; padding: 6px 12px; font-family: 'Segoe UI', sans-serif; font-size: 12.5px; } "
-            "QLineEdit:focus { border-color: #00d4ff; background: #061322; }"
+            "QLineEdit { background: #060e18; color: #e2f6ff; border: 0; border-bottom: 1px solid #2b6b96; "
+            "border-radius: 10px; padding: 6px 12px; font-family: 'Segoe UI', sans-serif; font-size: 12.5px; } "
+            "QLineEdit:focus { border-bottom: 1px solid #00d4ff; background: #081524; }"
         )
         self._chat_input.returnPressed.connect(self._submit_chat)
         in_row.addWidget(self._chat_input, stretch=1)
@@ -1516,7 +1515,8 @@ class NativeJarvisHud(QWidget):
         )
         self._chat_state_label.setText(f"JARVIS · {text}")
         self._chat_panel.setStyleSheet(
-            f"QFrame#ChatPanelFrame {{ background: #040a12; border: 1px solid {border}; border-radius: 12px; }}"
+            "QFrame#ChatPanelFrame { background: transparent; border: 0; } "
+            f"QFrame#ChatPanelFrame QLineEdit {{ border-bottom: 1px solid {border}; }}"
         )
         if hasattr(self, "voice_wave"):
             self.voice_wave.set_speaking("SPEAK" in text or "LISTEN" in text)
