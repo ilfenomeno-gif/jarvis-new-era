@@ -246,6 +246,7 @@ def test_hybrid_center_html_offline_and_valid_js(tmp_path):
         "openRing",
     ):
         assert token in html
+    assert "2D SAFE (J.A.R.V.I.S)" not in html
     for mod in MODULES:
         assert mod["id"] in html
 
@@ -794,3 +795,87 @@ def test_chat_capsule_design_size_cycle_clear_mic_and_bubbles(monkeypatch):
     finally:
         hud.stop_timers()
         hud.close()
+
+
+def test_cockpit_widgets_parsers_integrity_and_dictation_toggle(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication, QDialog
+
+    import ui as ui_module
+    from ui_components.hud_widgets import (
+        compute_system_integrity,
+        parse_arp_table,
+        parse_netsh_wlan_output,
+        weather_code_to_label,
+    )
+    from ui_components.native_hud import NativeJarvisHud
+    from ui_components.overlays import PluginManagerOverlay
+
+    wlan = parse_netsh_wlan_output(
+        "    SSID                   : CasaFibra_5G\n"
+        "    Segnale                : 88%\n"
+        "    Velocità di ricezione (Mbps): 866.7\n"
+    )
+    assert wlan["ssid"] == "CasaFibra_5G"
+    assert wlan["signal_pct"] == 88
+    assert wlan["rx_mbps"] == pytest.approx(866.7)
+
+    hosts = parse_arp_table(
+        "  192.168.1.1           aa-bb-cc-dd-ee-ff     dinamico\n"
+        "  192.168.1.255         ff-ff-ff-ff-ff-ff     statico\n"
+        "  224.0.0.22            01-00-5e-00-00-16     statico\n"
+        "  192.168.1.42          11-22-33-44-55-66     dinamico\n"
+    )
+    assert hosts == ["192.168.1.1", "192.168.1.42"]
+
+    assert compute_system_integrity(20.0, 40.0) == 100
+    assert compute_system_integrity(90.0, 90.0) < 75
+    assert compute_system_integrity(20.0, 40.0, has_error=True) == 75
+    assert weather_code_to_label(0)[1] == "Sereno"
+    assert weather_code_to_label(95)[1] == "Temporale"
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    assert app is not None
+
+    hud = NativeJarvisHud(use_html_center=False)
+    try:
+        assert hud.brand_header is not None
+        assert hud.wifi_radar is not None
+        assert hud.live_log is not None
+        assert hud.integrity_bar._value == 100
+        assert hud.weather_widget is not None
+        assert hud.sub_agents is not None
+        assert hud.voice_wave is not None
+
+        hud.append_system_log("SYS: radar attivo")
+        assert "radar attivo" in hud.live_log._view.toPlainText()
+        hud.update_stats({"cpu": 95, "ram": 95, "net": 2048})
+        assert hud.integrity_bar._value < 75
+        hud.sub_agents.set_agent_status("Writer", "ATTIVO")
+        assert hud.sub_agents._rows["writer"][1].text() == "ATTIVO"
+
+        # Dictation toggle alternates True -> False instead of repeating True
+        toggled: list[bool] = []
+        fake_win = SimpleNamespace(
+            _dictation_active=False,
+            _native_hud=hud,
+            _toggle_dictation=lambda enabled: (
+                toggled.append(enabled),
+                setattr(fake_win, "_dictation_active", enabled),
+                hud.set_dictation_active(enabled),
+            ),
+            _log_sig=SimpleNamespace(emit=lambda _m: None),
+        )
+        ui_module.MainWindow._system_action(fake_win, "dictation")
+        assert toggled == [True]
+        assert hud._chat_mic_btn.text() == "■"
+        ui_module.MainWindow._system_action(fake_win, "dictation")
+        assert toggled == [True, False]
+        assert hud._chat_mic_btn.text() == "🎙"
+    finally:
+        hud.stop_timers()
+        hud.close()
+
+    overlay = PluginManagerOverlay([])
+    assert isinstance(overlay, QDialog)
+    overlay.close()

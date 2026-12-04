@@ -41,6 +41,16 @@ from PyQt6.QtWidgets import (
 )
 
 from ui_components.hud_host import use_hybrid_html_center
+from ui_components.hud_widgets import (
+    IntegrityChargeBar,
+    JarvisBrandHeader,
+    LiveLogWidget,
+    SubAgentsWidget,
+    VoiceWavePanel,
+    WeatherHudWidget,
+    WifiRadarWidget,
+    compute_system_integrity,
+)
 from ui_components.hybrid_center import HybridHtmlCenterView
 from ui_components.native_hud_data import (
     DATA_SECTIONS,
@@ -545,13 +555,22 @@ class NativeJarvisHud(QWidget):
         self._left_panel.hide()
         mid.addWidget(self._left_panel)
 
+        # Left cockpit column: J.A.R.V.I.S badge + Wi-Fi Radar + Live System Log
+        self._cockpit_left = QWidget()
+        self._cockpit_left.setFixedWidth(228)
+        left_cockpit_lay = QVBoxLayout(self._cockpit_left)
+        left_cockpit_lay.setContentsMargins(0, 0, 0, 0)
+        left_cockpit_lay.setSpacing(8)
+        self.brand_header = JarvisBrandHeader()
+        self.wifi_radar = WifiRadarWidget()
+        self.live_log = LiveLogWidget()
+        left_cockpit_lay.addWidget(self.brand_header)
+        left_cockpit_lay.addWidget(self.wifi_radar, stretch=3)
+        left_cockpit_lay.addWidget(self.live_log, stretch=2)
+        mid.addWidget(self._cockpit_left)
+
         center_col = QVBoxLayout()
         center_col.setSpacing(6)
-        self._exit_2d_safe_btn = QPushButton("↩ TORNA AGLI ANELLI")
-        self._exit_2d_safe_btn.hide()
-        self._exit_2d_safe_btn.clicked.connect(lambda: self._low_cpu_btn.click())
-        center_col.addWidget(self._exit_2d_safe_btn, alignment=Qt.AlignmentFlag.AlignRight)
-
         self._center_stack = QStackedWidget()
         self.orbital = NativeOrbitalCanvas(
             on_pick=lambda mid_id: self.pick(mid_id, open_card=True),
@@ -582,6 +601,22 @@ class NativeJarvisHud(QWidget):
         chat_wrap.addStretch(1)
         center_col.addLayout(chat_wrap)
         mid.addLayout(center_col, stretch=1)
+
+        # Right cockpit column: Integrity charge bar + Weather + Sub-Agents + Voice Wave
+        self._cockpit_right = QWidget()
+        self._cockpit_right.setFixedWidth(240)
+        right_cockpit_lay = QVBoxLayout(self._cockpit_right)
+        right_cockpit_lay.setContentsMargins(0, 0, 0, 0)
+        right_cockpit_lay.setSpacing(8)
+        self.integrity_bar = IntegrityChargeBar()
+        self.weather_widget = WeatherHudWidget()
+        self.sub_agents = SubAgentsWidget()
+        self.voice_wave = VoiceWavePanel()
+        right_cockpit_lay.addWidget(self.integrity_bar)
+        right_cockpit_lay.addWidget(self.weather_widget)
+        right_cockpit_lay.addWidget(self.sub_agents, stretch=2)
+        right_cockpit_lay.addWidget(self.voice_wave, stretch=2)
+        mid.addWidget(self._cockpit_right)
 
         self._right_panel = self._build_right_panel()
         self._right_panel.setFixedWidth(365)
@@ -1097,9 +1132,7 @@ class NativeJarvisHud(QWidget):
                 self.html_center.set_paused(True)
                 self._center_stack.setCurrentWidget(self.orbital)
                 self.orbital.update()
-                self._exit_2d_safe_btn.show()
             else:
-                self._exit_2d_safe_btn.hide()
                 self.orbital.stop_timer()
                 self._center_stack.setCurrentWidget(self.html_center)
                 self.html_center.set_paused(False)
@@ -1415,6 +1448,8 @@ class NativeJarvisHud(QWidget):
     def _apply_audio_level(self, level: float) -> None:
         self._last_flushed_audio_level = level
         self.waveform.set_level(level)
+        if hasattr(self, "voice_wave"):
+            self.voice_wave.set_level(level)
         amp = max(0.25, level)
         self.orbital.set_amp(amp)
         if self.is_html_center_active and self.html_center is not None:
@@ -1431,6 +1466,33 @@ class NativeJarvisHud(QWidget):
         self._pending_audio_level = val
         if QThread.currentThread() is self.thread():
             self._apply_audio_level(val)
+
+    def append_system_log(self, text: str) -> None:
+        """Append an event entry into the bottom-left live system log panel."""
+        if hasattr(self, "live_log"):
+            self.live_log.append_entry(text)
+
+    def set_dictation_active(self, active: bool) -> None:
+        """Update the chat capsule dictation button visual state."""
+        is_on = bool(active)
+        if not hasattr(self, "_chat_mic_btn"):
+            return
+        if is_on:
+            self._chat_mic_btn.setText("■")
+            self._chat_mic_btn.setToolTip("Ferma dettatura")
+            self._chat_mic_btn.setStyleSheet(
+                "QPushButton { background: #290911; color: #ff3355; border: 1px solid #ff3355; "
+                "border-radius: 14px; padding: 5px 10px; font-size: 12px; font-weight: bold; } "
+                "QPushButton:hover { background: #3b0d18; color: #ffffff; }"
+            )
+        else:
+            self._chat_mic_btn.setText("🎙")
+            self._chat_mic_btn.setToolTip("Dettatura offline")
+            self._chat_mic_btn.setStyleSheet(
+                "QPushButton { background: #071422; color: #79c4f2; border: 1px solid #2b6b96; "
+                "border-radius: 14px; padding: 5px 10px; font-size: 12px; } "
+                "QPushButton:hover { border-color: #34d399; color: #ffffff; background: #0c2438; }"
+            )
 
     def set_state(self, state: str) -> None:
         text = str(state or "IDLE").upper()
@@ -1456,6 +1518,12 @@ class NativeJarvisHud(QWidget):
         self._chat_panel.setStyleSheet(
             f"QFrame#ChatPanelFrame {{ background: #040a12; border: 1px solid {border}; border-radius: 12px; }}"
         )
+        if hasattr(self, "voice_wave"):
+            self.voice_wave.set_speaking("SPEAK" in text or "LISTEN" in text)
+        if hasattr(self, "integrity_bar") and "ERR" in text:
+            self.integrity_bar.set_value(
+                compute_system_integrity(None, None, has_error=True)
+            )
         if self.html_center is not None:
             self.html_center.set_state(text)
 
@@ -1511,6 +1579,12 @@ class NativeJarvisHud(QWidget):
                     for key, g in self._gauges.items()
                 }
                 self.html_center.set_full_stats(full_metrics)
+        if hasattr(self, "integrity_bar"):
+            self.integrity_bar.set_value(
+                compute_system_integrity(s.get("cpu"), s.get("ram"))
+            )
+        if hasattr(self, "wifi_radar") and isinstance(net, (int, float)):
+            self.wifi_radar.set_net_rate(_format_rate(net))
 
     def handle_command(self, action: str, **kwargs: Any) -> bool:
         if action == "open_system":
@@ -1594,6 +1668,10 @@ class NativeJarvisHud(QWidget):
         self._scenario_timer.stop()
         self._audio_flush_timer.stop()
         self._stats_timer.stop()
+        if hasattr(self, "wifi_radar"):
+            self.wifi_radar.stop_timers()
+        if hasattr(self, "weather_widget"):
+            self.weather_widget.stop_timers()
         self.orbital.stop_timer()
         if self.html_center is not None:
             self.html_center.shutdown()

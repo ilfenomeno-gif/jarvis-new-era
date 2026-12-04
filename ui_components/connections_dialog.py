@@ -70,36 +70,63 @@ class _OAuthCredentialTestThread(QThread):
 
 
 def _connections_stylesheet() -> str:
-    return f"""
-        QDialog, QWidget {{
-            background: {C.BG};
-            color: {C.TEXT};
-        }}
-        QFrame {{
-            background: {C.PANEL};
-            border: 1px solid {C.BORDER};
-            border-radius: 4px;
-        }}
-        QLabel {{ color: {C.TEXT_MED}; background: transparent; }}
-        QCheckBox {{ color: {C.TEXT}; background: transparent; spacing: 6px; }}
-        QCheckBox::indicator {{
-            width: 14px; height: 14px;
-            border: 1px solid {C.PRI_DIM};
-            background: {C.DARK};
-        }}
-        QCheckBox::indicator:checked {{
-            background: {C.PRI};
-            border-color: {C.PRI};
-        }}
-        QPushButton {{
-            color: {C.TEXT};
-            background: {C.PANEL2};
-            border: 1px solid {C.PRI_DIM};
-            padding: 6px 12px;
-        }}
-        QPushButton:hover {{ color: {C.PRI}; border-color: {C.PRI}; }}
-        QPushButton:disabled {{ color: {C.TEXT_DIM}; border-color: {C.BORDER}; }}
-        QScrollArea {{ background: {C.BG}; border: 0; }}
+    return """
+        QDialog, QWidget {
+            background: #000000;
+            color: #d8f2ff;
+            font-family: 'Segoe UI', sans-serif;
+        }
+        QFrame {
+            background: #050c15;
+            border: 1px solid #2b6b96;
+            border-radius: 8px;
+        }
+        QLabel { color: #b8e6ff; background: transparent; border: 0; }
+        QLineEdit, QPlainTextEdit {
+            background: #030811;
+            color: #e6f6ff;
+            border: 1px solid #2b6b96;
+            border-radius: 6px;
+            padding: 5px 8px;
+        }
+        QLineEdit:focus, QPlainTextEdit:focus {
+            border-color: #00d4ff;
+        }
+        QCheckBox { color: #d8f2ff; background: transparent; spacing: 6px; }
+        QCheckBox::indicator {
+            width: 15px; height: 15px;
+            border: 1px solid #2b6b96;
+            border-radius: 3px;
+            background: #040a12;
+        }
+        QCheckBox::indicator:checked {
+            background: #00d4ff;
+            border-color: #f5b041;
+        }
+        QPushButton {
+            color: #00d4ff;
+            background: #071422;
+            border: 1px solid #2b6b96;
+            border-radius: 6px;
+            padding: 6px 14px;
+            font-family: 'Consolas', monospace;
+            font-weight: bold;
+        }
+        QPushButton:hover {
+            color: #ffffff;
+            border-color: #f5b041;
+            background: #0c243b;
+        }
+        QPushButton:disabled {
+            color: #4d6a80;
+            border-color: #142c40;
+            background: #03070c;
+        }
+        QScrollArea { background: #000000; border: 0; }
+        QScrollBar:vertical { background: transparent; width: 7px; }
+        QScrollBar::handle:vertical { background: #2b6b96; border-radius: 3px; min-height: 22px; }
+        QScrollBar::handle:vertical:hover { background: #00d4ff; }
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
     """
 
 

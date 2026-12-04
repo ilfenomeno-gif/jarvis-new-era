@@ -7,7 +7,7 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-from PyQt6.QtCore import Qt, QThread, QUrl, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor
 from PyQt6.QtWebEngineCore import QWebEnginePage
 from PyQt6.QtWebEngineWidgets import QWebEngineView
@@ -140,7 +140,7 @@ def build_hybrid_center_html(
     {{ id: "dati",    short: "DATI",          preview: "Palette, Moduli, Architettura & JSON" }},
     {{ id: "sistema", short: "SISTEMA",       preview: "Schermo, Audio, Memoria, Auto-Start" }},
     {{ id: "plugins", short: "PLUGINS",       preview: "Integrazioni Cloud & Estensioni" }},
-    {{ id: "azioni",  short: "AZIONI RAPIDE", preview: "Remote, Dettatura, GEV, Lavagna, 2D" }},
+    {{ id: "azioni",  short: "AZIONI RAPIDE", preview: "Remote, Dettatura, GEV, Lavagna" }},
   ];
 
   const SISTEMA_ITEMS = [
@@ -157,7 +157,6 @@ def build_hybrid_center_html(
     {{ id: "dictation",      label: "OFFLINE DICTATION", directAction: "dictation",      items: [] }},
     {{ id: "gev",            label: "GOD'S EYE VIEW",    directAction: "gev",            items: [] }},
     {{ id: "whiteboard",     label: "LAVAGNA STUDIO",    directAction: "whiteboard",     items: [] }},
-    {{ id: "toggle_2d_safe", label: "2D SAFE (J.A.R.V.I.S)", directAction: "toggle_2d_safe", items: [] }},
   ];
 
   const METRIC_ORDER = ["CPU", "MEM", "NET", "GPU", "TMP", "UP", "PROC", "OS"];
@@ -1225,7 +1224,7 @@ class _HybridCenterPage(QWebEnginePage):
     def javaScriptConsoleMessage(self, level, message, line_number, source_id):  # noqa: N802
         payload = parse_hybrid_console_message(message)
         if payload is not None:
-            self._on_message(payload)
+            QTimer.singleShot(0, lambda p=payload: self._on_message(p))
             return
         super().javaScriptConsoleMessage(level, message, line_number, source_id)
 

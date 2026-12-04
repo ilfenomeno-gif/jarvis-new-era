@@ -1129,6 +1129,7 @@ class MainWindow(QMainWindow):
     def __init__(self, face_path: str):
         super().__init__()
         self._face_path = face_path
+        self._dictation_active = False
         self._gev_ready_evt = threading.Event()
         self._gev_load_started = False
         self._gev_tab_open = False
@@ -3662,6 +3663,10 @@ class MainWindow(QMainWindow):
                 btn.setChecked(not enabled)
                 btn.blockSignals(False)
             return
+        self._dictation_active = bool(enabled)
+        native = getattr(self, "_native_hud", None)
+        if native is not None and hasattr(native, "set_dictation_active"):
+            native.set_dictation_active(self._dictation_active)
         btn = getattr(self, "_dictation_btn", None)
         if btn is not None:
             btn.setText(
@@ -3695,7 +3700,7 @@ class MainWindow(QMainWindow):
         if callable(fn):
             try:
                 if key == "dictation":
-                    fn(True)
+                    fn(not getattr(self, "_dictation_active", False))
                 else:
                     fn()
             except Exception as exc:
@@ -3704,6 +3709,10 @@ class MainWindow(QMainWindow):
             self._log_sig.emit(f"ERR: unknown system action '{action}'")
 
     def _on_dictation_result(self, success: bool, value: str) -> None:
+        self._dictation_active = False
+        native = getattr(self, "_native_hud", None)
+        if native is not None and hasattr(native, "set_dictation_active"):
+            native.set_dictation_active(False)
         self._set_dictation_busy(False)
         self._dictation_btn.blockSignals(True)
         self._dictation_btn.setChecked(False)
@@ -3715,6 +3724,10 @@ class MainWindow(QMainWindow):
         existing = self._input.text().strip()
         self._input.setText(f"{existing} {value}".strip())
         self._input.setFocus()
+        if native is not None and hasattr(native, "_chat_input"):
+            cur = native._chat_input.text().strip()
+            native._chat_input.setText(f"{cur} {value}".strip())
+            native._chat_input.setFocus()
         self._log_sig.emit(
             "SYS: Dictation ready for review; it has not been sent."
         )
@@ -4426,16 +4439,10 @@ class MainWindow(QMainWindow):
 
     def _open_plugin_manager(self):
         plugins = self.get_plugins() if self.get_plugins else []
-        cw = self.centralWidget()
-        ov = PluginManagerOverlay(plugins, parent=cw)
-        ov.adjustSize()
-        ov.setGeometry(
-            (cw.width()  - ov.width())  // 2,
-            (cw.height() - ov.height()) // 2,
-            ov.width(), ov.height(),
-        )
+        ov = PluginManagerOverlay(plugins, parent=self)
         ov.show()
         ov.raise_()
+        ov.activateWindow()
         self._plugin_manager_overlay = ov   # keep a reference so it isn't GC'd
 
     # ── Clipboard intelligence ───────────────────────────────────────────────────
@@ -4524,6 +4531,8 @@ class MainWindow(QMainWindow):
         native = getattr(self, "_native_hud", None)
         raw = str(text or "").strip()
         if native is not None and raw and not raw.startswith("SYS: Native PyQt6"):
+            if hasattr(native, "append_system_log"):
+                native.append_system_log(raw)
             lowered = raw.casefold()
             if lowered.startswith(("you:", "tu:", "user:")):
                 native.append_chat("user", raw.split(":", 1)[1].strip())

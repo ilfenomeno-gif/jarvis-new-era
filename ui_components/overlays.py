@@ -17,6 +17,7 @@ from PyQt6.QtGui import (
     QPixmap,
 )
 from PyQt6.QtWidgets import (
+    QDialog,
     QDockWidget,
     QFileDialog,
     QFrame,
@@ -353,58 +354,69 @@ class _CameraPreview(QWidget):
         self._timer.start(6_000)
 
 
-class PluginManagerOverlay(QWidget):
-    """Floating overlay — lists discovered plugins with per-plugin ON/OFF toggles."""
+class PluginManagerOverlay(QDialog):
+    """Holographic Iron-Man Plugin Manager dialog — renders above WebEngine with ON/OFF toggles."""
 
-    _OW = 420
+    _OW = 480
 
     def __init__(self, plugins: list[dict], parent=None):
         super().__init__(parent)
+        self.setWindowTitle("JARVIS · Gestione Plugins")
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setStyleSheet(f"""
-            PluginManagerOverlay {{
-                background: rgba(0, 6, 10, 245);
-                border: 1px solid {C.BORDER_B};
-                border-radius: 6px;
-            }}
+        self.setStyleSheet("""
+            PluginManagerOverlay, QDialog {
+                background: #02060c;
+                border: 1px solid #00d4ff;
+                border-radius: 10px;
+                color: #c8ebff;
+            }
         """)
-        self.setFixedWidth(self._OW)
+        self.setMinimumWidth(self._OW)
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 16, 20, 16)
-        lay.setSpacing(6)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(8)
 
-        hdr = QLabel("🧩  PLUGIN MANAGER")
-        hdr.setFont(QFont("Courier New", 12, QFont.Weight.Bold))
-        hdr.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+        hdr = QLabel("⚙  GESTIONE PLUGINS")
+        hdr.setFont(QFont("Consolas", 13, QFont.Weight.Bold))
+        hdr.setStyleSheet("color: #00d4ff; letter-spacing: 0.14em; background: transparent;")
         lay.addWidget(hdr)
+
+        sub = QLabel("Attiva o disattiva le estensioni locali di JARVIS VII")
+        sub.setStyleSheet("color: #79c4f2; font-size: 11px; background: transparent;")
+        lay.addWidget(sub)
+
         sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setStyleSheet(f"color: {C.BORDER}; margin: 2px 0;")
+        sep.setFixedHeight(2)
+        sep.setStyleSheet(
+            "background: qlineargradient(x1:0,y1:0,x2:1,y2:0, "
+            "stop:0 #00d4ff, stop:0.6 #f5b041, stop:1 transparent); border: 0;"
+        )
         lay.addWidget(sep)
 
         if not plugins:
-            empty = QLabel("No plugins found in /plugins.")
-            empty.setFont(QFont("Courier New", 8))
-            empty.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+            empty = QLabel("Nessun plugin trovato in /plugins.")
+            empty.setFont(QFont("Consolas", 10))
+            empty.setStyleSheet("color: #7aa5b6; background: transparent; padding: 8px 0;")
             lay.addWidget(empty)
 
         for plugin in plugins:
             lay.addLayout(self._build_row(plugin))
 
-        lay.addSpacing(4)
-        close_btn = QPushButton("CLOSE")
-        close_btn.setFixedHeight(30)
-        close_btn.setFont(QFont("Courier New", 9))
+        lay.addSpacing(6)
+        close_btn = QPushButton("CHIUDI")
+        close_btn.setFixedHeight(32)
+        close_btn.setFont(QFont("Consolas", 10, QFont.Weight.Bold))
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        close_btn.setStyleSheet(f"""
-            QPushButton {{
-                background: transparent; color: {C.TEXT_MED};
-                border: 1px solid {C.BORDER}; border-radius: 3px;
-            }}
-            QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
+        close_btn.setStyleSheet("""
+            QPushButton {
+                background: #071422; color: #00d4ff;
+                border: 1px solid #2b6b96; border-radius: 6px;
+            }
+            QPushButton:hover { color: #ffffff; border-color: #f5b041; background: #0d253d; }
         """)
-        close_btn.clicked.connect(self.hide)
+        close_btn.clicked.connect(self.close)
         lay.addWidget(close_btn)
         self.adjustSize()
 
@@ -441,21 +453,21 @@ class PluginManagerOverlay(QWidget):
     def _style_toggle(self, btn: QPushButton, enabled: bool):
         if enabled:
             btn.setText("ON")
-            btn.setStyleSheet(f"""
-                QPushButton {{
-                    background: #001a08; color: {C.GREEN};
-                    border: 1px solid {C.GREEN_D}; border-radius: 3px;
-                }}
-                QPushButton:hover {{ background: #002010; }}
+            btn.setStyleSheet("""
+                QPushButton {
+                    background: #06221c; color: #34d399;
+                    border: 1px solid #10b981; border-radius: 6px;
+                }
+                QPushButton:hover { background: #0a332a; color: #ffffff; }
             """)
         else:
             btn.setText("OFF")
-            btn.setStyleSheet(f"""
-                QPushButton {{
-                    background: transparent; color: {C.TEXT_DIM};
-                    border: 1px solid {C.BORDER}; border-radius: 3px;
-                }}
-                QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
+            btn.setStyleSheet("""
+                QPushButton {
+                    background: #07111c; color: #7aa5b6;
+                    border: 1px solid #1d4e78; border-radius: 6px;
+                }
+                QPushButton:hover { color: #f5b041; border-color: #f5b041; }
             """)
 
     def _toggle(self, name: str, btn: QPushButton):
