@@ -13,6 +13,15 @@ def test_italian_tts_normalization_preserves_punctuation_and_decimals():
     assert normalize_text_for_tts("Versione 3.14.") == "Versione 3.14."
 
 
+def test_italian_tts_normalization_strips_raw_urls_and_keeps_markdown_labels():
+    assert normalize_text_for_tts("Apri https://example.com/docs e controlla.") == "Apri e controlla."
+    assert normalize_text_for_tts("Vedi www.example.org.") == "Vedi."
+    assert (
+        normalize_text_for_tts("Leggi la [documentazione](https://example.com/docs) subito.")
+        == "Leggi la documentazione subito."
+    )
+
+
 @pytest.mark.parametrize(("language", "expected"), [
     ("it", "cromo novantadue per cento"),
     ("en", "chrome.exe 92%"),

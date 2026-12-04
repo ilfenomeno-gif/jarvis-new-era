@@ -7,12 +7,27 @@ import re
 from core.intent_router import classify_geo_history_intent
 
 _TRAILING_PUNCTUATION = re.compile(r"[\s?.!,;:]+$")
+_TRAILING_LAYER_CLAUSE = re.compile(
+    r"\s+(?:e|poi)\s+(?:mostra|attiva|visualizza|apri)\b.*$",
+    re.IGNORECASE,
+)
 _TRAILING_YEAR_CONTEXT = re.compile(
     r"\s+(?:nel|nell['’]anno)\s+-?\d{3,4}\b.*$",
     re.IGNORECASE,
 )
 _LEADING_ARTICLES = re.compile(
     r"^(?:(?:il|lo|la|i|gli|le|un|uno|una)\s+|l['’]\s*)+",
+    re.IGNORECASE,
+)
+_GEV_TARGET = r"(?:god['’]?\s*s?\s+eye\s+view|gods?\s+eye\s+view|gev|mappa\s+gev)"
+_GEV_OPEN_AT = re.compile(
+    rf"^(?:(?:per\s+favore|jarvis|iris)[,]?\s+)?(?:apri|mostra|visualizza|avvia|lancia|vai(?:\s+su)?)\s+"
+    rf"(?:la\s+|il\s+)?{_GEV_TARGET}\s+(?:su|a|in|verso|di)\s+(?P<location>.+)$",
+    re.IGNORECASE,
+)
+_GEV_SHOW_ON = re.compile(
+    rf"^(?:(?:per\s+favore|jarvis|iris)[,]?\s+)?(?:apri|mostra|mostrami|visualizza|cerca|inquadra|centra)\s+"
+    rf"(?:la\s+|il\s+)?(?P<location>.+?)\s+(?:su|in|con|tramite)\s+{_GEV_TARGET}\b.*$",
     re.IGNORECASE,
 )
 _GEO_LOCATION = re.compile(
@@ -52,6 +67,7 @@ _HISTORICAL_THEME = re.compile(
 
 
 def _clean_location(value: str) -> str:
+    value = _TRAILING_LAYER_CLAUSE.sub("", value)
     value = _TRAILING_YEAR_CONTEXT.sub("", value)
     value = _TRAILING_PUNCTUATION.sub("", value).strip()
     value = _LEADING_ARTICLES.sub("", value).strip()
@@ -70,10 +86,11 @@ def classify_and_route(query: str) -> dict:
         }
 
     query = query.strip()
-    navigate_match = _NAVIGATE_LOCATION.search(query)
+    gev_match = _GEV_OPEN_AT.search(query) or _GEV_SHOW_ON.search(query)
+    navigate_match = None if gev_match is not None else _NAVIGATE_LOCATION.search(query)
     intent = (
         "geo"
-        if navigate_match is not None
+        if (gev_match is not None or navigate_match is not None)
         else classify_geo_history_intent(query)
     )
     if intent == "none":
@@ -88,7 +105,7 @@ def classify_and_route(query: str) -> dict:
     location_match = (
         _HISTORY_LOCATION.search(query) or _HISTORY_PERSON.search(query)
         if intent == "history"
-        else navigate_match or _GEO_LOCATION.search(query)
+        else gev_match or navigate_match or _GEO_LOCATION.search(query)
     )
     location = (
         _clean_location(location_match.group("location"))

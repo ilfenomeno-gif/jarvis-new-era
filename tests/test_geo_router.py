@@ -76,3 +76,27 @@ def test_historical_query_extracts_explicit_year():
     assert decision["location"] == "Waterloo"
     assert decision["epoch"] == "1815"
     assert decision["theme"]
+
+
+@pytest.mark.parametrize(
+    ("query", "location"),
+    [
+        ("Apri God Eye View su Roma", "Roma"),
+        ("Apri God's Eye View su Roma e mostra i voli", "Roma"),
+        ("Mostra Tokyo su God Eye View", "Tokyo"),
+        ("Visualizza Milano su GEV", "Milano"),
+    ],
+)
+def test_gev_composite_phrases_route_to_location(query, location):
+    decision = classify_and_route(query)
+
+    assert decision["intent"] == "geo"
+    assert decision["location"] == location
+    assert decision["confidence"] >= 0.7
+
+
+def test_plain_open_gev_without_location_stays_none_for_gev_commands():
+    decision = classify_and_route("Apri God Eye View")
+
+    assert decision["intent"] == "none"
+    assert decision["location"] == ""

@@ -27,10 +27,31 @@ def get_output_device():
     return _get_output_device()
 
 
+def _strip_urls_for_speech(text: str) -> str:
+    """Keep human labels from markdown links and strip raw URLs before TTS."""
+    text = re.sub(
+        r"\[([^\]]+)\]\((?:https?://|www\.)[^)\s]+\)",
+        r"\1",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r"(?:https?://|\bwww\.)[^\s)\]>]+",
+        lambda m: m.group(0)[-1] if m.group(0)[-1] in ".,;!?" else "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(r"\(\s*\)", "", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r"\s+([.,;!?])", r"\1", text)
+    return text.strip()
+
+
 def normalize_text_for_tts(text: str) -> str:
     """Make executable names and numeric quantities easier to read in Italian."""
     from num2words import num2words
 
+    text = _strip_urls_for_speech(text)
     text = re.sub(r"\b(?:vs[ _.-]?code|visual[ _.-]+studio[ _.-]+code)(?:\.exe)?\b",
                   "visual studio code", text, flags=re.IGNORECASE)
     text = re.sub(r"\bchrome(?:\.exe)?\b", "cromo", text, flags=re.IGNORECASE)
