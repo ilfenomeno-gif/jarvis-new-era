@@ -755,16 +755,20 @@ def test_chat_capsule_design_size_cycle_clear_mic_and_bubbles(monkeypatch):
     actions: list[str] = []
     hud = NativeJarvisHud(use_html_center=False, on_system_action=actions.append)
     try:
-        assert hud._chat_panel.maximumWidth() == 760
+        assert hud._chat_panel.maximumWidth() > 10000
+        assert hasattr(hud, "top_timeline")
+        assert hasattr(hud, "clock_widget")
+        assert hasattr(hud, "mini_rings")
+        assert hasattr(hud, "system_bars")
         assert hud._chat_size_mode == "normal"
-        assert hud._chat_panel.maximumHeight() == 185
+        assert hud._chat_panel.maximumHeight() == 124
 
         assert hud.cycle_chat_size() == "expanded"
-        assert hud._chat_panel.maximumHeight() == 320
+        assert hud._chat_panel.maximumHeight() == 260
         assert hud.cycle_chat_size() == "compact"
-        assert hud._chat_panel.maximumHeight() == 115
+        assert hud._chat_panel.maximumHeight() == 76
         assert hud.cycle_chat_size() == "normal"
-        assert hud._chat_panel.maximumHeight() == 185
+        assert hud._chat_panel.maximumHeight() == 124
 
         hud._chat_mic_btn.click()
         assert actions == ["dictation"]

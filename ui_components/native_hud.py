@@ -42,10 +42,14 @@ from PyQt6.QtWidgets import (
 
 from ui_components.hud_host import use_hybrid_html_center
 from ui_components.hud_widgets import (
+    DigitalClockWidget,
     IntegrityChargeBar,
     JarvisBrandHeader,
     LiveLogWidget,
+    MiniTelemetryRings,
     SubAgentsWidget,
+    SystemBarsWidget,
+    TopTimelineBar,
     VoiceWavePanel,
     WeatherHudWidget,
     WifiRadarWidget,
@@ -546,7 +550,19 @@ class NativeJarvisHud(QWidget):
         self._header_frame.hide()
         root.addWidget(self._header_frame)
 
-        # Middle HUD: clean robotic center + optional drawers
+        # Top HUD bar: J.A.R.V.I.S // AI left | timeline arc center | digital clock right
+        top_bar = QHBoxLayout()
+        top_bar.setContentsMargins(2, 0, 2, 0)
+        top_bar.setSpacing(10)
+        self.brand_header = JarvisBrandHeader()
+        self.top_timeline = TopTimelineBar()
+        self.clock_widget = DigitalClockWidget()
+        top_bar.addWidget(self.brand_header)
+        top_bar.addWidget(self.top_timeline, stretch=1)
+        top_bar.addWidget(self.clock_widget)
+        root.addLayout(top_bar)
+
+        # Middle HUD: clean robotic center + flanking cockpit columns
         mid = QHBoxLayout()
         mid.setSpacing(8)
 
@@ -555,19 +571,21 @@ class NativeJarvisHud(QWidget):
         self._left_panel.hide()
         mid.addWidget(self._left_panel)
 
-        # Left cockpit column: J.A.R.V.I.S badge + Wi-Fi Radar + Live System Log
+        # Left cockpit column: 4 mini rings + Wi-Fi Radar + System Bars + Live Log
         self._cockpit_left = QWidget()
         self._cockpit_left.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._cockpit_left.setStyleSheet("background: #000000; border: 0;")
-        self._cockpit_left.setFixedWidth(228)
+        self._cockpit_left.setFixedWidth(236)
         left_cockpit_lay = QVBoxLayout(self._cockpit_left)
         left_cockpit_lay.setContentsMargins(0, 0, 0, 0)
-        left_cockpit_lay.setSpacing(8)
-        self.brand_header = JarvisBrandHeader()
+        left_cockpit_lay.setSpacing(6)
+        self.mini_rings = MiniTelemetryRings()
         self.wifi_radar = WifiRadarWidget()
+        self.system_bars = SystemBarsWidget()
         self.live_log = LiveLogWidget()
-        left_cockpit_lay.addWidget(self.brand_header)
+        left_cockpit_lay.addWidget(self.mini_rings)
         left_cockpit_lay.addWidget(self.wifi_radar, stretch=3)
+        left_cockpit_lay.addWidget(self.system_bars)
         left_cockpit_lay.addWidget(self.live_log, stretch=2)
         mid.addWidget(self._cockpit_left)
 
@@ -590,36 +608,28 @@ class NativeJarvisHud(QWidget):
             self._center_stack.addWidget(self.html_center)
             self._center_stack.setCurrentWidget(self.html_center)
             self.orbital.stop_timer()
-        center_col.addWidget(self._center_stack, stretch=4)
+        center_col.addWidget(self._center_stack, stretch=1)
         self._detail_card = self._build_detail_card()
         center_col.addWidget(self._detail_card)
-        self._chat_size_mode = "normal"
-        self._chat_panel = self._build_bottom_chat_panel()
-        self._apply_chat_size_mode()
-        chat_wrap = QHBoxLayout()
-        chat_wrap.setContentsMargins(0, 0, 0, 0)
-        chat_wrap.addStretch(1)
-        chat_wrap.addWidget(self._chat_panel, stretch=6)
-        chat_wrap.addStretch(1)
-        center_col.addLayout(chat_wrap)
         mid.addLayout(center_col, stretch=1)
 
-        # Right cockpit column: Integrity charge bar + Weather + Sub-Agents + Voice Wave
+        # Right cockpit column: Integrity ring + Weather + Agent Roster + Voice Wave
         self._cockpit_right = QWidget()
         self._cockpit_right.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._cockpit_right.setStyleSheet("background: #000000; border: 0;")
-        self._cockpit_right.setFixedWidth(240)
+        self._cockpit_right.setFixedWidth(244)
         right_cockpit_lay = QVBoxLayout(self._cockpit_right)
         right_cockpit_lay.setContentsMargins(0, 0, 0, 0)
-        right_cockpit_lay.setSpacing(8)
+        right_cockpit_lay.setSpacing(6)
         self.integrity_bar = IntegrityChargeBar()
         self.weather_widget = WeatherHudWidget()
         self.sub_agents = SubAgentsWidget()
         self.voice_wave = VoiceWavePanel()
         right_cockpit_lay.addWidget(self.integrity_bar)
         right_cockpit_lay.addWidget(self.weather_widget)
-        right_cockpit_lay.addWidget(self.sub_agents, stretch=2)
-        right_cockpit_lay.addWidget(self.voice_wave, stretch=2)
+        right_cockpit_lay.addWidget(self.sub_agents)
+        right_cockpit_lay.addStretch(1)
+        right_cockpit_lay.addWidget(self.voice_wave)
         mid.addWidget(self._cockpit_right)
 
         self._right_panel = self._build_right_panel()
@@ -628,6 +638,12 @@ class NativeJarvisHud(QWidget):
         mid.addWidget(self._right_panel)
 
         root.addLayout(mid, stretch=1)
+
+        # Full-width bottom chat command bar
+        self._chat_size_mode = "normal"
+        self._chat_panel = self._build_bottom_chat_panel()
+        self._apply_chat_size_mode()
+        root.addWidget(self._chat_panel)
 
         # Bottom control bar hidden by default (controls now live in the robotic arc menu)
         self._bar_frame = self._build_bottom_bar()
@@ -815,25 +831,23 @@ class NativeJarvisHud(QWidget):
         panel = QFrame()
         panel.setObjectName("ChatPanelFrame")
         panel.setProperty("class", "HudCard")
-        panel.setMinimumWidth(420)
-        panel.setMaximumWidth(760)
         panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         panel.setStyleSheet(
             "QFrame#ChatPanelFrame { background: #000000; border: 0; }"
         )
         lay = QVBoxLayout(panel)
-        lay.setContentsMargins(12, 7, 12, 8)
-        lay.setSpacing(5)
+        lay.setContentsMargins(8, 3, 8, 4)
+        lay.setSpacing(3)
 
         # Micro-header: live status indicator + height cycle + clear
         head_row = QHBoxLayout()
         head_row.setContentsMargins(0, 0, 0, 0)
         head_row.setSpacing(6)
         self._chat_state_dot = QLabel("●")
-        self._chat_state_dot.setStyleSheet("color: #00d4ff; font-size: 11px; border: 0; background: transparent;")
+        self._chat_state_dot.setStyleSheet("color: #00e5ff; font-size: 9px; border: 0; background: transparent;")
         self._chat_state_label = QLabel("JARVIS · IDLE")
         self._chat_state_label.setStyleSheet(
-            "color: #79c4f2; font-family: 'Consolas', monospace; font-size: 10px; "
+            "color: #528aa8; font-family: 'Consolas', monospace; font-size: 9px; "
             "font-weight: bold; letter-spacing: 0.08em; border: 0; background: transparent;"
         )
         head_row.addWidget(self._chat_state_dot)
@@ -841,9 +855,9 @@ class NativeJarvisHud(QWidget):
         head_row.addStretch(1)
 
         btn_qss = (
-            "QPushButton { background: transparent; color: #79c4f2; border: 0; "
-            "border-radius: 6px; padding: 2px 8px; font-family: 'Consolas'; font-size: 10px; font-weight: bold; } "
-            "QPushButton:hover { color: #ffffff; background: #0d253d; }"
+            "QPushButton { background: transparent; color: #528aa8; border: 0; "
+            "border-radius: 2px; padding: 1px 6px; font-family: 'Consolas'; font-size: 9.5px; font-weight: bold; } "
+            "QPushButton:hover { color: #e2f8ff; background: #081826; }"
         )
         self._chat_size_btn = QPushButton("↕ Normale")
         self._chat_size_btn.setToolTip("Cambia altezza chat (Compatta / Normale / Espansa)")
@@ -862,10 +876,10 @@ class NativeJarvisHud(QWidget):
         self._chat_view.setOpenExternalLinks(False)
         self._chat_view.setStyleSheet(
             "QTextBrowser { background: #000000; border: 0; color: #d8f2ff; "
-            "font-family: 'Segoe UI', sans-serif; font-size: 12.5px; } "
-            "QScrollBar:vertical { background: transparent; width: 6px; margin: 2px 0; } "
-            "QScrollBar::handle:vertical { background: #2b6b96; border-radius: 3px; min-height: 20px; } "
-            "QScrollBar::handle:vertical:hover { background: #00d4ff; } "
+            "font-family: 'Segoe UI', sans-serif; font-size: 12px; } "
+            "QScrollBar:vertical { background: transparent; width: 4px; margin: 2px 0; } "
+            "QScrollBar::handle:vertical { background: #1d4e78; border-radius: 2px; min-height: 16px; } "
+            "QScrollBar::handle:vertical:hover { background: #00e5ff; } "
             "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
         )
         self._chat_view.viewport().setStyleSheet("background: #000000;")
@@ -876,29 +890,33 @@ class NativeJarvisHud(QWidget):
         self._chat_mic_btn = QPushButton("🎙")
         self._chat_mic_btn.setToolTip("Dettatura offline")
         self._chat_mic_btn.setStyleSheet(
-            "QPushButton { background: #000000; color: #79c4f2; border: 0; "
-            "border-radius: 14px; padding: 5px 10px; font-size: 12px; } "
-            "QPushButton:hover { color: #ffffff; background: #0c2438; }"
+            "QPushButton { background: #000000; color: #79c4f2; "
+            "border: 1px solid rgba(0, 212, 255, 65); border-radius: 2px; "
+            "padding: 5px 10px; font-size: 12px; } "
+            "QPushButton:hover { border-color: #00e5ff; color: #ffffff; background: #071826; }"
         )
         self._chat_mic_btn.clicked.connect(lambda: self._dispatch_system_action("dictation"))
         in_row.addWidget(self._chat_mic_btn)
 
         self._chat_input = QLineEdit()
-        self._chat_input.setPlaceholderText("Scrivi a JARVIS…")
+        self._chat_input.setPlaceholderText("Scrivi a JARVIS o impartisci un comando vocale…")
         self._chat_input.setStyleSheet(
-            "QLineEdit { background: #000000; color: #e2f6ff; border: 0; border-bottom: 1px solid #2b6b96; "
-            "border-radius: 10px; padding: 6px 12px; font-family: 'Segoe UI', sans-serif; font-size: 12.5px; } "
-            "QLineEdit:focus { border-bottom: 1px solid #00d4ff; background: #050a10; }"
+            "QLineEdit { background: #000000; color: #e2f6ff; "
+            "border: 1px solid rgba(0, 212, 255, 70); border-radius: 2px; "
+            "padding: 6px 12px; font-family: 'Segoe UI', sans-serif; font-size: 12px; } "
+            "QLineEdit:focus { border: 1px solid #00e5ff; background: #040c14; }"
         )
         self._chat_input.returnPressed.connect(self._submit_chat)
         in_row.addWidget(self._chat_input, stretch=1)
 
-        self._chat_send = QPushButton("▶")
+        self._chat_send = QPushButton("SEND")
         self._chat_send.setToolTip("Invia messaggio")
         self._chat_send.setStyleSheet(
-            "QPushButton { background: #000000; color: #00d4ff; border: 0; "
-            "border-radius: 14px; padding: 6px 14px; font-weight: bold; font-size: 12px; } "
-            "QPushButton:hover { background: #00d4ff; color: #000000; }"
+            "QPushButton { background: #000000; color: #00e5ff; "
+            "border: 1px solid rgba(0, 212, 255, 95); border-radius: 2px; "
+            "padding: 6px 16px; font-family: 'Consolas', monospace; font-weight: bold; "
+            "font-size: 11px; letter-spacing: 0.08em; } "
+            "QPushButton:hover { background: #00e5ff; color: #000000; }"
         )
         self._chat_send.clicked.connect(self._submit_chat)
         in_row.addWidget(self._chat_send)
@@ -929,7 +947,7 @@ class NativeJarvisHud(QWidget):
         return panel
 
     def _apply_chat_size_mode(self) -> None:
-        heights = {"compact": 115, "normal": 185, "expanded": 320}
+        heights = {"compact": 76, "normal": 124, "expanded": 260}
         labels = {"compact": "↕ Compatta", "normal": "↕ Normale", "expanded": "↕ Espansa"}
         mode = self._chat_size_mode if self._chat_size_mode in heights else "normal"
         self._chat_size_mode = mode
@@ -1494,9 +1512,10 @@ class NativeJarvisHud(QWidget):
             self._chat_mic_btn.setText("🎙")
             self._chat_mic_btn.setToolTip("Dettatura offline")
             self._chat_mic_btn.setStyleSheet(
-                "QPushButton { background: #071422; color: #79c4f2; border: 1px solid #2b6b96; "
-                "border-radius: 14px; padding: 5px 10px; font-size: 12px; } "
-                "QPushButton:hover { border-color: #34d399; color: #ffffff; background: #0c2438; }"
+                "QPushButton { background: #000000; color: #79c4f2; "
+                "border: 1px solid rgba(0, 212, 255, 65); border-radius: 2px; "
+                "padding: 5px 10px; font-size: 12px; } "
+                "QPushButton:hover { border-color: #00e5ff; color: #ffffff; background: #071826; }"
             )
 
     def set_state(self, state: str) -> None:
@@ -1522,7 +1541,7 @@ class NativeJarvisHud(QWidget):
         self._chat_state_label.setText(f"JARVIS · {text}")
         self._chat_panel.setStyleSheet(
             "QFrame#ChatPanelFrame { background: #000000; border: 0; } "
-            f"QFrame#ChatPanelFrame QLineEdit {{ border-bottom: 1px solid {border}; }}"
+            f"QFrame#ChatPanelFrame QLineEdit {{ border: 1px solid {border}; }}"
         )
         if hasattr(self, "voice_wave"):
             self.voice_wave.set_speaking("SPEAK" in text or "LISTEN" in text)
@@ -1585,10 +1604,16 @@ class NativeJarvisHud(QWidget):
                     for key, g in self._gauges.items()
                 }
                 self.html_center.set_full_stats(full_metrics)
+        integrity = compute_system_integrity(s.get("cpu"), s.get("ram"))
+        cpu_i = int(round(s["cpu"])) if isinstance(s.get("cpu"), (int, float)) else 0
+        ram_i = int(round(s["ram"])) if isinstance(s.get("ram"), (int, float)) else 0
+        net_i = int(round(min(100.0, net / 1_048_576 * 10))) if isinstance(net, (int, float)) else 0
+        if hasattr(self, "mini_rings"):
+            self.mini_rings.set_values(cpu_i, ram_i, net_i, integrity)
+        if hasattr(self, "system_bars"):
+            self.system_bars.set_values(max(10, 100 - cpu_i // 2), max(10, 100 - ram_i // 2), integrity)
         if hasattr(self, "integrity_bar"):
-            self.integrity_bar.set_value(
-                compute_system_integrity(s.get("cpu"), s.get("ram"))
-            )
+            self.integrity_bar.set_value(integrity)
         if hasattr(self, "wifi_radar") and isinstance(net, (int, float)):
             self.wifi_radar.set_net_rate(_format_rate(net))
 
@@ -1674,6 +1699,8 @@ class NativeJarvisHud(QWidget):
         self._scenario_timer.stop()
         self._audio_flush_timer.stop()
         self._stats_timer.stop()
+        if hasattr(self, "clock_widget"):
+            self.clock_widget.stop_timers()
         if hasattr(self, "wifi_radar"):
             self.wifi_radar.stop_timers()
         if hasattr(self, "weather_widget"):
