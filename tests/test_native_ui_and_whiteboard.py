@@ -12,6 +12,7 @@ import pytest
 from core.study_maps import generate_study_map
 from ui_components.hud_host import use_html_hud, use_hybrid_html_center
 from ui_components.hybrid_center import build_hybrid_center_html, parse_hybrid_console_message
+from ui_components.native_hud import _format_chat_html_text
 from ui_components.native_hud_data import (
     DATA_SECTIONS,
     DEPENDENCIES_MAP,
@@ -739,3 +740,57 @@ def test_jarvis_handle_native_hud_command_drives_rings_and_zoom(monkeypatch):
         "toggle_2d_safe",
         "ring_action",
     ]
+
+
+def test_chat_capsule_design_size_cycle_clear_mic_and_bubbles(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication
+
+    from ui_components.native_hud import NativeJarvisHud
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    assert app is not None
+
+    actions: list[str] = []
+    hud = NativeJarvisHud(use_html_center=False, on_system_action=actions.append)
+    try:
+        assert hud._chat_panel.maximumWidth() == 760
+        assert hud._chat_size_mode == "normal"
+        assert hud._chat_panel.maximumHeight() == 185
+
+        assert hud.cycle_chat_size() == "expanded"
+        assert hud._chat_panel.maximumHeight() == 320
+        assert hud.cycle_chat_size() == "compact"
+        assert hud._chat_panel.maximumHeight() == 115
+        assert hud.cycle_chat_size() == "normal"
+        assert hud._chat_panel.maximumHeight() == 185
+
+        hud._chat_mic_btn.click()
+        assert actions == ["dictation"]
+
+        # Discreet TaskRunner auto-shows during active tasks and hides when idle
+        assert hud._task_row_widget.isHidden() is True
+        hud.set_task_progress(45, "running")
+        assert hud._task_row_widget.isHidden() is False
+        hud.set_task_progress(0, "idle")
+        assert hud._task_row_widget.isHidden() is True
+
+        # Bubbles escape raw HTML and format inline code safely
+        hud.append_chat("user", "Esegui `ls` <script>bad</script>")
+        hud.append_chat("assistant", "Fatto `ok`")
+        hud.append_chat("system", "ERR: microfono assente")
+        plain = hud._chat_view.toPlainText()
+        raw_html = hud._chat_view.toHtml()
+        assert "[Tu] Esegui ls <script>bad</script>" in plain
+        assert "[JARVIS] Fatto ok" in plain
+        assert "[Sistema] ERR: microfono assente" in plain
+        assert "<script>bad</script>" not in raw_html
+        assert "Consolas" in raw_html and "#7af3ff" in raw_html
+        formatted_snippet = _format_chat_html_text("Esegui `ls` <script>bad</script>")
+        assert "<code" in formatted_snippet and "&lt;script&gt;" in formatted_snippet
+
+        hud.clear_chat()
+        assert hud._chat_view.toPlainText().strip() == ""
+    finally:
+        hud.stop_timers()
+        hud.close()

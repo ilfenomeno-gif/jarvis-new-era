@@ -7,6 +7,7 @@ import json
 import math
 import os
 import platform
+import re
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -30,6 +31,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSlider,
     QStackedWidget,
     QTabWidget,
@@ -51,6 +53,18 @@ from ui_components.native_hud_data import (
 )
 
 GAUGE_KEYS = ("CPU", "MEM", "NET", "GPU", "TMP", "UP", "PROC", "OS")
+
+
+def _format_chat_html_text(text: str) -> str:
+    """Escape HTML safely and render inline ``code`` spans cleanly."""
+    escaped = html.escape(str(text))
+    formatted = re.sub(
+        r"`([^`]+)`",
+        r"<code style='font-family:Consolas,monospace;background:#0a1c2e;"
+        r"color:#7af3ff;padding:1px 4px;'>\1</code>",
+        escaped,
+    )
+    return formatted.replace("\n", "<br>")
 
 
 def _default_2d_safe_image_path() -> Path:
@@ -558,9 +572,15 @@ class NativeJarvisHud(QWidget):
         center_col.addWidget(self._center_stack, stretch=4)
         self._detail_card = self._build_detail_card()
         center_col.addWidget(self._detail_card)
+        self._chat_size_mode = "normal"
         self._chat_panel = self._build_bottom_chat_panel()
-        self._chat_panel.setMaximumHeight(175)
-        center_col.addWidget(self._chat_panel, stretch=1)
+        self._apply_chat_size_mode()
+        chat_wrap = QHBoxLayout()
+        chat_wrap.setContentsMargins(0, 0, 0, 0)
+        chat_wrap.addStretch(1)
+        chat_wrap.addWidget(self._chat_panel, stretch=6)
+        chat_wrap.addStretch(1)
+        center_col.addLayout(chat_wrap)
         mid.addLayout(center_col, stretch=1)
 
         self._right_panel = self._build_right_panel()
@@ -756,41 +776,139 @@ class NativeJarvisHud(QWidget):
         panel = QFrame()
         panel.setObjectName("ChatPanelFrame")
         panel.setProperty("class", "HudCard")
-        panel.setMaximumHeight(195)
+        panel.setMinimumWidth(420)
+        panel.setMaximumWidth(760)
+        panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        panel.setStyleSheet(
+            "QFrame#ChatPanelFrame { background: #040a12; border: 1px solid #2b6b96; border-radius: 12px; }"
+        )
         lay = QVBoxLayout(panel)
-        lay.setContentsMargins(10, 6, 10, 6)
-        lay.setSpacing(4)
+        lay.setContentsMargins(12, 7, 12, 8)
+        lay.setSpacing(5)
+
+        # Micro-header: live status indicator + height cycle + clear
+        head_row = QHBoxLayout()
+        head_row.setContentsMargins(0, 0, 0, 0)
+        head_row.setSpacing(6)
+        self._chat_state_dot = QLabel("●")
+        self._chat_state_dot.setStyleSheet("color: #00d4ff; font-size: 11px; border: 0; background: transparent;")
+        self._chat_state_label = QLabel("JARVIS · IDLE")
+        self._chat_state_label.setStyleSheet(
+            "color: #79c4f2; font-family: 'Consolas', monospace; font-size: 10px; "
+            "font-weight: bold; letter-spacing: 0.08em; border: 0; background: transparent;"
+        )
+        head_row.addWidget(self._chat_state_dot)
+        head_row.addWidget(self._chat_state_label)
+        head_row.addStretch(1)
+
+        btn_qss = (
+            "QPushButton { background: #071320; color: #79c4f2; border: 1px solid #1d4e78; "
+            "border-radius: 6px; padding: 2px 8px; font-family: 'Consolas'; font-size: 10px; font-weight: bold; } "
+            "QPushButton:hover { border-color: #00d4ff; color: #ffffff; background: #0d253d; }"
+        )
+        self._chat_size_btn = QPushButton("↕ Normale")
+        self._chat_size_btn.setToolTip("Cambia altezza chat (Compatta / Normale / Espansa)")
+        self._chat_size_btn.setStyleSheet(btn_qss)
+        self._chat_size_btn.clicked.connect(self.cycle_chat_size)
+        head_row.addWidget(self._chat_size_btn)
+
+        self._chat_clear_btn = QPushButton("⌫")
+        self._chat_clear_btn.setToolTip("Pulisci cronologia chat")
+        self._chat_clear_btn.setStyleSheet(btn_qss)
+        self._chat_clear_btn.clicked.connect(self.clear_chat)
+        head_row.addWidget(self._chat_clear_btn)
+        lay.addLayout(head_row)
 
         self._chat_view = QTextBrowser()
         self._chat_view.setOpenExternalLinks(False)
+        self._chat_view.setStyleSheet(
+            "QTextBrowser { background: #02060c; border: 0; color: #d8f2ff; "
+            "font-family: 'Segoe UI', sans-serif; font-size: 12.5px; } "
+            "QScrollBar:vertical { background: transparent; width: 6px; margin: 2px 0; } "
+            "QScrollBar::handle:vertical { background: #2b6b96; border-radius: 3px; min-height: 20px; } "
+            "QScrollBar::handle:vertical:hover { background: #00d4ff; } "
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+        )
         lay.addWidget(self._chat_view, stretch=1)
 
         in_row = QHBoxLayout()
+        in_row.setSpacing(6)
+        self._chat_mic_btn = QPushButton("🎙")
+        self._chat_mic_btn.setToolTip("Dettatura offline")
+        self._chat_mic_btn.setStyleSheet(
+            "QPushButton { background: #071422; color: #79c4f2; border: 1px solid #2b6b96; "
+            "border-radius: 14px; padding: 5px 10px; font-size: 12px; } "
+            "QPushButton:hover { border-color: #34d399; color: #ffffff; background: #0c2438; }"
+        )
+        self._chat_mic_btn.clicked.connect(lambda: self._dispatch_system_action("dictation"))
+        in_row.addWidget(self._chat_mic_btn)
+
         self._chat_input = QLineEdit()
         self._chat_input.setPlaceholderText("Scrivi a JARVIS…")
+        self._chat_input.setStyleSheet(
+            "QLineEdit { background: #030a13; color: #e2f6ff; border: 1px solid #2b6b96; "
+            "border-radius: 14px; padding: 6px 12px; font-family: 'Segoe UI', sans-serif; font-size: 12.5px; } "
+            "QLineEdit:focus { border-color: #00d4ff; background: #061322; }"
+        )
         self._chat_input.returnPressed.connect(self._submit_chat)
         in_row.addWidget(self._chat_input, stretch=1)
-        self._chat_send = QPushButton("▶ INVIA")
+
+        self._chat_send = QPushButton("▶")
+        self._chat_send.setToolTip("Invia messaggio")
+        self._chat_send.setStyleSheet(
+            "QPushButton { background: #0a2a44; color: #00d4ff; border: 1px solid #00d4ff; "
+            "border-radius: 14px; padding: 6px 14px; font-weight: bold; font-size: 12px; } "
+            "QPushButton:hover { background: #00d4ff; color: #000000; }"
+        )
         self._chat_send.clicked.connect(self._submit_chat)
         in_row.addWidget(self._chat_send)
         lay.addLayout(in_row)
 
-        foot_row = QHBoxLayout()
+        self._task_row_widget = QWidget()
+        self._task_row_widget.setStyleSheet("background: transparent; border: 0;")
+        foot_row = QHBoxLayout(self._task_row_widget)
+        foot_row.setContentsMargins(2, 0, 2, 0)
+        foot_row.setSpacing(6)
         self._task_label = QLabel("TaskRunner: 0% - idle")
-        self._task_label.setStyleSheet("color: #6a96b5; font-size: 10px;")
+        self._task_label.setStyleSheet(
+            "color: #6a96b5; font-family: 'Consolas'; font-size: 10px; border: 0; background: transparent;"
+        )
         foot_row.addWidget(self._task_label)
         self._task_bar = QProgressBar()
         self._task_bar.setRange(0, 100)
         self._task_bar.setValue(0)
         self._task_bar.setTextVisible(False)
-        self._task_bar.setFixedHeight(5)
+        self._task_bar.setFixedHeight(3)
         self._task_bar.setStyleSheet(
-            "QProgressBar { background: #020810; border: 0; } "
-            "QProgressBar::chunk { background: #5ea8dc; }"
+            "QProgressBar { background: #05111d; border: 0; border-radius: 1px; } "
+            "QProgressBar::chunk { background: #00d4ff; border-radius: 1px; }"
         )
         foot_row.addWidget(self._task_bar, stretch=1)
-        lay.addLayout(foot_row)
+        self._task_row_widget.hide()
+        lay.addWidget(self._task_row_widget)
         return panel
+
+    def _apply_chat_size_mode(self) -> None:
+        heights = {"compact": 115, "normal": 185, "expanded": 320}
+        labels = {"compact": "↕ Compatta", "normal": "↕ Normale", "expanded": "↕ Espansa"}
+        mode = self._chat_size_mode if self._chat_size_mode in heights else "normal"
+        self._chat_size_mode = mode
+        h = heights[mode]
+        self._chat_panel.setMinimumHeight(h)
+        self._chat_panel.setMaximumHeight(h)
+        self._chat_size_btn.setText(labels[mode])
+
+    def cycle_chat_size(self) -> str:
+        """Cycle chat capsule height between compact, normal, and expanded."""
+        order = ("compact", "normal", "expanded")
+        idx = order.index(self._chat_size_mode) if self._chat_size_mode in order else 1
+        self._chat_size_mode = order[(idx + 1) % len(order)]
+        self._apply_chat_size_mode()
+        return self._chat_size_mode
+
+    def clear_chat(self) -> None:
+        """Clear visible messages inside the chat capsule."""
+        self._chat_view.clear()
 
     def _build_right_panel(self) -> QFrame:
         frame = QFrame()
@@ -1232,26 +1350,67 @@ class NativeJarvisHud(QWidget):
         clean = str(text or "").strip()
         if not clean:
             return
+        ts = time.strftime("%H:%M")
+        body = _format_chat_html_text(clean)
         if role == "user":
-            prefix, color = "Tu", "#ff6b00"
+            # User bubble right-aligned with Iron-Man gold accent
+            block = (
+                "<table width='100%' cellspacing='0' cellpadding='0' style='margin:3px 0;'>"
+                "<tr><td width='16%'></td>"
+                "<td align='right'>"
+                "<table cellspacing='0' cellpadding='7' "
+                "style='background:#171108;border-right:3px solid #f5b041;"
+                "border-top:1px solid #3a2a12;border-left:1px solid #3a2a12;border-bottom:1px solid #3a2a12;'>"
+                "<tr><td>"
+                "<span style='font-size:11px;color:#f5b041;font-family:Consolas,monospace;'>"
+                "<b>[Tu]</b></span> "
+                f"<span style='color:#fff3d6;font-family:Segoe UI,sans-serif;font-size:12.5px;'>{body}</span> "
+                f"<span style='font-size:10px;color:#9c7a44;font-family:Consolas,monospace;'>· {ts}</span>"
+                "</td></tr></table></td></tr></table>"
+            )
         elif role == "system":
-            prefix, color = "Sistema", "#fb7185"
+            is_err = "ERR" in clean.upper()
+            accent = "#ff3355" if is_err else "#ff8c2b"
+            bg = "#1b080d" if is_err else "#1a1008"
+            block = (
+                "<table width='100%' cellspacing='0' cellpadding='0' style='margin:3px 0;'>"
+                "<tr><td align='left'>"
+                "<table width='96%' cellspacing='0' cellpadding='6' "
+                f"style='background:{bg};border-left:3px solid {accent};"
+                f"border-top:1px solid {accent};border-right:1px solid #2b161b;border-bottom:1px solid #2b161b;'>"
+                "<tr><td>"
+                f"<span style='font-size:11px;color:{accent};font-family:Consolas,monospace;'>"
+                "<b>[Sistema]</b></span> "
+                f"<span style='color:#ffdce3;font-family:Segoe UI,sans-serif;font-size:12px;'>{body}</span> "
+                f"<span style='font-size:10px;color:{accent};font-family:Consolas,monospace;'>· {ts}</span>"
+                "</td></tr></table></td></tr></table>"
+            )
         else:
-            prefix, color = "JARVIS", "#00d4ff"
-        escaped = html.escape(clean).replace("\n", "<br>")
-        self._chat_view.append(
-            f"<div style='margin:4px 0;'>"
-            f"<b style='color:{color};'>[{prefix}]</b> "
-            f"<span style='color:#e2fbff;'>{escaped}</span>"
-            f"</div>"
-        )
+            # JARVIS bubble left-aligned with electric cyan accent
+            block = (
+                "<table width='100%' cellspacing='0' cellpadding='0' style='margin:3px 0;'>"
+                "<tr><td align='left'>"
+                "<table cellspacing='0' cellpadding='7' "
+                "style='background:#061829;border-left:3px solid #00d4ff;"
+                "border-top:1px solid #164466;border-right:1px solid #164466;border-bottom:1px solid #164466;'>"
+                "<tr><td>"
+                "<span style='font-size:11px;color:#00d4ff;font-family:Consolas,monospace;'>"
+                "<b>[JARVIS]</b></span> "
+                f"<span style='color:#d8f2ff;font-family:Segoe UI,sans-serif;font-size:12.5px;'>{body}</span> "
+                f"<span style='font-size:10px;color:#6a96b5;font-family:Consolas,monospace;'>· {ts}</span>"
+                "</td></tr></table></td><td width='14%'></td></tr></table>"
+            )
+        self._chat_view.append(block)
         self._chat_view.moveCursor(QTextCursor.MoveOperation.End)
         self._chat_view.ensureCursorVisible()
 
     def set_task_progress(self, progress: int | float, status: str) -> None:
         pct = max(0, min(100, int(round(progress))))
-        self._task_label.setText(f"TaskRunner: {pct}% - {status}")
+        status_text = str(status or "idle")
+        self._task_label.setText(f"TaskRunner: {pct}% - {status_text}")
         self._task_bar.setValue(pct)
+        active = pct > 0 or status_text.strip().casefold() not in {"", "idle"}
+        self._task_row_widget.setVisible(active)
 
     def _apply_audio_level(self, level: float) -> None:
         self._last_flushed_audio_level = level
@@ -1277,15 +1436,25 @@ class NativeJarvisHud(QWidget):
         text = str(state or "IDLE").upper()
         self._log_label.setText(f"Stato sistema: {text}")
         if "ERR" in text:
-            border = "#ff3355"
+            border, dot_color = "#ff3355", "#ff3355"
         elif "THINK" in text or "PROC" in text:
-            border = "#f5b041"
+            border, dot_color = "#f5b041", "#f5b041"
         elif "LISTEN" in text:
-            border = "#34d399"
+            border, dot_color = "#34d399", "#34d399"
+        elif "SPEAK" in text:
+            border, dot_color = "#00d4ff", "#7af3ff"
         else:
-            border = "#2b6b96"
+            border, dot_color = "#2b6b96", "#00d4ff"
+        self._chat_state_dot.setStyleSheet(
+            f"color: {dot_color}; font-size: 11px; border: 0; background: transparent;"
+        )
+        self._chat_state_label.setStyleSheet(
+            f"color: {dot_color}; font-family: 'Consolas', monospace; font-size: 10px; "
+            "font-weight: bold; letter-spacing: 0.08em; border: 0; background: transparent;"
+        )
+        self._chat_state_label.setText(f"JARVIS · {text}")
         self._chat_panel.setStyleSheet(
-            f"QFrame#ChatPanelFrame {{ background: #050b12; border: 1px solid {border}; border-radius: 6px; }}"
+            f"QFrame#ChatPanelFrame {{ background: #040a12; border: 1px solid {border}; border-radius: 12px; }}"
         )
         if self.html_center is not None:
             self.html_center.set_state(text)
