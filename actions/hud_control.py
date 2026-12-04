@@ -31,6 +31,7 @@ _ACTIONS = (
     "open_system", "pick", "tour", "run", "say", "set_task",
     "top_view", "reveal", "map_view",
     "open_ring", "close_ring", "zoom", "open_panel", "toggle_2d_safe", "ring_action",
+    "status",
 )
 
 
@@ -40,6 +41,14 @@ def hud_control(parameters: dict, player=None, **_ignored) -> str:
     if action not in _ACTIONS:
         return outcome.failed("hud_control", f"unknown action {action!r}",
                               available=", ".join(_ACTIONS))
+    if action == "status":
+        return outcome.done(
+            "hud_control",
+            action="status",
+            rings=", ".join(_RINGS),
+            panels=", ".join(_PANELS),
+            ring_actions=", ".join(_RING_ACTIONS),
+        )
     command = getattr(player, "hud_command", None) if player is not None else None
     if not callable(command):
         return outcome.failed("hud_control", "the HUD is not available")
@@ -155,6 +164,7 @@ TOOL = {
         "Controls JARVIS's own Robotic Rings HUD UI. Use this whenever the user asks JARVIS to "
         "open/close a ring, drill into ring sections/sub-sections, zoom in/out, switch side panels, "
         "toggle 2D Safe mode, or trigger any option from the outer robotic ring. "
+        "action=status lists the available rings, panels and ring actions (no UI change). "
         "New ring actions: "
         "action=open_ring with ring=" + "|".join(_RINGS) + " (and optional section index or label + sub_index) "
         "fans out that robotic ring on screen; "

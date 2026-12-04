@@ -237,6 +237,15 @@ class _LiveTurnCorrelator:
                 turn for turn in self._turns if turn[1] is not session
             )
 
+    def discard_task(self, task_id: str | None) -> None:
+        """Drop turns bound to a timed-out task so they cannot poison later tool calls."""
+        if task_id is None:
+            return
+        with self._lock:
+            self._turns = collections.deque(
+                turn for turn in self._turns if turn[2] != task_id
+            )
+
 # RMS below which 16-bit PCM is treated as room silence; above _LEVEL_FULL it
 # reads as a full-height waveform. Tuned so ordinary speech lands mid-range and
 # the bars still move for a quiet talker — language- and device-independent.
@@ -2405,6 +2414,8 @@ class JarvisLive:
             cancel_signal = self._active_queue_cancel_signal(task_id)
         if cancel_signal is not None:
             cancel_signal.cancel("command timeout")
+        if task_id is not None:
+            self._live_turn_tracker().discard_task(task_id)
         elapsed = timeout_seconds if elapsed_seconds is None else elapsed_seconds
         self._queue_log(
             f"Comando {command_name}:",

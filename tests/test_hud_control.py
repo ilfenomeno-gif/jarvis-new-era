@@ -119,3 +119,23 @@ def test_robotic_ring_actions_validation_and_dispatch():
     assert hc.hud_control({"action": "ring_action", "target": "whiteboard"}, player=p).startswith("status=done")
     assert p.commands[-1] == ("ring_action", {"target": "whiteboard"})
     assert hc.hud_control({"action": "ring_action", "target": "unknown"}, player=p).startswith("status=failed")
+
+
+def test_status_lists_ring_capabilities_without_ui():
+    line = hc.hud_control({"action": "status"}, player=None)
+    assert line.startswith("status=done")
+    assert "sistema" in line and "toggle_2d_safe" in line
+
+
+def test_turn_correlator_discards_timed_out_task():
+    import main
+
+    tracker = main._LiveTurnCorrelator()
+    session = object()
+    tracker.register(session, "expired")
+    tracker.register(session, "fresh")
+    assert tracker.current(session)[1] == "expired"
+    tracker.discard_task("expired")
+    assert tracker.current(session)[1] == "fresh"
+    tracker.discard_task(None)
+    assert tracker.current(session)[1] == "fresh"
