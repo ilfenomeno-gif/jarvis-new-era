@@ -503,6 +503,7 @@ class NativeJarvisHud(QWidget):
         self.html_center: HybridHtmlCenterView | None = None
 
         self.setObjectName("NativeJarvisHud")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(
             """
             QWidget#NativeJarvisHud { background: #000000; color: #c8ebff; }
@@ -556,6 +557,8 @@ class NativeJarvisHud(QWidget):
 
         # Left cockpit column: J.A.R.V.I.S badge + Wi-Fi Radar + Live System Log
         self._cockpit_left = QWidget()
+        self._cockpit_left.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._cockpit_left.setStyleSheet("background: #000000; border: 0;")
         self._cockpit_left.setFixedWidth(228)
         left_cockpit_lay = QVBoxLayout(self._cockpit_left)
         left_cockpit_lay.setContentsMargins(0, 0, 0, 0)
@@ -603,6 +606,8 @@ class NativeJarvisHud(QWidget):
 
         # Right cockpit column: Integrity charge bar + Weather + Sub-Agents + Voice Wave
         self._cockpit_right = QWidget()
+        self._cockpit_right.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._cockpit_right.setStyleSheet("background: #000000; border: 0;")
         self._cockpit_right.setFixedWidth(240)
         right_cockpit_lay = QVBoxLayout(self._cockpit_right)
         right_cockpit_lay.setContentsMargins(0, 0, 0, 0)
@@ -814,7 +819,7 @@ class NativeJarvisHud(QWidget):
         panel.setMaximumWidth(760)
         panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         panel.setStyleSheet(
-            "QFrame#ChatPanelFrame { background: transparent; border: 0; }"
+            "QFrame#ChatPanelFrame { background: #000000; border: 0; }"
         )
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(12, 7, 12, 8)
@@ -863,6 +868,7 @@ class NativeJarvisHud(QWidget):
             "QScrollBar::handle:vertical:hover { background: #00d4ff; } "
             "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
         )
+        self._chat_view.viewport().setStyleSheet("background: #000000;")
         lay.addWidget(self._chat_view, stretch=1)
 
         in_row = QHBoxLayout()
@@ -870,9 +876,9 @@ class NativeJarvisHud(QWidget):
         self._chat_mic_btn = QPushButton("🎙")
         self._chat_mic_btn.setToolTip("Dettatura offline")
         self._chat_mic_btn.setStyleSheet(
-            "QPushButton { background: #071422; color: #79c4f2; border: 1px solid #2b6b96; "
+            "QPushButton { background: #000000; color: #79c4f2; border: 0; "
             "border-radius: 14px; padding: 5px 10px; font-size: 12px; } "
-            "QPushButton:hover { border-color: #34d399; color: #ffffff; background: #0c2438; }"
+            "QPushButton:hover { color: #ffffff; background: #0c2438; }"
         )
         self._chat_mic_btn.clicked.connect(lambda: self._dispatch_system_action("dictation"))
         in_row.addWidget(self._chat_mic_btn)
@@ -880,9 +886,9 @@ class NativeJarvisHud(QWidget):
         self._chat_input = QLineEdit()
         self._chat_input.setPlaceholderText("Scrivi a JARVIS…")
         self._chat_input.setStyleSheet(
-            "QLineEdit { background: #060e18; color: #e2f6ff; border: 0; border-bottom: 1px solid #2b6b96; "
+            "QLineEdit { background: #000000; color: #e2f6ff; border: 0; border-bottom: 1px solid #2b6b96; "
             "border-radius: 10px; padding: 6px 12px; font-family: 'Segoe UI', sans-serif; font-size: 12.5px; } "
-            "QLineEdit:focus { border-bottom: 1px solid #00d4ff; background: #081524; }"
+            "QLineEdit:focus { border-bottom: 1px solid #00d4ff; background: #050a10; }"
         )
         self._chat_input.returnPressed.connect(self._submit_chat)
         in_row.addWidget(self._chat_input, stretch=1)
@@ -890,7 +896,7 @@ class NativeJarvisHud(QWidget):
         self._chat_send = QPushButton("▶")
         self._chat_send.setToolTip("Invia messaggio")
         self._chat_send.setStyleSheet(
-            "QPushButton { background: #0a2a44; color: #00d4ff; border: 1px solid #00d4ff; "
+            "QPushButton { background: #000000; color: #00d4ff; border: 0; "
             "border-radius: 14px; padding: 6px 14px; font-weight: bold; font-size: 12px; } "
             "QPushButton:hover { background: #00d4ff; color: #000000; }"
         )
@@ -1515,7 +1521,7 @@ class NativeJarvisHud(QWidget):
         )
         self._chat_state_label.setText(f"JARVIS · {text}")
         self._chat_panel.setStyleSheet(
-            "QFrame#ChatPanelFrame { background: transparent; border: 0; } "
+            "QFrame#ChatPanelFrame { background: #000000; border: 0; } "
             f"QFrame#ChatPanelFrame QLineEdit {{ border-bottom: 1px solid {border}; }}"
         )
         if hasattr(self, "voice_wave"):

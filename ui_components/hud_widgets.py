@@ -27,7 +27,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
-_CARD_QSS = "QFrame.CockpitCard { background: transparent; border: 0; }"
+_CARD_QSS = "QFrame.CockpitCard { background: #000000; border: 0; }"
 
 
 def parse_netsh_wlan_output(text: str) -> dict[str, Any]:
