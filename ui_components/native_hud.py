@@ -754,6 +754,7 @@ class NativeJarvisHud(QWidget):
 
     def _build_bottom_chat_panel(self) -> QFrame:
         panel = QFrame()
+        panel.setObjectName("ChatPanelFrame")
         panel.setProperty("class", "HudCard")
         panel.setMaximumHeight(195)
         lay = QVBoxLayout(panel)
@@ -1275,6 +1276,17 @@ class NativeJarvisHud(QWidget):
     def set_state(self, state: str) -> None:
         text = str(state or "IDLE").upper()
         self._log_label.setText(f"Stato sistema: {text}")
+        if "ERR" in text:
+            border = "#ff3355"
+        elif "THINK" in text or "PROC" in text:
+            border = "#f5b041"
+        elif "LISTEN" in text:
+            border = "#34d399"
+        else:
+            border = "#2b6b96"
+        self._chat_panel.setStyleSheet(
+            f"QFrame#ChatPanelFrame {{ background: #050b12; border: 1px solid {border}; border-radius: 6px; }}"
+        )
         if self.html_center is not None:
             self.html_center.set_state(text)
 

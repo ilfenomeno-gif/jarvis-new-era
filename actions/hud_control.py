@@ -20,7 +20,7 @@ _SCENARIOS = (
     "Apri Netflix", "Spegni il PC", "Task multi-fase", "Genera modello 3D",
     "Interroga GEV", "Usa una skill",
 )
-_RINGS = ("dati", "sistema", "plugins", "telemetry")
+_RINGS = ("dati", "sistema", "plugins", "azioni", "telemetry")
 _PANELS = ("dati", "sistema", "plugins", "chat", "close")
 _RING_ACTIONS = (
     "remote", "fullscreen", "desktop_shortcut", "autostart", "customize",
@@ -63,6 +63,8 @@ def hud_control(parameters: dict, player=None, **_ignored) -> str:
 
     if action == "open_ring":
         ring = str(params.get("ring", "")).strip().lower()
+        if ring == "quick":
+            ring = "azioni"
         if ring not in _RINGS:
             return outcome.failed("hud_control", f"unknown ring {ring!r}",
                                   available=", ".join(_RINGS))

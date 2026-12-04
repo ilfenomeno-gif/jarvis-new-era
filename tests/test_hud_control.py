@@ -98,6 +98,10 @@ def test_robotic_ring_actions_validation_and_dispatch():
         "open_ring",
         {"ring": "dati", "section": "moduli", "sub_index": 2},
     )
+    assert hc.hud_control({"action": "open_ring", "ring": "azioni"}, player=p).startswith("status=done")
+    assert p.commands[-1] == ("open_ring", {"ring": "azioni"})
+    assert hc.hud_control({"action": "open_ring", "ring": "quick"}, player=p).startswith("status=done")
+    assert p.commands[-1] == ("open_ring", {"ring": "azioni"})
     assert hc.hud_control({"action": "open_ring", "ring": "bad"}, player=p).startswith("status=failed")
 
     assert hc.hud_control({"action": "close_ring"}, player=p).startswith("status=done")

@@ -208,6 +208,14 @@ def test_hybrid_center_html_offline_and_valid_js(tmp_path):
         "DATI",
         "SISTEMA",
         "PLUGINS",
+        "AZIONI RAPIDE",
+        "INDIETRO",
+        "STATE_THEMES",
+        "#00d4ff",
+        "#f5b041",
+        "#ff3355",
+        "#34d399",
+        "cardHitBoxes",
         "CPU",
         "MEM",
         "NET",
@@ -676,6 +684,16 @@ def test_jarvis_handle_native_hud_command_drives_rings_and_zoom(monkeypatch):
     try:
         assert hud.handle_command("open_ring", ring="dati", section="moduli", sub_index=1) is True
         assert ("open_ring", ("dati", "moduli", 1)) in ring_calls
+
+        assert hud.handle_command("open_ring", ring="azioni") is True
+        assert ("open_ring", ("azioni", None, None)) in ring_calls
+
+        hud.set_state("thinking")
+        assert "#f5b041" in hud._chat_panel.styleSheet()
+        hud.set_state("error")
+        assert "#ff3355" in hud._chat_panel.styleSheet()
+        hud.set_state("listening")
+        assert "#34d399" in hud._chat_panel.styleSheet()
 
         assert hud.handle_command("zoom", level=1.5) is True
         assert ("set_zoom", (1.5, None, False)) in ring_calls
