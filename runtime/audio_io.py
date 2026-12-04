@@ -12,7 +12,24 @@ import traceback
 from contextlib import suppress
 from datetime import datetime
 
+import numpy as np
+
 from runtime import get_main_module as _main
+
+
+def _resample_int16(frame, src_rate: int, dst_rate: int):
+    """Linearly resample an int16 mono/column frame from ``src_rate`` to ``dst_rate``."""
+    arr = np.asarray(frame)
+    if src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate or arr.size == 0:
+        return arr
+    mono = arr[:, 0] if arr.ndim > 1 else arr.reshape(-1)
+    n = mono.shape[0]
+    dst_len = max(1, int(round(n * dst_rate / src_rate)))
+    x_old = np.linspace(0.0, 1.0, num=n, endpoint=False)
+    x_new = np.linspace(0.0, 1.0, num=dst_len, endpoint=False)
+    resampled = np.interp(x_new, x_old, mono.astype(np.float32))
+    out = np.clip(np.rint(resampled), -32768, 32767).astype(np.int16)
+    return out[:, None]
 
 
 def _init_listen_gates(live) -> tuple[bool, object | None, object | None]:
@@ -100,8 +117,11 @@ async def listen_audio(live):
             )
 
     voice_clock = [None]
+    active_rate = [main.SEND_SAMPLE_RATE]
 
     def callback(indata, frames, time_info, status):
+        if active_rate[0] != main.SEND_SAMPLE_RATE:
+            indata = _resample_int16(indata, active_rate[0], main.SEND_SAMPLE_RATE)
         now = time.monotonic()
         captured_at = main._process_voice_frame_time(time_info, status, voice_clock[0], now)
         with live._speaking_lock:
@@ -176,33 +196,81 @@ async def listen_audio(live):
     try:
         sd = main._lazy("sd")
 
-        def _open_mic(dev):
+        def _open_mic(dev, rate: int | None = None):
+            sr = int(rate or main.SEND_SAMPLE_RATE)
+            blk = (
+                main.CHUNK_SIZE
+                if sr == main.SEND_SAMPLE_RATE
+                else max(256, int(round(main.CHUNK_SIZE * sr / main.SEND_SAMPLE_RATE)))
+            )
+            active_rate[0] = sr
             return sd.InputStream(
-                samplerate=main.SEND_SAMPLE_RATE,
+                samplerate=sr,
                 channels=main.CHANNELS,
                 dtype="int16",
-                blocksize=main.CHUNK_SIZE,
+                blocksize=blk,
                 device=dev,
                 callback=callback,
             )
 
         mic_name = main.get_input_device()
         mic_dev = main.audio_devices.resolve(mic_name, "input")
-        if mic_dev is not None:
+        preferred_rate: int | None = None
+        if (
+            mic_dev is None
+            and not (mic_name or "").strip()
+            and hasattr(main.audio_devices, "find_preferred_microphone")
+        ):
+            fallback_mic = main.audio_devices.find_preferred_microphone(main.SEND_SAMPLE_RATE)
+            if fallback_mic is not None:
+                mic_dev, mic_name, preferred_rate = fallback_mic
+                main._live_log(
+                    f"[JARVIS] 🎤 System default is Stereo Mix/loopback — using "
+                    f"'{mic_name}' ({preferred_rate} Hz)"
+                )
+                live.ui.write_log(
+                    f"SYS: Microfono attivo impostato su '{mic_name}' ({preferred_rate} Hz)."
+                )
+            elif hasattr(main.audio_devices, "default_input_is_loopback"):
+                loopback_name = main.audio_devices.default_input_is_loopback()
+                if loopback_name:
+                    warn_msg = (
+                        f"Nessun microfono fisico attivo rilevato (Windows usa '{loopback_name}'). "
+                        "Collega o abilita il microfono (es. USB) nelle impostazioni audio di Windows."
+                    )
+                    main._live_log(f"[JARVIS] ⚠️  {warn_msg}", logging.WARNING)
+                    live.ui.write_log(f"WARN: {warn_msg}")
+        elif mic_dev is not None:
             main._live_log(f"[JARVIS] 🎤 Input device: {mic_name}")
+
         try:
-            mic_stream = _open_mic(mic_dev)
+            mic_stream = _open_mic(mic_dev, preferred_rate)
         except Exception as err:
             if mic_dev is None:
                 raise
-            main._live_log(
-                f"[JARVIS] ⚠️  Mic '{mic_name}' failed: {err} — using default",
-                logging.WARNING,
-            )
-            live.ui.write_log(
-                f"SYS: Microphone '{mic_name}' unavailable — using system default."
-            )
-            mic_stream = _open_mic(None)
+            opened = None
+            if preferred_rate is None:
+                try:
+                    dev_info = sd.query_devices(mic_dev)
+                    native_sr = int(round(dev_info.get("default_samplerate") or 0))
+                    if native_sr > 0 and native_sr != main.SEND_SAMPLE_RATE:
+                        opened = _open_mic(mic_dev, native_sr)
+                        main._live_log(
+                            f"[JARVIS] 🎤 Input device '{mic_name}' opened at {native_sr} Hz"
+                        )
+                except Exception:
+                    opened = None
+            if opened is not None:
+                mic_stream = opened
+            else:
+                main._live_log(
+                    f"[JARVIS] ⚠️  Mic '{mic_name}' failed: {err} — using default",
+                    logging.WARNING,
+                )
+                live.ui.write_log(
+                    f"SYS: Microphone '{mic_name}' unavailable — using system default."
+                )
+                mic_stream = _open_mic(None)
 
         with mic_stream:
             main._live_log("[JARVIS] 🎤 Mic stream open")

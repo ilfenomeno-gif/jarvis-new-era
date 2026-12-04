@@ -277,7 +277,10 @@ def _usable(idx: int, kind: str) -> bool:
 # case-insensitively as substrings against the device name.
 _PSEUDO_DEVICES = (
     "sound mapper",        # Windows MME
+    "mapper audio",        # Windows MME (Italian)
     "primary sound",       # Windows DirectSound ("Primary Sound Capture Driver")
+    "driver primario di acquisizione",  # Windows DirectSound Input (Italian)
+    "driver audio principale",          # Windows DirectSound Output (Italian)
     "sysdefault",          # ALSA
     "default",             # ALSA / PulseAudio alias
     "dmix", "dsnoop",      # ALSA software mixing plugins
@@ -286,9 +289,116 @@ _PSEUDO_DEVICES = (
 )
 
 
+_LOOPBACK_INPUT_TOKENS = (
+    "missaggio stereo",
+    "stereo mix",
+    "what u hear",
+    "loopback",
+    "wave out mix",
+)
+
+_MICROPHONE_PRIORITY_TOKENS = (
+    "microfon",
+    "microphone",
+    "mic",
+    "headset",
+    "cuffie",
+    "webcam",
+    "array",
+)
+
+
 def _is_pseudo(name: str) -> bool:
     low = name.lower()
     return any(tok in low for tok in _PSEUDO_DEVICES)
+
+
+def is_loopback_input_name(name: str) -> bool:
+    """Return True when an input endpoint is a loopback/Stereo Mix virtual device."""
+    low = (name or "").strip().casefold()
+    return bool(low) and any(tok in low for tok in _LOOPBACK_INPUT_TOKENS)
+
+
+def default_input_is_loopback() -> str | None:
+    """Return the default OS input device name when it is a loopback/Stereo Mix device."""
+    try:
+        import sounddevice as sd
+
+        devices = list(sd.query_devices())
+        default_in = None
+        default_pair = getattr(sd.default, "device", None)
+        if default_pair is not None:
+            try:
+                default_in = int(default_pair[0])
+            except (TypeError, ValueError, IndexError):
+                default_in = None
+        if not isinstance(default_in, int) or default_in < 0 or default_in >= len(devices):
+            return None
+        default_name = (devices[default_in].get("name") or "").strip()
+        return default_name if is_loopback_input_name(default_name) else None
+    except Exception:
+        return None
+
+
+def find_preferred_microphone(sample_rate: int = 16000) -> tuple[int, str, int] | None:
+    """Bypass Stereo Mix/loopback system defaults and pick a real working microphone.
+
+    Returns ``(device_index, device_name, working_sample_rate)`` ONLY when the OS
+    default input is a loopback/Stereo Mix device; otherwise returns ``None`` so
+    standard OS default behavior stays unchanged. On Windows, WDM-KS phantom
+    endpoints (unplugged jacks that deliver zero callback frames in mono) are skipped.
+    """
+    try:
+        import platform
+
+        import sounddevice as sd
+
+        if default_input_is_loopback() is None:
+            return None
+
+        devices = list(sd.query_devices())
+        try:
+            apis = [str(a.get("name", "")).lower() for a in sd.query_hostapis()]
+        except Exception:
+            apis = []
+        is_windows = platform.system() == "Windows"
+
+        candidates: list[tuple[int, int, str, dict]] = []
+        for idx, dev in enumerate(devices):
+            if dev.get("max_input_channels", 0) <= 0:
+                continue
+            if is_windows:
+                ha_idx = dev.get("hostapi", -1)
+                api_name = apis[ha_idx] if isinstance(ha_idx, int) and 0 <= ha_idx < len(apis) else ""
+                if "wdm-ks" in api_name:
+                    continue
+            name = (dev.get("name") or "").strip()
+            if not name or _is_pseudo(name) or is_loopback_input_name(name):
+                continue
+            low = name.casefold()
+            priority = 0 if any(tok in low for tok in _MICROPHONE_PRIORITY_TOKENS) else 1
+            candidates.append((priority, idx, name, dev))
+
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        for _prio, idx, name, dev in candidates:
+            default_sr = int(round(dev.get("default_samplerate") or 44100))
+            rates = [sample_rate] if default_sr == sample_rate else [sample_rate, default_sr]
+            for sr in rates:
+                if sr <= 0:
+                    continue
+                try:
+                    sd.check_input_settings(
+                        device=idx,
+                        samplerate=sr,
+                        channels=1,
+                        dtype="int16",
+                    )
+                    return idx, name, sr
+                except Exception:
+                    continue
+        return None
+    except Exception:
+        return None
 
 
 def output_extra_settings(device):
