@@ -188,6 +188,7 @@ def build_hybrid_center_html(
     selectedId: "core",
     viewId: null,
     openArc: null,        // null | "dati" | "sistema" | "plugins" | "azioni" | "telemetry"
+    openSide: "right",    // "left" | "right" side of the clicked sector
     activeSecIdx: null,   // Level 2 section index inside openArc
     activeSubIdx: null,   // Selected Level 2 sub-item
     detailText: "",
@@ -426,7 +427,7 @@ def build_hybrid_center_html(
     return [];
   }}
 
-  function drawIronManCallouts(anchorScreenX, anchorScreenY, theme) {{
+  function drawIronManCallouts(anchorScreenX, anchorScreenY, side, theme) {{
     const sections = buildArcSections(st.openArc);
     if (!sections.length) return;
 
@@ -468,28 +469,33 @@ def build_hybrid_center_html(
       }});
     }}
 
-    // Arrange callouts neatly on the right side in 1 or 2 crisp horizontal columns
+    // Arrange callouts on the side of the clicked sector (left or right), vertically anchored near it
+    const isLeft = side === "left";
     const useTwoCols = cards.length > 9 && w >= 720;
     const cols = useTwoCols ? 2 : 1;
     const rowsPerCol = Math.ceil(cards.length / cols);
-    const panelRight = w - 20;
-    const availWidth = Math.max(210, w * (useTwoCols ? 0.48 : 0.38));
+    const availWidth = Math.max(210, w * (useTwoCols ? 0.46 : 0.36));
     const colGap = 12;
     const cardW = useTwoCols
-      ? Math.max(150, Math.min(245, (availWidth - colGap) / 2))
-      : Math.max(200, Math.min(340, availWidth));
+      ? Math.max(150, Math.min(240, (availWidth - colGap) / 2))
+      : Math.max(200, Math.min(330, availWidth));
     const totalW = cols * cardW + (cols - 1) * colGap;
-    const panelX = Math.max(Math.min(anchorScreenX + 34, panelRight - totalW), w * 0.46);
+    const panelX = isLeft
+      ? Math.max(18, Math.min(anchorScreenX - totalW - 30, w * 0.54 - totalW))
+      : Math.min(w - totalW - 18, Math.max(anchorScreenX + 30, w * 0.46));
 
     const cardH = Math.min(32, Math.max(22, Math.floor((h - 110) / Math.max(1, rowsPerCol)) - 6));
     const rowGap = 6;
     const totalH = rowsPerCol * cardH + Math.max(0, rowsPerCol - 1) * rowGap;
-    const startY = Math.max(46, Math.min(h - totalH - 44, (h - totalH) * 0.5));
+    const startY = Math.max(46, Math.min(h - totalH - 44, anchorScreenY - totalH * 0.5));
 
-    // Bent 45° + horizontal Iron-Man leader line from sector anchor to callout rail
-    const railX = panelX - 14;
+    // Bent 45° + horizontal Iron-Man leader line from sector anchor to callout spine
+    const railX = isLeft ? panelX + totalW + 14 : panelX - 14;
     const midY = startY + totalH * 0.5;
-    const elbowX = Math.max(anchorScreenX + 14, railX - Math.min(34, Math.abs(midY - anchorScreenY) * 0.55));
+    const bend = Math.min(34, Math.abs(midY - anchorScreenY) * 0.55);
+    const elbowX = isLeft
+      ? Math.min(anchorScreenX - 14, railX + bend)
+      : Math.max(anchorScreenX + 14, railX - bend);
 
     ctx.save();
     ctx.strokeStyle = theme.joint;
@@ -505,7 +511,7 @@ def build_hybrid_center_html(
     ctx.lineTo(railX, midY);
     ctx.stroke();
 
-    // Vertical spine along the left edge of the callout stack
+    // Vertical spine facing the ring
     ctx.strokeStyle = "rgba(0, 212, 255, 0.55)";
     ctx.lineWidth = 1.4;
     ctx.beginPath();
@@ -522,13 +528,14 @@ def build_hybrid_center_html(
       const hovered = st.mx >= cx && st.mx <= cx + cardW && st.my >= cy && st.my <= cy + cardH;
       if (hovered) st.hoverTarget = {{ kind: "card", label: c.label }};
 
-      // Connector tick from spine for column 0
-      if (col === 0) {{
+      // Connector tick from spine into the nearest card column edge
+      if ((isLeft && col === cols - 1) || (!isLeft && col === 0)) {{
+        const tickX = isLeft ? cx + cardW : cx;
         ctx.strokeStyle = hovered ? theme.joint : "rgba(58, 134, 183, 0.7)";
         ctx.lineWidth = 1.2;
         ctx.beginPath();
         ctx.moveTo(railX, cy + cardH * 0.5);
-        ctx.lineTo(cx, cy + cardH * 0.5);
+        ctx.lineTo(tickX, cy + cardH * 0.5);
         ctx.stroke();
       }}
 
@@ -631,7 +638,8 @@ def build_hybrid_center_html(
     st.zoom += (st.targetZoom - st.zoom) * 0.18;
     const targetFit = st.openArc ? 0.88 : 1.0;
     st.autoFit += (targetFit - st.autoFit) * 0.16;
-    const targetShiftX = st.openArc ? -Math.min(w * 0.18, 175) : 0;
+    const shiftMag = Math.min(w * 0.17, 165);
+    const targetShiftX = st.openArc ? (st.openSide === "left" ? shiftMag : -shiftMag) : 0;
     st.shiftX += (targetShiftX - st.shiftX) * 0.16;
 
     const effScale = st.zoom * st.autoFit;
@@ -708,9 +716,15 @@ def build_hybrid_center_html(
         }}
       }}
       if (isAct) {{
+        let anchorAng = mid;
+        if (sec.id === "dati") {{
+          anchorAng = mid + (st.openSide === "left" ? -0.22 : 0.22);
+        }} else if (sec.id === "plugins") {{
+          anchorAng = mid + (st.openSide === "left" ? 0.22 : -0.22);
+        }}
         openAnchorWorld = {{
-          x: Math.cos(mid) * (rOutOut + 6),
-          y: Math.sin(mid) * (rOutOut + 6),
+          x: Math.cos(anchorAng) * (rOutOut + 6),
+          y: Math.sin(anchorAng) * (rOutOut + 6),
         }};
       }}
 
@@ -879,7 +893,7 @@ def build_hybrid_center_html(
     if (st.openArc) {{
       const ax = originX + openAnchorWorld.x * effScale;
       const ay = originY + openAnchorWorld.y * effScale;
-      drawIronManCallouts(ax, ay, theme);
+      drawIronManCallouts(ax, ay, st.openSide, theme);
     }} else if (previewSector) {{
       const px = originX + previewSector.wx * effScale;
       const py = originY + previewSector.wy * effScale;
@@ -1008,6 +1022,13 @@ def build_hybrid_center_html(
             st.detailText = "";
           }} else {{
             st.openArc = reg.id;
+            if (reg.id === "azioni") {{
+              st.openSide = "left";
+            }} else if (reg.id === "sistema") {{
+              st.openSide = "right";
+            }} else {{
+              st.openSide = wx < 0 ? "left" : "right";
+            }}
             st.activeSecIdx = null;
             st.activeSubIdx = null;
             st.detailText = reg.id.toUpperCase() + " · Seleziona un elemento";
@@ -1016,6 +1037,7 @@ def build_hybrid_center_html(
         }}
         if (reg.kind === "telemetry") {{
           st.openArc = "telemetry";
+          st.openSide = wx < 0 ? "left" : "right";
           st.activeSecIdx = reg.index;
           st.activeSubIdx = null;
           const info = st.metrics[reg.id] || {{ text: "N/D" }};
@@ -1126,6 +1148,7 @@ def build_hybrid_center_html(
         return;
       }}
       st.openArc = key;
+      st.openSide = key === "azioni" ? "left" : "right";
       st.activeSecIdx = null;
       st.activeSubIdx = null;
       const secs = buildArcSections(key);
