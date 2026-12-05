@@ -99,3 +99,95 @@ def test_hud_html_study_board_wiring_and_js_syntax():
         assert proc.returncode == 0, proc.stderr
     finally:
         Path(temp_name).unlink(missing_ok=True)
+
+
+def test_study_whiteboard_list_types_exempt_from_hud_approval_and_tool_prompt(monkeypatch, tmp_path):
+    from actions.study_whiteboard import TOOL
+    from core import confirm
+    from core.action_loader import ActionRecord, ActionRegistry
+    from core.audit_log import AuditLog
+
+    assert "concept_map" in TOOL["description"]
+    assert "action='generate'" in TOOL["description"]
+
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "1")
+    monkeypatch.setattr(confirm, "_pending", None)
+    monkeypatch.setattr(confirm, "_show_cb", None)
+    monkeypatch.setattr(confirm, "_hide_cb", None)
+    monkeypatch.setattr(confirm, "_log_cb", None)
+    monkeypatch.setattr(confirm, "_result_cb", None)
+    monkeypatch.setattr(confirm, "_keyed_bind", False)
+    shown = []
+    confirm.bind(lambda *args: shown.append(args), lambda *_: None, keyed=True)
+
+    registry = ActionRegistry(
+        {
+            "study_whiteboard": ActionRecord(
+                name="study_whiteboard",
+                handler=study_whiteboard,
+                valid=True,
+                risk_class="write",
+            ),
+        },
+        lambda _m: None,
+        audit_log=AuditLog(tmp_path / "audit.jsonl"),
+        context_provider=lambda: "active-window-a",
+    )
+
+    list_res = json.loads(registry.run("study_whiteboard", {"action": "list_types"}))
+    assert list_res["ok"] is True
+    assert "concept_map" in list_res["map_types"]
+    assert shown == []
+
+    gen_res = registry.run(
+        "study_whiteboard",
+        {"action": "generate", "map_type": "concept_map", "title": "Test"},
+    )
+    assert "[CONFIRMATION_PENDING]" in gen_res
+    assert len(shown) == 1
+    confirm.resolve(False, key=shown[-1][0])
+
+
+def test_terminal_assistant_read_actions_skip_hud_approval(monkeypatch, tmp_path):
+    from actions.terminal_assistant import terminal_assistant
+    from core import confirm
+    from core.action_loader import ActionRecord, ActionRegistry
+    from core.audit_log import AuditLog
+
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "1")
+    for attr in ("_pending", "_show_cb", "_hide_cb", "_log_cb", "_result_cb"):
+        monkeypatch.setattr(confirm, attr, None)
+    monkeypatch.setattr(confirm, "_keyed_bind", False)
+    shown = []
+    confirm.bind(lambda *args: shown.append(args), lambda *_: None, keyed=True)
+    registry = ActionRegistry(
+        {"terminal_assistant": ActionRecord(
+            name="terminal_assistant", handler=terminal_assistant, valid=True, risk_class="write")},
+        lambda _m: None,
+        audit_log=AuditLog(tmp_path / "audit.jsonl"),
+        context_provider=lambda: "active-window-a",
+    )
+
+    info = json.loads(registry.run("terminal_assistant", {"action": "system_info"}))
+    assert info["ok"] is True and shown == []
+
+    res = registry.run("terminal_assistant", {"action": "quick_command", "command": "echo hi"})
+    assert "[CONFIRMATION_PENDING]" in res
+    confirm.resolve(False, key=shown[-1][0])
+
+
+def test_create_python_resolves_desktop_alias_and_explains_empty_code(tmp_path, monkeypatch):
+    import json
+    from actions import terminal_assistant as ta
+    from core import terminal_helper as th
+
+    monkeypatch.setattr(th, "_known_folder", lambda d: tmp_path if d == "Desktop" else None)
+    monkeypatch.setattr(th, "resolve_safe_path", lambda p: p)
+    ok = json.loads(ta.terminal_assistant({"action": "create_python", "directory": "Desktop",
+                                           "filename": "numeri", "code": "for i in range(1, 101): print(i)",
+                                           "run_after": True}))
+    assert ok["ok"] and ok["path"] == str(tmp_path / "jarvis.py" / "numeri.py")
+    assert ok["execution"]["stdout"].split()[-1] == "100"
+    assert "Premi INVIO per chiudere" in (tmp_path / "jarvis.py" / "numeri.py").read_text(encoding="utf-8")
+    err = json.loads(ta.terminal_assistant({"action": "create_python", "directory": "Desktop"}))
+    assert not err["ok"] and "write the complete Python source" in err["error"]

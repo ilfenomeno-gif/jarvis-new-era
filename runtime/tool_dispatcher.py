@@ -526,6 +526,29 @@ def _apply_pre_execution_gates(live, fc, name: str, args: dict, user_confirmed: 
     if name == "shutdown_jarvis":
         return _gate_requires_confirmation(live, fc, name, args, user_confirmed)
     if live._action_requires_confirmation(name, args):
+        from core import confirm as confirm_gate
+
+        registry = getattr(live, "_action_registry", None)
+        has_action = getattr(registry, "has", None)
+        if (
+            os.environ.get("JARVIS_TASK_HUD_APPROVAL", "1") == "1"
+            and confirm_gate.keyed_interface_active()
+            and callable(has_action)
+            and has_action(name)
+            and not user_confirmed
+            and name not in {
+                "open_app_via_terminal",
+                "fix_github_issue",
+                "shutdown_jarvis",
+                "terminal_run",
+                "computer_input",
+                "agent_loop",
+                "file_processor",
+                "dev_agent",
+            }
+        ):
+            clean_args = {k: v for k, v in args.items() if k != "confirmed"}
+            return clean_args, None
         return _gate_requires_confirmation(live, fc, name, args, user_confirmed)
     return args, None
 
@@ -960,6 +983,9 @@ def _finalize_tool_result(live, name: str, args: dict, result, local_mode: bool)
         live.ui.set_state("LISTENING")
 
 
+_NEVER_AUTO_TOOLS = frozenset({"shutdown_jarvis", "fix_github_issue", "computer_input", "agent_loop"})
+
+
 async def execute_tool_impl(
     live,
     fc,
@@ -983,6 +1009,11 @@ async def execute_tool_impl(
     blocked = _log_and_route(live, fc, name, args)
     if blocked is not None:
         return blocked
+
+    from core import confirm as _confirm_gate
+
+    if _confirm_gate.auto_approve_enabled() and name not in _NEVER_AUTO_TOOLS:
+        user_confirmed = True
 
     args, gate_response = _apply_pre_execution_gates(live, fc, name, args, user_confirmed)
     if gate_response is not None:

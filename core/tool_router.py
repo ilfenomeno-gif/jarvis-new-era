@@ -301,12 +301,18 @@ GROUPS: tuple[Group, ...] = (
            {"calculator", "password_generator", "qr_code_generator", "calorie_counter", "gemini_chat"}),
     _group("proxy", r"proxy|\bvpn\b", {"proxy_launcher"}),
     _group("applications", r"\b(apri|aprimi|avvia|avvii|lancia|launch|open|start)\b",
-           {"app_launcher"}),
+           {"app_launcher", "game_launcher", "terminal_assistant"}),
     _group("terminal", r"\bterminal(?:e)?\b|\bcomando shell\b|\besegui (?:il )?comando\b|\besegui\s+ipconfig\b|\brun (?:the )?command\b",
            {"terminal_run", "terminal_exec", "terminal_assistant"}),
-    _group("terminal_assistant", r"\btrova\s+(?:file|eseguibil)|cerca\s+file|programma\s+python|script\s+python|eseguibile|where\.exe",
+    _group("terminal_assistant", r"\b(?:trova|trovami|cerca|cercami)\s+(?:il\s+|un\s+|i\s+|dei\s+)?(?:file|eseguibil)|programma\s+python|script\s+python|eseguibile|where\.exe",
            {"terminal_assistant"}),
-    _group("study_whiteboard", r"\blavagna\b|mappa\s+(?:mentale|concettuale|a\s+punti|tematica|fisica|politica|ad\s+albero)|linea\s+del\s+tempo|timeline|ishikawa|cornell|venn|flowchart|diagramma\s+di\s+flusso|matrice\s+comparativa",
+    _group("cua_driver", r"\bcua\b|\bcua[- ]driver\b|usa\s+(?:la\s+)?calcolatrice|calcolatrice|blocco\s+note|notepad|\bpaint\b|controlla\s+(?:l['’]\s*)?app|in\s+background|use\s+(?:the\s+)?calculator",
+           {"cua_driver", "agent_os"}),
+    _group("game_launcher", r"\bgiochi?\b|\bgame\b|\bgames\b|\bsteam\b|\bepic\b|\bck3\b|crusader|steamapps|giocare|\bgioca\b|[\w ]+\.exe\b",
+           {"game_launcher"}),
+    _group("agent_os", r"agent\s*os|agente\s+os|memoria\s+(?:dei\s+)?task|riprendi\s+(?:il\s+)?task|policy\s+di\s+sicurezza",
+           {"agent_os"}),
+    _group("study_whiteboard", r"\blavagna\b|mapp[ae]\s+(?:mentali?|conc?ett?uali?|a\s+punti|tematich[ae]|fisich[ae]|politich[ae]|ad\s+albero)|linea\s+del\s+tempo|timeline|ishikawa|cornell|venn|flowchart|diagramma\s+di\s+flusso|matrice\s+comparativa",
            {"study_whiteboard", "interface_studio"}),
     _group("web_chatbot", r"\bdeepseek\b|\bchatgpt\b|\bclaude\b|\bperplexity\b|chatbot\s+(?:web|online)|chiedi\s+a\s+(?:deepseek|chatgpt|claude)",
            {"web_chatbot"}),
@@ -319,7 +325,7 @@ GROUPS: tuple[Group, ...] = (
     _group("games", r"gioc|\bgame|steam|\bepic\b", {"game_updater", "subway_surfer"}),
     _group("ui", r"pannell|panel|layout|focus|\bdock|workspace|nascondi|\bhide|mostra|\bshow|\blog\b|interfaccia|chiudi il|apri il",
            {"ui_layout", "interface_studio"}),
-    _group("hud_map", r"\bhud\b|mappa 3d|\bmappa\b|pianet|sistema solare|\btour\b|scenario|apri (?:il )?sistema|mostra (?:il )?(?:sistema|modulo|pianeta)",
+    _group("hud_map", r"\bhud\b|\biris\b|mappa 3d|\bmappa\b|pianet|sistema solare|\btour\b|scenario|apri (?:il )?sistema|mostra (?:il )?(?:sistema|modulo|pianeta)",
            {"hud_control"}),
 )
 
@@ -394,6 +400,13 @@ class ToolRouter:
         )
         if terminal_request and not explicit_agent_request:
             hits = [group for group in hits if group.name != "agent"]
+        if re.search(
+            r"\b(?:apri|aprimi|avvia|avvii|lancia|mostra|mostrami|open|show|launch|start|reveal)\s+"
+            r"(?:(?:l['’]\s*|la\s+)?iris)\b",
+            text,
+            re.IGNORECASE,
+        ):
+            hits = [group for group in hits if group.name != "applications"]
         return hits
 
     def select(self, text: str, declarations: list[dict], used: Iterable[str] = ()) -> list[dict]:

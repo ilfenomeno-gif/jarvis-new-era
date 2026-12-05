@@ -78,3 +78,6 @@ def test_tool_router_selects_new_tools_when_requested():
     assert "web_chatbot" in [t["name"] for t in router.select_for_request("Chiedi a DeepSeek una cosa", declarations)]
     assert "study_whiteboard" in [t["name"] for t in router.select_for_request("Crea una mappa mentale sulla cellula", declarations)]
     assert "terminal_assistant" in [t["name"] for t in router.select_for_request("Trova file *.py con uno script python", declarations)]
+    assert "terminal_assistant" in [t["name"] for t in router.select_for_request("cerca il file readme.md nella cartella docs", declarations)]
+    assert "study_whiteboard" in [t["name"] for t in router.select_for_request("apri mappe concetuale", declarations)]
+

@@ -33,9 +33,10 @@ class RedactSensitiveFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         message = record.getMessage()
         if record.exc_info:
-            message = f"{message}\n{''.join(traceback.format_exception(*record.exc_info))}"
-            record.exc_info = None
-            record.exc_text = None
+            # Keep exc_info for other handlers; Formatter prefers the redacted exc_text.
+            record.exc_text = self._redact("".join(traceback.format_exception(*record.exc_info)).rstrip("\n"))
+        elif record.exc_text:
+            record.exc_text = self._redact(record.exc_text)
         record.msg = self._redact(message)
         record.args = ()
         if isinstance(record.stack_info, str):

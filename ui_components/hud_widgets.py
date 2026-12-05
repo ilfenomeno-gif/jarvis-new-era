@@ -27,6 +27,8 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
 )
 
+from core.guardrails import trusted_internal_subprocess
+
 _CARD_QSS = "QFrame.CockpitCard { background: #000000; border: 0; }"
 _HAIRLINE_CARD_QSS = (
     "QFrame.CockpitCard { background: #000000; "
@@ -434,27 +436,34 @@ class WifiRadarWidget(QFrame):
     def _run_scan_bg(self) -> None:
         wlan_info: dict[str, Any] = {}
         arp_hosts: list[str] = []
+        is_windows = platform.system() == "Windows"
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        run_kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "timeout": 3,
+            "creationflags": flags,
+        }
+        if is_windows:
+            run_kwargs["encoding"] = "oem"
+            run_kwargs["errors"] = "replace"
         try:
-            if platform.system() == "Windows":
-                proc = subprocess.run(
-                    ["netsh", "wlan", "show", "interfaces"],
-                    capture_output=True,
-                    text=True,
-                    timeout=3,
-                    creationflags=flags,
-                )
-                wlan_info = parse_netsh_wlan_output(proc.stdout)
+            if is_windows:
+                with trusted_internal_subprocess():
+                    proc = subprocess.run(
+                        ["netsh", "wlan", "show", "interfaces"],
+                        **run_kwargs,
+                    )
+                if getattr(proc, "returncode", 0) in (0, None):
+                    wlan_info = parse_netsh_wlan_output(proc.stdout)
         except Exception:
             pass
         try:
-            proc_arp = subprocess.run(
-                ["arp", "-a"],
-                capture_output=True,
-                text=True,
-                timeout=3,
-                creationflags=flags,
-            )
+            with trusted_internal_subprocess():
+                proc_arp = subprocess.run(
+                    ["arp", "-a"],
+                    **run_kwargs,
+                )
             arp_hosts = parse_arp_table(proc_arp.stdout)
         except Exception:
             pass
@@ -464,12 +473,20 @@ class WifiRadarWidget(QFrame):
     def _apply_scan_result(self, payload: dict[str, Any]) -> None:
         self._scanning = False
         wlan = payload.get("wlan") or {}
-        if wlan.get("ssid"):
-            self._ssid = str(wlan["ssid"])
-        if isinstance(wlan.get("signal_pct"), int):
-            self._signal_pct = int(wlan["signal_pct"])
+        raw_hosts = list(payload.get("hosts") or [])
+        ssid = str(wlan.get("ssid") or "").strip()
+        if ssid:
+            self._ssid = ssid
+            sig = wlan.get("signal_pct")
+            self._signal_pct = int(sig) if isinstance(sig, int) else 0
+        elif raw_hosts:
+            self._ssid = "LAN / Ethernet"
+            self._signal_pct = 100
+        else:
+            self._ssid = "Wi-Fi"
+            self._signal_pct = 0
         blips: list[tuple[float, float, str]] = []
-        for ip in (payload.get("hosts") or [])[:16]:
+        for ip in raw_hosts[:16]:
             digest = hashlib.sha256(str(ip).encode("utf-8")).digest()
             ang = (digest[0] / 255.0) * math.pi * 2.0
             rad = 0.25 + (digest[1] / 255.0) * 0.65
@@ -527,7 +544,7 @@ class _RadarPaintSurface(QFrame):
             painter.setPen(QPen(QColor("#d8f6ff"), 0.8))
             painter.drawEllipse(QPointF(cx, cy), 3.0, 3.0)
 
-            # LAN device blips + compact node ID labels for up to 4 blips
+            # LAN device blips + compact node ID labels for up to 8 blips
             painter.setFont(QFont("Consolas", 7))
             for idx, (ang, rad_frac, ip) in enumerate(self._owner._hosts):
                 bx = cx + math.cos(ang) * r * rad_frac
@@ -535,7 +552,7 @@ class _RadarPaintSurface(QFrame):
                 painter.setBrush(QColor("#00e5ff"))
                 painter.setPen(QPen(QColor("#e8f8ff"), 0.9))
                 painter.drawEllipse(QPointF(bx, by), 2.4, 2.4)
-                if idx < 4:
+                if idx < 8:
                     last_octet = str(ip).rsplit(".", 1)[-1]
                     painter.setPen(QColor("#7dc8e8"))
                     painter.drawText(QPointF(bx + 5.0, by + 3.0), f"E-{last_octet}")

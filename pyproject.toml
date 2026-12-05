@@ -78,6 +78,7 @@ dev = [
 
 [project.scripts]
 jarvis = "main:main"
+jarvis-diagnostic-agent = "core.diagnostic_agent:main"
 
 [tool.setuptools]
 py-modules = ["main", "ui"]

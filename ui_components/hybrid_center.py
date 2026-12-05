@@ -283,6 +283,62 @@ def build_hybrid_center_html(
     return key;
   }}
 
+  function drawNeuralNetwork(w, h) {{
+    const cols = 7;
+    const rows = 6;
+    const nodes = [];
+    for (let i = 0; i < cols * rows; i++) {{
+      const col = i % cols;
+      const row = Math.floor(i / cols);
+      const phase = i * 2.399;
+      nodes.push({{
+        x: ((col + 0.5 + Math.sin(st.t * 0.16 + phase) * 0.11) / cols) * w,
+        y: ((row + 0.5 + Math.cos(st.t * 0.13 + phase) * 0.11) / rows) * h,
+      }});
+    }}
+
+    ctx.lineWidth = 0.8;
+    for (let i = 0; i < nodes.length; i++) {{
+      const nearby = [];
+      for (let j = i + 1; j < nodes.length; j++) {{
+        const dx = nodes[j].x - nodes[i].x;
+        const dy = nodes[j].y - nodes[i].y;
+        const distance = Math.hypot(dx, dy);
+        if (distance < Math.min(150, w * 0.22)) nearby.push({{ j, dx, dy, distance }});
+      }}
+      nearby.sort((a, b) => a.distance - b.distance);
+      nearby.slice(0, 3).forEach((edge) => {{
+        const strength = 1 - edge.distance / Math.min(150, w * 0.22);
+        ctx.strokeStyle = "rgba(0, 212, 255, " + (0.035 + strength * 0.065).toFixed(3) + ")";
+        ctx.beginPath();
+        ctx.moveTo(nodes[i].x, nodes[i].y);
+        ctx.lineTo(nodes[edge.j].x, nodes[edge.j].y);
+        ctx.stroke();
+
+        if ((i + edge.j) % 4 === 0) {{
+          const progress = (st.t * 0.22 + i * 0.173 + edge.j * 0.071) % 1;
+          const px = nodes[i].x + edge.dx * progress;
+          const py = nodes[i].y + edge.dy * progress;
+          ctx.fillStyle = "rgba(0, 212, 255, 0.16)";
+          ctx.beginPath();
+          ctx.arc(px, py, 3.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = "rgba(143, 252, 255, 0.75)";
+          ctx.beginPath();
+          ctx.arc(px, py, 1.1, 0, Math.PI * 2);
+          ctx.fill();
+        }}
+      }});
+
+      if (i % 3 === 0) {{
+        ctx.fillStyle = "rgba(0, 212, 255, 0.16)";
+        ctx.beginPath();
+        ctx.arc(nodes[i].x, nodes[i].y, 1.4, 0, Math.PI * 2);
+        ctx.fill();
+      }}
+    }}
+  }}
+
   function drawSegmentedWedge(rIn, rOut, a0, a1, opts, theme) {{
     const mid = (a0 + a1) * 0.5;
     const isHov = Boolean(opts.hovered);
@@ -646,6 +702,7 @@ def build_hybrid_center_html(
     // Pure black background
     ctx.fillStyle = "#000000";
     ctx.fillRect(0, 0, w, h);
+    drawNeuralNetwork(w, h);
 
     const originX = w * 0.5 + st.shiftX + st.panX;
     const originY = h * 0.5 + st.panY;

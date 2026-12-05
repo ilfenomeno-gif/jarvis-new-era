@@ -9,9 +9,9 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 
+from core.diagnostic_events import emit_event
 from core.guardrails import trusted_internal_subprocess
 from core.process_lifecycle import attach_kill_on_close_job
-
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
 _MAX_TOOL_RESULT_CHARS = 12_000
@@ -119,6 +119,14 @@ class McpStdioClient:
             self._logger(f"GEV MCP: connesso, {len(self._tools)} tool disponibili")
             return self._tools
         except Exception:
+            emit_event(
+                "mcp_handshake_failed",
+                "error",
+                "Handshake o discovery del server MCP GEV non riuscito.",
+                source="mcp.gev",
+                metrics={"server": "gev"},
+                tags=("mcp", "handshake"),
+            )
             self.stop()
             raise
 
@@ -128,6 +136,14 @@ class McpStdioClient:
             {"name": name, "arguments": arguments},
         )
         if not isinstance(result, dict):
+            emit_event(
+                "tool_schema_error",
+                "error",
+                "Il server MCP GEV ha restituito un risultato non strutturato.",
+                source="mcp.gev",
+                metrics={"tool": name},
+                tags=("mcp", "schema"),
+            )
             raise McpClientError(f"GEV MCP tool '{name}' returned an invalid result")
         if result.get("isError"):
             content = result.get("content", [])
@@ -135,6 +151,14 @@ class McpStdioClient:
                 entry.get("text", "")
                 for entry in content
                 if isinstance(entry, dict) and isinstance(entry.get("text"), str)
+            )
+            emit_event(
+                "tool_call_failed",
+                "error",
+                "Una chiamata tool del server MCP GEV è fallita.",
+                source="mcp.gev",
+                metrics={"tool": name},
+                tags=("mcp", "tool"),
             )
             raise McpClientError(
                 f"GEV MCP tool '{name}' failed: {details or 'unknown tool error'}"
@@ -167,6 +191,14 @@ class McpStdioClient:
             raise McpClientError(f"GEV MCP request write failed: {exc}") from exc
 
         if not event.wait(self._request_timeout):
+            emit_event(
+                "mcp_timeout",
+                "error",
+                "La richiesta MCP GEV non ha ricevuto risposta entro il timeout.",
+                source="mcp.gev",
+                metrics={"method": method, "timeout_ms": round(self._request_timeout * 1000)},
+                tags=("mcp", "timeout"),
+            )
             with self._state_lock:
                 self._pending.pop(request_id, None)
             raise TimeoutError(

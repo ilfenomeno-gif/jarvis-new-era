@@ -554,3 +554,33 @@ def test_help_argument_is_allowed_only_for_supported_console_apps(tmp_path, monk
     assert "completed" in app_launcher.launch_app("git", args="--help", confirmed=True)
     assert calls[0][0] == [str(executable), "--help"]
     assert calls[0][1]["shell"] is False
+
+
+def test_app_launcher_popen_uses_trusted_internal_subprocess(tmp_path, monkeypatch):
+    from core import guardrails
+
+    _configure_paths(tmp_path, monkeypatch)
+    executable = tmp_path / "Program Files" / "git.exe"
+    executable.parent.mkdir()
+    executable.write_bytes(b"")
+    monkeypatch.setattr(app_launcher, "find_executable", lambda _name: executable)
+    monkeypatch.setattr(app_launcher, "_is_whitelisted", lambda _path: True)
+    seen = []
+
+    class Process:
+        pid = 999
+
+        @staticmethod
+        def wait(timeout):
+            return 0
+
+    def fake_popen(command, **kwargs):
+        seen.append((command, guardrails.is_trusted_internal()))
+        return Process()
+
+    monkeypatch.setattr(app_launcher.subprocess, "Popen", fake_popen)
+    out = app_launcher.launch_app("git", args="--help", confirmed=True)
+    assert "completed" in out
+    assert seen == [([str(executable), "--help"], True)]
+    assert not guardrails.is_trusted_internal()
+

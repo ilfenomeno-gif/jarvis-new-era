@@ -18,6 +18,8 @@ from urllib.parse import urlparse
 
 import requests
 
+from core.diagnostic_events import emit_event
+
 PROTOCOL_VERSION = "2025-03-26"
 _TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
 
@@ -218,9 +220,25 @@ class HttpMcpInvoker:
                 msg = self._redact_detail(f"MCP transport {type(exc).__name__}: {exc}", headers)
                 last_exc = McpTransportError(msg)
                 if attempt < self._max_retries:
+                    emit_event(
+                        "retry",
+                        "warning",
+                        "Nuovo tentativo di trasporto MCP.",
+                        source="mcp.http",
+                        metrics={"attempt": attempt + 1, "max_retries": self._max_retries},
+                        tags=("mcp", "retry"),
+                    )
                     self._sleep(self._retry_delay(attempt))
                     continue
                 self._breaker.record_failure(msg)
+                emit_event(
+                    "mcp_timeout" if isinstance(exc, requests.Timeout) else "mcp_connection_failed",
+                    "error",
+                    "Trasporto MCP non riuscito dopo i tentativi configurati.",
+                    source="mcp.http",
+                    metrics={"attempts": attempt + 1, "error_type": type(exc).__name__},
+                    tags=("mcp", "network"),
+                )
                 raise last_exc from exc
 
             try:
@@ -232,9 +250,25 @@ class HttpMcpInvoker:
                     retry_after = response.headers.get("Retry-After")
                     last_exc = McpTransportError(msg)
                     if attempt < self._max_retries:
+                        emit_event(
+                            "retry",
+                            "warning",
+                            "Nuovo tentativo dopo risposta HTTP transitoria MCP.",
+                            source="mcp.http",
+                            metrics={"attempt": attempt + 1, "status_code": response.status_code},
+                            tags=("mcp", "retry"),
+                        )
                         self._sleep(self._retry_delay(attempt, retry_after))
                         continue
                     self._breaker.record_failure(msg)
+                    emit_event(
+                        "rate_limit" if response.status_code == 429 else "http_5xx",
+                        "error",
+                        "Endpoint MCP ha restituito una risposta HTTP transitoria.",
+                        source="mcp.http",
+                        metrics={"status_code": response.status_code, "attempts": attempt + 1},
+                        tags=("mcp", "http"),
+                    )
                     raise last_exc
                 if response.status_code >= 400:
                     detail = self._redact_detail(response.text.strip(), headers)
@@ -244,12 +278,28 @@ class HttpMcpInvoker:
                     if detail:
                         message += f": {detail}"
                     self._breaker.record_failure(message)
+                    emit_event(
+                        "mcp_http_error",
+                        "error",
+                        "Endpoint MCP ha restituito un errore HTTP.",
+                        source="mcp.http",
+                        metrics={"status_code": response.status_code},
+                        tags=("mcp", "http"),
+                    )
                     raise McpTransportError(message)
                 self._session_id = response.headers.get("Mcp-Session-Id", self._session_id)
                 try:
                     result = self._decode(response) if expect_reply else {}
                 except Exception as exc:
                     self._breaker.record_failure(str(exc)[:300])
+                    emit_event(
+                        "mcp_schema_error",
+                        "error",
+                        "Risposta JSON-RPC MCP non valida.",
+                        source="mcp.http",
+                        metrics={"error_type": type(exc).__name__},
+                        tags=("mcp", "schema"),
+                    )
                     raise
                 self._breaker.record_success()
                 return result

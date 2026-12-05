@@ -494,18 +494,32 @@ class ActionRegistry:
         if rec is None or not rec.valid:
             return f"Action '{name}' is not available."
         context = ctx or {}
+        kernel = _agent_os_kernel()
+        if kernel is not None:
+            decision = kernel.mediate(name, parameters)
+            if not decision.allowed:
+                kernel.record_step(name, parameters, f"DENIED: {decision.reason}")
+                return f"[AGENT_OS_DENIED] {decision.reason}"
         if (
             os.environ.get("JARVIS_TASK_HUD_APPROVAL", "1") == "1"
             and rec.risk_class in {"write", "destructive"}
             and not rec.confirmation_managed
+            and not _is_read_only_action_call(name, parameters)
+            and not _has_app_grant(kernel, name, parameters)
         ):
-            return self._request_hud_approval(
+            result = self._request_hud_approval(
                 name, rec.handler, rec.risk_class, parameters, context,
             )
+            if kernel is not None:
+                kernel.record_step(name, parameters, "awaiting HUD approval")
+            return result
         if rec.risk_class == "destructive" and parameters.get(CONFIRM_PARAM) is not True:
             return (f"Action '{name}' is destructive. Ask the user for explicit "
                     f"confirmation, then call it again with {CONFIRM_PARAM}=true.")
-        return self._invoke(name, rec.handler, parameters, context)
+        result = self._invoke(name, rec.handler, parameters, context)
+        if kernel is not None and name != "agent_os":
+            kernel.record_step(name, parameters, str(result))
+        return result
 
     def run_after_approval(
         self, name: str, parameters: dict, ctx: dict | None = None,
@@ -683,6 +697,42 @@ class ActionRegistry:
                 decision=decision, context_hash=context_hash,
             )
         return response
+
+
+def _agent_os_kernel():
+    if os.environ.get("JARVIS_AGENT_OS", "1") != "1":
+        return None
+    try:
+        from core.agent_os import get_agent_os
+        return get_agent_os()
+    except Exception:  # governance storage must never take the action layer down
+        return None
+
+
+def _has_app_grant(kernel, name: str, parameters: dict | None) -> bool:
+    """A window the user approved JARVIS to launch stays drivable for a while."""
+    if kernel is None or name != "cua_driver":
+        return False
+    params = parameters or {}
+    action = str(params.get("action") or "").strip().casefold()
+    pid = params.get("pid") or 0  # missing/0 means "the app JARVIS just launched"
+    return action in {"click", "type_text", "hotkey"} and kernel.granted("cua_pid", pid)
+
+
+def _is_read_only_action_call(name: str, parameters: dict | None) -> bool:
+    action = str((parameters or {}).get("action") or "").strip().casefold()
+    if name == "agent_os":
+        return True
+    if name == "cua_driver":
+        return action in {"status", "list_apps", "list_windows", "get_window_state",
+                          "screenshot", "screen_size", "tools"}
+    if name == "study_whiteboard":
+        return action == "list_types"
+    if name == "terminal_assistant":
+        return action in {"find_files", "find_executable", "system_info"}
+    if name == "web_chatbot":
+        return action in {"status", "read_last"}
+    return False
 
 
 def _confirmation_detail(name: str, parameters: dict) -> str:

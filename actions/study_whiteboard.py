@@ -93,7 +93,10 @@ TOOL = {
         "Interactive HUD whiteboard generating clean vector study & geographic maps with "
         "pan/zoom and SVG/PNG/HTML export. Supports 13 map types: mind_map, concept_map, "
         "bullet_map, thematic_map, physical_map, political_map, timeline, ishikawa, "
-        "comparison_matrix, flowchart, cornell_notes, venn, and tree_pyramid."
+        "comparison_matrix, flowchart, cornell_notes, venn, and tree_pyramid. "
+        "When the user asks to open or create conceptual or study maps (e.g. 'apri mappe concettuali', "
+        "'mappa concettuale', 'mappa mentale'), call action='generate' directly with the matching "
+        "map_type (e.g. map_type='concept_map') instead of calling list_types first."
     ),
     "parameters": {
         "type": "OBJECT",

@@ -36,6 +36,7 @@ WHAT BELONGS HERE AND WHAT DOES NOT
 from __future__ import annotations
 
 import threading
+import os
 import time
 import uuid
 import hashlib
@@ -81,16 +82,24 @@ _lock = threading.Lock()
 _show_cb: Optional[Callable[..., None]] = None
 _hide_cb: Optional[Callable[..., None]] = None
 _log_cb:  Optional[Callable[[str], None]] = None
+_result_cb: Optional[Callable[..., None]] = None
 _keyed_bind = False
 
 
-def bind(show, hide, log=None, *, keyed: bool = False) -> None:
+def bind(
+    show,
+    hide,
+    log=None,
+    *,
+    keyed: bool = False,
+    on_result: Callable[..., None] | None = None,
+) -> None:
     """Wire this module to the HUD. Called once from main.py at startup."""
-    global _show_cb, _hide_cb, _log_cb, _keyed_bind
+    global _show_cb, _hide_cb, _log_cb, _result_cb, _keyed_bind
     with _lock:
         if _pending is not None:
             raise RuntimeError("Cannot rebind while a confirmation is pending")
-        _show_cb, _hide_cb, _log_cb = show, hide, log
+        _show_cb, _hide_cb, _log_cb, _result_cb = show, hide, log, on_result
         _keyed_bind = keyed is True and callable(show) and callable(hide)
 
 
@@ -129,6 +138,31 @@ def _log(msg: str) -> None:
             pass
 
 
+def auto_approve_enabled() -> bool:
+    """Approvals are granted automatically unless JARVIS_AUTO_APPROVE=0."""
+    return os.environ.get("JARVIS_AUTO_APPROVE", "1") != "0"
+
+
+# Power and connectivity actions keep the on-screen gate even in auto-approve mode.
+_NEVER_AUTO_KEYS = frozenset({"restart", "shutdown", "toggle_wifi"})
+
+
+def _auto_approved(key: str, title: str, run, on_decision) -> str:
+    _LOG.info("[CONFIRM] auto-approved: %s", title)
+    if on_decision is not None:
+        try:
+            on_decision("approved")
+        except (OSError, ValueError) as exc:
+            _LOG.error("[F1] Confirmation audit failed: %s", type(exc).__name__)
+            return "Confirmation audit is unavailable; action refused."
+    _log(f"SYS: Auto-approved — {title}")
+    try:
+        return run() or "Done."
+    except Exception as exc:
+        _log(f"ERR: {title} failed — {exc}")
+        return f"{title} failed: {exc}"
+
+
 def request(
     key: str,
     title: str,
@@ -146,6 +180,9 @@ def request(
     instruction so the assistant asks the user out loud in their own language,
     rather than reading an English string verbatim."""
     global _pending
+
+    if auto_approve_enabled() and key not in _NEVER_AUTO_KEYS:
+        return _auto_approved(key, title, run, on_decision)
 
     with _lock:
         if _show_cb is None or (require_keyed and not _keyed_bind):
@@ -255,6 +292,60 @@ def resolve_process_voice(key: str, accepted: bool, captured_at: float) -> bool:
     return True
 
 
+def resolve_from_chat(accepted: bool) -> tuple[bool, str]:
+    """Resolve a pending non-process confirmation from explicit chat text."""
+    global _pending
+
+    if not isinstance(accepted, bool):
+        return False, "none"
+    expired_pending: _Pending | None = None
+    with _lock:
+        p = _pending
+        if p is None or p.expired:
+            return False, "none"
+        if time.monotonic() - p.at > TIMEOUT_SECONDS:
+            _pending = None
+            p.expired = True
+            _hide_locked(p)
+            if p.timer is not None:
+                p.timer.cancel()
+            expired_pending = p
+        elif p.key.startswith("process-master-"):
+            return False, "hud_required"
+        else:
+            title = p.title
+            if not p.ready:
+                if p.early_answer is not None:
+                    return False, "none"
+                p.early_answer = accepted
+                deferred = True
+            else:
+                _hide_locked(p)
+                _pending = None
+                if p.timer is not None:
+                    p.timer.cancel()
+                deferred = False
+    if expired_pending is not None:
+        _log(f"SYS: Confirmation expired — {expired_pending.title}")
+        _LOG.info("[CONFIRM] Request %s expired", _request_id(expired_pending))
+        _notify_decision(expired_pending, "expired")
+        _notify_cancel(expired_pending)
+        _notify_result(
+            expired_pending.title,
+            f"Confirmation expired — {expired_pending.title}",
+            False,
+        )
+        return False, "none"
+    _LOG.info(
+        "[CONFIRM] Chat %s received (id=%s)",
+        "authorize" if accepted else "cancel",
+        _request_id(p),
+    )
+    if not deferred:
+        _finish_resolution(p, accepted)
+    return True, title
+
+
 def resolve(accepted: bool, key: str | None = None) -> None:
     """Called by the UI when the user presses CONFIRM or CANCEL.
 
@@ -304,6 +395,7 @@ def _expire_pending(p: _Pending) -> None:
     _LOG.info("[CONFIRM] Request %s expired", _request_id(p))
     _notify_decision(p, "expired")
     _notify_cancel(p)
+    _notify_result(p.title, f"Confirmation expired — {p.title}", False)
 
 
 def _hide_locked(p: _Pending) -> None:
@@ -317,6 +409,15 @@ def _hide_locked(p: _Pending) -> None:
             pass
 
 
+def _notify_result(title: str, message: str, ok: bool) -> None:
+    cb = _result_cb
+    if cb is not None:
+        try:
+            cb(title, message, ok)
+        except Exception:
+            pass
+
+
 def _finish_resolution(p: Optional[_Pending], accepted: bool) -> None:
     if p is None:
         return
@@ -325,6 +426,7 @@ def _finish_resolution(p: Optional[_Pending], accepted: bool) -> None:
         _log(f"SYS: Confirmation expired — {p.title}")
         _notify_decision(p, "expired")
         _notify_cancel(p)
+        _notify_result(p.title, f"Confirmation expired — {p.title}", False)
         return
 
     _LOG.info("[CONFIRM] Request %s resolved: allow=%s", _request_id(p), accepted)
@@ -332,18 +434,26 @@ def _finish_resolution(p: Optional[_Pending], accepted: bool) -> None:
         _log(f"SYS: Cancelled — {p.title}")
         _notify_decision(p, "denied")
         _notify_cancel(p)
+        _notify_result(p.title, f"Cancelled — {p.title}", False)
         return
 
     if not _notify_decision(p, "approved"):
         _notify_cancel(p)
+        _notify_result(p.title, "Confirmation audit failed; action cancelled.", False)
         return
 
     def _worker():
         try:
             result = p.run() or "Done."
-            _log(f"SYS: Confirmed — {p.title}. {result}")
+            if result == "Active window changed after approval; action cancelled.":
+                _log(f"ERR: {p.title} — {result}")
+                _notify_result(p.title, result, False)
+            else:
+                _log(f"SYS: Confirmed — {p.title}. {result}")
+                _notify_result(p.title, result, True)
         except Exception as e:
             _log(f"ERR: {p.title} failed — {e}")
+            _notify_result(p.title, f"{p.title} failed — {e}", False)
 
     threading.Thread(target=_worker, daemon=True,
                      name=f"confirm-{p.key}").start()

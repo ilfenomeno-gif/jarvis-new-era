@@ -5,6 +5,8 @@ import os
 import re
 import subprocess
 
+from core.guardrails import trusted_internal_subprocess
+
 _COMMANDS = {
     "notepad": "start notepad",
     "calc": "start calc",
@@ -33,13 +35,14 @@ def open_app_via_terminal(parameters: dict | None = None) -> str:
     if os.name != "nt":
         raise RuntimeError("L'apertura tramite terminale è supportata solo su Windows.")
     target = command.split()[1]
-    subprocess.Popen(
-        ["cmd.exe", "/c", "start", "", target],
-        shell=False,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    with trusted_internal_subprocess():
+        subprocess.Popen(
+            ["cmd.exe", "/c", "start", "", target],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
     return f"Ho richiesto l'avvio tramite terminale: {command}. L'apertura della finestra non è verificata."
 
 

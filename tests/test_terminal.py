@@ -137,3 +137,25 @@ def test_terminal_output_sink_receives_untruncated_output():
     )
     assert received == [(stdout, "")]
     assert result["stdout"].endswith(TRUNCATION_MARKER)
+
+
+def test_terminal_open_uses_trusted_internal_subprocess(monkeypatch):
+    from actions import terminal_open
+    from core import guardrails
+
+    seen = []
+
+    def fake_popen(cmd, **kwargs):
+        seen.append((cmd, kwargs, guardrails.is_trusted_internal()))
+        return SimpleNamespace(pid=777)
+
+    monkeypatch.setattr(terminal_open.os, "name", "nt")
+    monkeypatch.setattr(terminal_open.subprocess, "CREATE_NEW_CONSOLE", 16, raising=False)
+    monkeypatch.setattr(terminal_open.subprocess, "Popen", fake_popen)
+
+    out = terminal_open.open_terminal({"confirmed": True})
+    assert "PID 777" in out
+    assert seen and seen[0][0] == ["cmd.exe"]
+    assert seen[0][2] is True
+    assert not guardrails.is_trusted_internal()
+

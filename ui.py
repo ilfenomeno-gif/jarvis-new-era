@@ -28,7 +28,7 @@ else:
     _WIN_HIDE: dict = {}
 
 from PyQt6.QtCore import (
-    QEasingCurve, QMimeData, QObject, QPointF, QRectF, QSize, Qt,
+    QEasingCurve, QMimeData, QObject, QPoint, QPointF, QRectF, QSize, Qt,
     QPropertyAnimation,
     QSettings, QThread, QTimer, QUrl, pyqtSignal, pyqtSlot,
 )
@@ -79,6 +79,33 @@ def _gev_url() -> str:
     if port.isdigit() and 1024 <= int(port) <= 65535:
         return f"http://127.0.0.1:{port}/?ui=panels"
     return _GEV_URL
+
+
+def _gev_port_ready() -> bool:
+    """Return True when the local GEV Vite server is accepting connections."""
+    import socket
+    from urllib.parse import urlparse
+
+    port_env = os.environ.get("JARVIS_GEV_PORT", "")
+    try:
+        from plugins import gev_plugin
+
+        health_fn = getattr(gev_plugin, "_gev_server_is_healthy", None)
+        if callable(health_fn):
+            if health_fn():
+                return True
+            if not (port_env.isdigit() and int(port_env) != getattr(gev_plugin, "GEV_PORT", 4173)):
+                return False
+    except Exception:
+        pass
+    parsed = urlparse(_gev_url())
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 4173
+    try:
+        with socket.create_connection((host, port), timeout=0.25):
+            return True
+    except OSError:
+        return False
 
 _GEV_LAYERS = {
     "flights": "flights",
@@ -1132,6 +1159,12 @@ class MainWindow(QMainWindow):
         self._dictation_active = False
         self._gev_ready_evt = threading.Event()
         self._gev_load_started = False
+        self._gev_retry_count = 0
+        self._gev_max_retries = 15
+        self._gev_retry_timer = QTimer(self)
+        self._gev_retry_timer.setSingleShot(True)
+        self._gev_retry_timer.setInterval(1000)
+        self._gev_retry_timer.timeout.connect(self._retry_gev_load)
         self._gev_tab_open = False
         self._gev_previous_content_visible = False
         self._gev_previous_split_sizes: list[int] = []
@@ -1926,6 +1959,12 @@ class MainWindow(QMainWindow):
         if action in {"study_board_show", "study_board_close"}:
             self._on_native_study_board_command(payload)
             return
+        if action == "reveal" and payload.get("on") is not False:
+            if getattr(self, "_gev_tab_open", False):
+                self.hide_gev_tab()
+            else:
+                self._hud_cam_stack.setCurrentWidget(self._active_hud_widget())
+            self._main_content_stack.setCurrentWidget(self._browser_split)
         native = getattr(self, "_native_hud", None)
         if native is not None:
             kw = {k: v for k, v in payload.items() if k != "action"}
@@ -2127,10 +2166,47 @@ class MainWindow(QMainWindow):
             self._gev_view_stack.setCurrentWidget(self._gev_view)
         if self._gev_load_started:
             return
+        self._gev_retry_count = 0
+        retry_timer = getattr(self, "_gev_retry_timer", None)
+        if retry_timer is not None:
+            retry_timer.stop()
+        if not _gev_port_ready():
+            max_retries = getattr(self, "_gev_max_retries", 15)
+            self._gev_ready_evt.clear()
+            self._gev_placeholder_label.setText(
+                f"AVVIO GOD'S EYE VIEW… (tentativo 1/{max_retries})"
+            )
+            if retry_timer is not None:
+                retry_timer.start()
+            return
         self._gev_load_started = True
         self._gev_ready_evt.clear()
         self._gev_placeholder_label.setText("AVVIO GOD'S EYE VIEW…")
         self._gev_view.load(QUrl(_gev_url()))
+
+    def _retry_gev_load(self) -> None:
+        if self._gev_load_started or self._gev_ready_evt.is_set():
+            return
+        max_retries = getattr(self, "_gev_max_retries", 15)
+        self._gev_retry_count = getattr(self, "_gev_retry_count", 0) + 1
+        if _gev_port_ready():
+            self._gev_load_started = True
+            self._gev_ready_evt.clear()
+            self._gev_placeholder_label.setText("AVVIO GOD'S EYE VIEW…")
+            self._gev_view.load(QUrl(_gev_url()))
+            return
+        if self._gev_retry_count < max_retries:
+            self._gev_placeholder_label.setText(
+                f"AVVIO GOD'S EYE VIEW… (tentativo {self._gev_retry_count + 1}/{max_retries})"
+            )
+            retry_timer = getattr(self, "_gev_retry_timer", None)
+            if retry_timer is not None:
+                retry_timer.start()
+            return
+        self._gev_placeholder_label.setText(
+            "GEV NON DISPONIBILE — controllare il server"
+        )
+        self._log_sig.emit(f"GEV: caricamento fallito da {_gev_url()}")
 
     def show_gev_tab(self) -> None:
         """Show the GEV workspace without changing its selected view."""
@@ -2662,6 +2738,9 @@ class MainWindow(QMainWindow):
             self.set_focus_mode(False)
         self._layout_timer.stop()
         self._hud_reload_timer.stop()
+        retry_timer = getattr(self, "_gev_retry_timer", None)
+        if retry_timer is not None:
+            retry_timer.stop()
         self._persist_layout(force=True)
         self._page_read_pending = False
         self._page_reader_audio_sig.emit(False)
@@ -2758,10 +2837,23 @@ class MainWindow(QMainWindow):
 
     def _on_gev_load_finished(self, succeeded: bool) -> None:
         if succeeded:
+            self._gev_retry_count = 0
+            retry_timer = getattr(self, "_gev_retry_timer", None)
+            if retry_timer is not None:
+                retry_timer.stop()
             self._log_sig.emit("GEV: pagina caricata; attendo il segnale ready")
             return
         self._gev_load_started = False
         self._gev_ready_evt.clear()
+        max_retries = getattr(self, "_gev_max_retries", 15)
+        if getattr(self, "_gev_retry_count", 0) < max_retries:
+            self._gev_placeholder_label.setText(
+                f"AVVIO GOD'S EYE VIEW… (tentativo {self._gev_retry_count + 1}/{max_retries})"
+            )
+            retry_timer = getattr(self, "_gev_retry_timer", None)
+            if retry_timer is not None:
+                retry_timer.start()
+            return
         self._gev_placeholder_label.setText(
             "GEV NON DISPONIBILE — controllare il server"
         )
@@ -3699,7 +3791,11 @@ class MainWindow(QMainWindow):
         fn = getattr(self, method, None) if method else None
         if callable(fn):
             try:
-                if key == "dictation":
+                if key == "gev":
+                    if callable(getattr(self, "load_gev", None)):
+                        self.load_gev()
+                    fn()
+                elif key == "dictation":
                     fn(not getattr(self, "_dictation_active", False))
                 else:
                     fn()
@@ -4379,11 +4475,14 @@ class MainWindow(QMainWindow):
         """Place a floating overlay in the middle of the HUD and show it."""
         cw = self.centralWidget()
         ov.adjustSize()
-        ov.setGeometry(
-            max(0, (cw.width()  - ov.width())  // 2),
-            max(0, (cw.height() - ov.height()) // 2),
-            ov.width(), ov.height(),
-        )
+        if isinstance(ov, QWidget) and ov.isWindow() and isinstance(cw, QWidget):
+            origin = cw.mapToGlobal(QPoint(0, 0))
+            x = origin.x() + max(0, (cw.width() - ov.width()) // 2)
+            y = origin.y() + max(0, (cw.height() - ov.height()) // 2)
+        else:
+            x = max(0, (cw.width() - ov.width()) // 2)
+            y = max(0, (cw.height() - ov.height()) // 2)
+        ov.setGeometry(x, y, ov.width(), ov.height())
         ov.show()
         ov.raise_()
 
@@ -4456,8 +4555,8 @@ class MainWindow(QMainWindow):
             pass
 
     def _show_clipboard_panel(self, text: str):
-        self._clipboard_panel.show_clipboard(text)
-        self._position_clipboard_panel()
+        # Popup "CLIPBOARD DETECTED" disabilitato su richiesta dell'utente.
+        return
 
     def _position_clipboard_panel(self):
         cw = self.centralWidget()
@@ -4533,10 +4632,11 @@ class MainWindow(QMainWindow):
         if native is not None and raw and not raw.startswith("SYS: Native PyQt6"):
             if hasattr(native, "append_system_log"):
                 native.append_system_log(raw)
+            asst_prefix = f"{str(getattr(self, '_assistant_name', 'IRIS')).casefold()}:"
             lowered = raw.casefold()
             if lowered.startswith(("you:", "tu:", "user:")):
                 native.append_chat("user", raw.split(":", 1)[1].strip())
-            elif lowered.startswith(("jarvis:", "iris:", "assistant:")):
+            elif lowered.startswith(("jarvis:", "iris:", "assistant:", asst_prefix)):
                 native.append_chat("assistant", raw.split(":", 1)[1].strip())
             elif lowered.startswith(("err:", "term:", "gev:")):
                 native.append_chat("system", raw)
@@ -4942,6 +5042,7 @@ class JarvisUI:
             "say",
             "set_task",
             "map_view",
+            "reveal",
             "top_view",
             "open_ring",
             "close_ring",

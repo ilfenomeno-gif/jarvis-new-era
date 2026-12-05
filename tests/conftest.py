@@ -13,6 +13,16 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu --log-level=3")
 
+import tempfile  # noqa: E402
+
+# Existing gate tests exercise the manual HUD flow; auto-approval has its own test.
+os.environ["JARVIS_AUTO_APPROVE"] = "0"
+os.environ["JARVIS_OPEN_CONSOLE"] = "0"
+
+os.environ.setdefault(
+    "JARVIS_AGENT_OS_DB", str(Path(tempfile.mkdtemp(prefix="jv_agentos_")) / "agent_os.db"),
+)
+
 
 @pytest.fixture(scope="module", autouse=True)
 def flush_qt_gc_on_main_thread():

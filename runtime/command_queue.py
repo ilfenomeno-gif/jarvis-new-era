@@ -13,6 +13,8 @@ import uuid
 from core.cancel_signal import CancelSignal
 from core.gev_commands import classify_gev_command
 
+_SPEECH_WAIT_SECONDS = 120.0
+
 
 class QueueCommandState:
     def __init__(
@@ -36,6 +38,11 @@ class QueueCommandState:
             self.name = name
             self.timeout = timeout
             self.watchdog_timeout = watchdog_timeout
+            self.started_at = time.monotonic()
+
+    def touch(self) -> None:
+        """Heartbeat: the command is still making progress (e.g. audio is playing)."""
+        with self._lock:
             self.started_at = time.monotonic()
 
     def snapshot(self) -> tuple[str, float, float, float, float]:
@@ -269,6 +276,9 @@ def _execute_queue_item(live, text: str, from_hud: bool) -> None:
             live._hud.push_chat("system", message)
             live._set_task_idle(True)
             return
+        if state.snapshot()[0] == "default" and getattr(live, "_is_speaking", False):
+            # Only the spoken reply is left: long answers must not trip the 20s watchdog.
+            state.set_tool("default", _SPEECH_WAIT_SECONDS, _SPEECH_WAIT_SECONDS)
         if not live._wait_for_active_command_idle(state, abort):
             if abort.is_set():
                 return

@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import inspect
+import logging
 import re
 import sys
 import traceback
@@ -67,15 +68,22 @@ class PluginRegistry:
     # GEV lifecycle hook
     def start_all(self) -> None:
         """Start plugin lifecycle hooks in discovery order."""
+        logger = logging.getLogger(__name__)
         for name, rec in self._plugins.items():
-            if not rec.sandboxed and not rec._loaded and rec.file and get_plugin_enabled(name):
-                self._ensure_loaded(rec)
-            if not callable(rec.start):
-                continue
             try:
+                if not rec.sandboxed and not rec._loaded and rec.file and get_plugin_enabled(name):
+                    self._ensure_loaded(rec)
+                if not callable(rec.start):
+                    continue
                 rec.start()
             except Exception as exc:
                 self._logger(f"Plugin '{name}' failed during start(): {exc}")
+                logger.warning(
+                    "Plugin '%s' failed during start(): %s",
+                    name,
+                    exc,
+                    exc_info=True,
+                )
 
     # GEV lifecycle hook
     def stop_all(self, timeout: float = 5.0) -> None:

@@ -1,13 +1,21 @@
 from __future__ import annotations
 
 import io
+import logging
+import os
+import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from core import guardrails
+from core.plugin_loader import PluginRecord, PluginRegistry
+from core.process_lifecycle import attach_kill_on_close_job
 from plugins import gev_plugin
 
 
@@ -344,3 +352,190 @@ def test_start_runtime_reports_exit_code_and_vite_output(
     assert popen_kwargs["errors"] == "replace"
     assert len(terminated) == 1
     assert gev_plugin._process is None
+
+
+def test_start_runtime_and_install_use_trusted_internal_subprocess_under_guards(
+    isolated_gev_runtime, monkeypatch, tmp_path
+):
+    terminated = isolated_gev_runtime
+    orig_run = subprocess.run
+    orig_popen = subprocess.Popen
+    monkeypatch.setattr(subprocess, "run", orig_run)
+    monkeypatch.setattr(subprocess, "Popen", orig_popen)
+    guardrails.install_subprocess_guards()
+
+    run_calls = []
+    popen_calls = []
+
+    class _FakeViteProcess:
+        def __init__(self):
+            self.returncode = None
+            self.stdout = io.StringIO("VITE v6.4.6 ready\n")
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    fake_proc = _FakeViteProcess()
+
+    def fake_original_run(command, **kwargs):
+        assert guardrails.is_trusted_internal() is True
+        run_calls.append((command, kwargs))
+        return type("CompletedProcess", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    def fake_original_popen(command, **kwargs):
+        assert guardrails.is_trusted_internal() is True
+        popen_calls.append((command, kwargs))
+        return fake_proc
+
+    monkeypatch.setattr(subprocess, "_original_run", fake_original_run, raising=False)
+    monkeypatch.setattr(subprocess, "_original_popen", fake_original_popen, raising=False)
+    monkeypatch.setattr(
+        gev_plugin,
+        "_gev_runtime",
+        lambda: ({"HOST": "127.0.0.1", "PORT": str(gev_plugin.GEV_PORT)}, "node.exe", "npm-cli.js"),
+    )
+    monkeypatch.setattr(
+        gev_plugin.socket,
+        "create_connection",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("not listening yet")),
+    )
+    monkeypatch.setattr(
+        gev_plugin, "urlopen", lambda *_args, **_kwargs: _HttpResponse()
+    )
+
+    (tmp_path / "package-lock.json").touch()
+    gev_plugin._install_gev_dependencies({"PATH": "test"}, "node.exe", "npm-cli.js")
+    assert len(run_calls) == 1
+    assert run_calls[0][0] == ["node.exe", "npm-cli.js", "ci"]
+
+    gev_plugin.start()
+
+    assert len(popen_calls) == 1
+    assert popen_calls[0][0][0] == "node.exe"
+    assert "--host" in popen_calls[0][0]
+    assert "127.0.0.1" in popen_calls[0][0]
+    assert str(gev_plugin.GEV_PORT) in popen_calls[0][0]
+    assert os.environ.get("JARVIS_GEV_PORT") == str(gev_plugin.GEV_PORT)
+    assert gev_plugin.is_starting_or_ready() is True
+    assert gev_plugin.wait_until_ready(timeout=1.0) is True
+
+    gev_plugin.stop()
+    assert gev_plugin.is_starting_or_ready() is False
+    assert "JARVIS_GEV_PORT" not in os.environ
+    assert terminated == [fake_proc]
+
+
+def test_attach_to_existing_job_is_idempotent_after_attach_kill_on_close_job():
+    vite_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(0.5)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    mcp_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(0.5)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        gev_plugin._attach_kill_on_close_job(vite_proc)
+        # McpStdioClient.start() calls attach_kill_on_close_job() first, then process_started=_attach_to_existing_job.
+        attach_kill_on_close_job(mcp_proc)
+        gev_plugin._attach_to_existing_job(mcp_proc)
+    finally:
+        for proc in (vite_proc, mcp_proc):
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=5)
+        gev_plugin._close_job_handle()
+
+
+def test_is_starting_or_ready_and_wait_until_ready_during_startup(
+    isolated_gev_runtime, monkeypatch
+):
+    monkeypatch.setattr(gev_plugin, "_starting", False)
+    monkeypatch.setattr(gev_plugin, "_started", False)
+    monkeypatch.setattr(
+        gev_plugin,
+        "urlopen",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("refused")),
+    )
+    assert gev_plugin.is_starting_or_ready() is False
+    assert gev_plugin.wait_until_ready(timeout=0.05) is False
+
+    entered_lock = threading.Event()
+    allow_finish = threading.Event()
+
+    def blocking_is_healthy():
+        entered_lock.set()
+        allow_finish.wait(timeout=2.0)
+        return True
+
+    monkeypatch.setattr(
+        gev_plugin.socket,
+        "create_connection",
+        lambda *_args, **_kwargs: _SocketConnection(),
+    )
+    monkeypatch.setattr(gev_plugin, "_gev_server_is_healthy", blocking_is_healthy)
+
+    worker = threading.Thread(target=gev_plugin.start, daemon=True)
+    worker.start()
+    assert entered_lock.wait(timeout=2.0)
+    assert gev_plugin.is_starting_or_ready() is True
+    assert gev_plugin.wait_until_ready(timeout=0.02) is False
+
+    allow_finish.set()
+    assert gev_plugin.wait_until_ready(timeout=2.0) is True
+    worker.join(timeout=2.0)
+    assert gev_plugin.is_starting_or_ready() is True
+
+
+def test_plugin_registry_start_all_logs_exception_to_python_logging(caplog):
+    logged = []
+    started = []
+
+    def failing_start():
+        raise PermissionError("Blocked: executable 'node.exe' is not whitelisted")
+
+    def healthy_start():
+        started.append("ok")
+
+    registry = PluginRegistry(
+        {
+            "gev": PluginRecord(
+                name="gev",
+                description="GEV",
+                run=lambda _params: "ok",
+                valid=True,
+                start=failing_start,
+                sandboxed=False,
+                _loaded=True,
+            ),
+            "other": PluginRecord(
+                name="other",
+                description="Other",
+                run=lambda _params: "ok",
+                valid=True,
+                start=healthy_start,
+                sandboxed=False,
+                _loaded=True,
+            ),
+        },
+        logger=logged.append,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="core.plugin_loader"):
+        registry.start_all()
+
+    assert started == ["ok"]
+    assert any("Plugin 'gev' failed during start()" in msg for msg in logged)
+    warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warning_records) == 1
+    assert "gev" in warning_records[0].getMessage()
+    assert "not whitelisted" in warning_records[0].getMessage()
+    assert warning_records[0].exc_info is not None

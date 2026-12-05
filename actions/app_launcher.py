@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
+from core.guardrails import trusted_internal_subprocess
+
 APP_LAUNCHER_ENV = "JARVIS_APP_LAUNCHER"
 ALLOWED_EXTENSIONS = frozenset({".exe", ".lnk", ".bat", ".msi"})
 SEARCH_TIMEOUT_SECONDS = 5.0
@@ -561,14 +563,15 @@ def launch_app(
         else:
             command = [str(launch_target), *arguments]
 
-        process = subprocess.Popen(
-            command,
-            cwd=str(launch_target.parent),
-            shell=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        with trusted_internal_subprocess():
+            process = subprocess.Popen(
+                command,
+                cwd=str(launch_target.parent),
+                shell=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
         try:
             return_code = process.wait(timeout=PROCESS_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
@@ -612,7 +615,7 @@ TOOL = {
         "Finds and launches an installed Windows application by name using a restricted "
         "search. Never accepts a path or arbitrary command. Every launch requires explicit "
         "user confirmation; apps outside trusted directories require confirmation for that "
-        "specific app. Do not use for games; use their Steam/Epic launcher. Optional args "
+        "specific app. Do not use for games; use game_launcher. Optional args "
         "are limited to --help for supported command-line apps."
     ),
     "parameters": {

@@ -6,7 +6,7 @@ import os
 import subprocess
 from typing import Any
 
-from core.guardrails import resolve_safe_path
+from core.guardrails import resolve_safe_path, trusted_internal_subprocess
 
 
 def open_terminal(parameters: dict[str, Any] | None = None, **_context: Any) -> str:
@@ -26,13 +26,14 @@ def open_terminal(parameters: dict[str, Any] | None = None, **_context: Any) -> 
     except (OSError, TypeError, ValueError) as exc:
         return f"The selected terminal working directory is invalid: {exc}"
     try:
-        process = subprocess.Popen(
-            ["cmd.exe"],
-            shell=False,
-            cwd=cwd,
-            creationflags=creation_flag,
-            close_fds=True,
-        )
+        with trusted_internal_subprocess():
+            process = subprocess.Popen(
+                ["cmd.exe"],
+                shell=False,
+                cwd=cwd,
+                creationflags=creation_flag,
+                close_fds=True,
+            )
     except OSError as exc:
         return f"Could not open the terminal ({type(exc).__name__})."
     return f"Opened a new interactive command prompt (PID {process.pid})."

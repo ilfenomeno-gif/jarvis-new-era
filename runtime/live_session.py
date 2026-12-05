@@ -149,11 +149,34 @@ async def _start_session_services(live) -> None:
             print(f"[Accessibility] {message}")
             live.ui.write_log(message)
 
+    def _on_confirm_result(title: str, outcome_text: str, ok: bool) -> None:
+        text_msg = str(outcome_text or "").strip() or str(title or "").strip()
+        hud = getattr(live, "_hud", None)
+        push_chat = getattr(hud, "push_chat", None)
+        write_log = getattr(live.ui, "write_log", None)
+        if ok:
+            asst = getattr(live, "_asst_name", "Jarvis")
+            if callable(push_chat):
+                push_chat("assistant", text_msg)
+            if callable(write_log):
+                write_log(f"{asst}: {text_msg}")
+        else:
+            err_msg = (
+                text_msg
+                if not title or title in text_msg
+                else f"{title}: {text_msg}"
+            )
+            if callable(push_chat):
+                push_chat("system", err_msg)
+            if callable(write_log):
+                write_log(f"ERR: {err_msg}")
+
     main.confirm_gate.bind(
         show=live.ui.show_confirm,
         hide=live.ui.hide_confirm,
         log=live.ui.write_log,
         keyed=getattr(live.ui, "process_voice_keyed_confirmation", False) is True,
+        on_result=_on_confirm_result,
     )
     main.set_trim_notifier(live.ui.write_log)
     from core.scheduler import get_scheduler

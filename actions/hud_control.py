@@ -176,7 +176,8 @@ TOOL = {
         "action=toggle_2d_safe (optional on=true|false) toggles the custom 2D Safe view; "
         "action=ring_action with target=" + "|".join(_RING_ACTIONS) + " executes any outer ring button. "
         "Also supports open_system/pick (" + "|".join(_SYSTEMS) + "), tour, run (" + "|".join(_SCENARIOS) + "), "
-        "say, set_task, top_view, map_view, reveal."
+        "say, set_task, top_view, map_view, and reveal (optional on=true|false; use action='reveal' "
+        "with on=true when the user says 'apri iris' or 'mostra iris' to reveal/restore the Iris HUD)."
     ),
     "risk_class": "read",
     "parameters": {

@@ -15,6 +15,8 @@ from pathlib import Path
 from urllib.error import URLError
 from urllib.request import urlopen
 
+from core.guardrails import trusted_internal_subprocess
+from core.process_lifecycle import attach_kill_on_close_job
 from plugins._gev_mcp_client import (
     McpClientError,
     McpStdioClient,
@@ -37,6 +39,7 @@ _historical_request_lock = threading.Lock()
 _process: subprocess.Popen[str] | None = None
 _process_lock = threading.Lock()
 _started = False
+_starting = False
 _ui = None
 _output_lines: deque[str] = deque(maxlen=200)
 _output_lock = threading.Lock()
@@ -294,6 +297,8 @@ def _gev_runtime() -> tuple[dict[str, str], str, str]:
     env["PATH"] = os.pathsep.join(
         part for part in (str(GEV_NODE_DIR), env.get("PATH", "")) if part
     )
+    env["HOST"] = "127.0.0.1"
+    env["PORT"] = str(GEV_PORT)
     expected = GEV_NODE_DIR / "node.exe"
     node_exe = expected.resolve()
     if not node_exe.is_file():
@@ -317,114 +322,59 @@ def _creation_options() -> dict[str, int]:
     return {}
 
 
-def _attach_kill_on_close_job(process: subprocess.Popen[str]) -> None:
+def _attach_kill_on_close_job(process: subprocess.Popen[str]) -> bool:
     """On Windows, terminate GEV and its descendants if Jarvis exits abruptly."""
-    global _job_handle, _job_kernel
-    if os.name != "nt":
-        return
-
-    import ctypes
-    from ctypes import wintypes
-
-    class IoCounters(ctypes.Structure):
-        _fields_ = [
-            ("ReadOperationCount", ctypes.c_ulonglong),
-            ("WriteOperationCount", ctypes.c_ulonglong),
-            ("OtherOperationCount", ctypes.c_ulonglong),
-            ("ReadTransferCount", ctypes.c_ulonglong),
-            ("WriteTransferCount", ctypes.c_ulonglong),
-            ("OtherTransferCount", ctypes.c_ulonglong),
-        ]
-
-    class BasicLimitInformation(ctypes.Structure):
-        _fields_ = [
-            ("PerProcessUserTimeLimit", ctypes.c_longlong),
-            ("PerJobUserTimeLimit", ctypes.c_longlong),
-            ("LimitFlags", wintypes.DWORD),
-            ("MinimumWorkingSetSize", ctypes.c_size_t),
-            ("MaximumWorkingSetSize", ctypes.c_size_t),
-            ("ActiveProcessLimit", wintypes.DWORD),
-            ("Affinity", ctypes.c_size_t),
-            ("PriorityClass", wintypes.DWORD),
-            ("SchedulingClass", wintypes.DWORD),
-        ]
-
-    class ExtendedLimitInformation(ctypes.Structure):
-        _fields_ = [
-            ("BasicLimitInformation", BasicLimitInformation),
-            ("IoInfo", IoCounters),
-            ("ProcessMemoryLimit", ctypes.c_size_t),
-            ("JobMemoryLimit", ctypes.c_size_t),
-            ("PeakProcessMemoryUsed", ctypes.c_size_t),
-            ("PeakJobMemoryUsed", ctypes.c_size_t),
-        ]
-
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-    kernel.CreateJobObjectW.restype = wintypes.HANDLE
-    kernel.SetInformationJobObject.argtypes = [
-        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD
-    ]
-    kernel.SetInformationJobObject.restype = wintypes.BOOL
-    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    kernel.AssignProcessToJobObject.restype = wintypes.BOOL
-    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel.CloseHandle.restype = wintypes.BOOL
-
-    job = kernel.CreateJobObjectW(None, None)
-    if not job:
-        raise ctypes.WinError(ctypes.get_last_error())
-
-    limits = ExtendedLimitInformation()
-    limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-    if not kernel.SetInformationJobObject(
-        job, 9, ctypes.byref(limits), ctypes.sizeof(limits)
-    ):
-        error = ctypes.get_last_error()
-        kernel.CloseHandle(job)
-        raise ctypes.WinError(error)
-
-    process_handle = wintypes.HANDLE(int(process._handle))
-    if not kernel.AssignProcessToJobObject(job, process_handle):
-        error = ctypes.get_last_error()
-        kernel.CloseHandle(job)
-        raise ctypes.WinError(error)
-
-    _job_handle = job
-    _job_kernel = kernel
+    return attach_kill_on_close_job(process)
 
 
 def _attach_to_existing_job(process: subprocess.Popen[str]) -> None:
-    """Keep the MCP Node child in the same kill-on-close job as Vite."""
-    if os.name != "nt" or _job_handle is None or _job_kernel is None:
+    """Keep the MCP Node child in the shared kill-on-close job (idempotent)."""
+    if os.name != "nt" or process is None:
         return
-    import ctypes
-    from ctypes import wintypes
-
-    _job_kernel.AssignProcessToJobObject.argtypes = [
-        wintypes.HANDLE,
-        wintypes.HANDLE,
-    ]
-    _job_kernel.AssignProcessToJobObject.restype = wintypes.BOOL
-    process_handle = wintypes.HANDLE(int(process._handle))
-    if not _job_kernel.AssignProcessToJobObject(_job_handle, process_handle):
-        raise ctypes.WinError(ctypes.get_last_error())
+    attach_kill_on_close_job(process)
 
 
 def _close_job_handle() -> None:
     global _job_handle, _job_kernel
-    if _job_handle is not None and _job_kernel is not None:
-        _job_kernel.CloseHandle(_job_handle)
     _job_handle = None
     _job_kernel = None
 
 
+def is_starting_or_ready() -> bool:
+    """Return True while GEV startup is in progress or its server runtime is running."""
+    if _starting:
+        return True
+    if _started:
+        process = _process
+        if process is None or process.poll() is None:
+            return True
+    return False
+
+
+def wait_until_ready(timeout: float = STARTUP_TIMEOUT_SEC) -> bool:
+    """Wait up to *timeout* seconds for GEV startup to complete and pass health check."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    if _starting:
+        remaining = max(0.0, deadline - time.monotonic())
+        if not _startup_finished.wait(remaining):
+            return False
+    if _started:
+        process = _process
+        if process is not None and process.poll() is not None:
+            return False
+        return _gev_server_is_healthy()
+    return _gev_server_is_healthy()
+
+
 # GEV lifecycle hook
 def start() -> None:
+    global _starting
+    _starting = True
     _startup_finished.clear()
     try:
         _start_runtime()
     finally:
+        _starting = False
         _startup_finished.set()
 
 
@@ -435,15 +385,16 @@ def _install_gev_dependencies(env: dict[str, str], node_exe: str, npm_cli: str) 
 
     _log("GEV: primo avvio, installo le dipendenze bloccate da package-lock.json con npm ci...")
     try:
-        result = subprocess.run(
-            [node_exe, npm_cli, "ci"],
-            cwd=GEV_DIR,
-            env=env,
-            timeout=INSTALL_TIMEOUT_SEC,
-            capture_output=True,
-            text=True,
-            **_creation_options(),
-        )
+        with trusted_internal_subprocess():
+            result = subprocess.run(
+                [node_exe, npm_cli, "ci"],
+                cwd=GEV_DIR,
+                env=env,
+                timeout=INSTALL_TIMEOUT_SEC,
+                capture_output=True,
+                text=True,
+                **_creation_options(),
+            )
     except subprocess.TimeoutExpired as exc:
         output = "\n".join(
             part for part in (
@@ -461,139 +412,149 @@ def _install_gev_dependencies(env: dict[str, str], node_exe: str, npm_cli: str) 
 
 def _start_runtime() -> None:
     """Install locked GEV dependencies if needed and start its local Vite server."""
-    global _output_reader, _process, _started, _mcp_client, _mcp_start_error
+    global _output_reader, _process, _started, _starting, _mcp_client, _mcp_start_error
 
-    with _process_lock:
-        if _started:
-            return
-        if not GEV_DIR.is_dir():
-            raise FileNotFoundError(f"GEV: checkout non trovata: {GEV_DIR}")
+    _starting = True
+    _startup_finished.clear()
+    try:
+        with _process_lock:
+            if _started:
+                return
+            if not GEV_DIR.is_dir():
+                raise FileNotFoundError(f"GEV: checkout non trovata: {GEV_DIR}")
 
-        server_is_external = _port_is_listening()
-        if server_is_external and not _gev_server_is_healthy():
-            message = (
-                f"GEV: la porta {GEV_PORT} è occupata da un servizio che non "
-                "ha superato l'health check di God's Eye View; il processo "
-                "esistente non verrà terminato."
-            )
-            _log(message)
-            raise RuntimeError(message)
-
-        env, node_exe, npm_cli = _gev_runtime()
-        creation_options = _creation_options()
-
-        if not (GEV_DIR / "node_modules").is_dir():
-            _install_gev_dependencies(env, node_exe, npm_cli)
-
-        vite_cli = GEV_DIR / "node_modules" / "vite" / "bin" / "vite.js"
-        if not vite_cli.is_file():
-            raise FileNotFoundError(f"GEV: vite.js non trovato dopo install: {vite_cli}")
-
-        if not server_is_external and _port_is_listening():
-            server_is_external = _gev_server_is_healthy()
-            if not server_is_external:
+            server_is_external = _port_is_listening()
+            if server_is_external and not _gev_server_is_healthy():
                 message = (
-                    f"GEV: la porta {GEV_PORT} è stata occupata durante "
-                    "l'avvio da un servizio che non ha superato l'health "
-                    "check di God's Eye View; il processo esistente non "
-                    "verrà terminato."
+                    f"GEV: la porta {GEV_PORT} è occupata da un servizio che non "
+                    "ha superato l'health check di God's Eye View; il processo "
+                    "esistente non verrà terminato."
                 )
                 _log(message)
                 raise RuntimeError(message)
 
-        if server_is_external:
-            _log(
-                f"GEV: riuso il server God's Eye View esistente su "
-                f"{GEV_HEALTH_URL}; il processo non è gestito da JARVIS."
-            )
-        else:
-            with _output_lock:
-                _output_lines.clear()
+            env, node_exe, npm_cli = _gev_runtime()
+            creation_options = _creation_options()
 
-            command = [
-                node_exe,
-                str(vite_cli),
-                "--host", "127.0.0.1",
-                "--port", str(GEV_PORT),
-                "--strictPort",
-            ]
-            try:
-                _process = subprocess.Popen(
-                    command,
-                    cwd=GEV_DIR,
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                    **creation_options,
-                )
-                _attach_kill_on_close_job(_process)
-                _output_reader = threading.Thread(
-                    target=_read_output,
-                    args=(_process,),
-                    name="gev-output",
-                    daemon=True,
-                )
-                _output_reader.start()
+            if not (GEV_DIR / "node_modules").is_dir():
+                _install_gev_dependencies(env, node_exe, npm_cli)
 
-                deadline = time.monotonic() + STARTUP_TIMEOUT_SEC
-                while True:
-                    if _process.poll() is not None:
-                        if _output_reader is not None:
-                            _output_reader.join()
-                        output = _process_output() or "(output vuoto)"
-                        raise RuntimeError(
-                            f"GEV: il server è terminato con exit code "
-                            f"{_process.returncode}.\nstdout/stderr:\n{output}"
+            vite_cli = GEV_DIR / "node_modules" / "vite" / "bin" / "vite.js"
+            if not vite_cli.is_file():
+                raise FileNotFoundError(f"GEV: vite.js non trovato dopo install: {vite_cli}")
+
+            if not server_is_external and _port_is_listening():
+                server_is_external = _gev_server_is_healthy()
+                if not server_is_external:
+                    message = (
+                        f"GEV: la porta {GEV_PORT} è stata occupata durante "
+                        "l'avvio da un servizio che non ha superato l'health "
+                        "check di God's Eye View; il processo esistente non "
+                        "verrà terminato."
+                    )
+                    _log(message)
+                    raise RuntimeError(message)
+
+            if server_is_external:
+                _log(
+                    f"GEV: riuso il server God's Eye View esistente su "
+                    f"{GEV_HEALTH_URL}; il processo non è gestito da JARVIS."
+                )
+            else:
+                with _output_lock:
+                    _output_lines.clear()
+
+                command = [
+                    node_exe,
+                    str(vite_cli),
+                    "--host", "127.0.0.1",
+                    "--port", str(GEV_PORT),
+                    "--strictPort",
+                ]
+                try:
+                    with trusted_internal_subprocess():
+                        _process = subprocess.Popen(
+                            command,
+                            cwd=GEV_DIR,
+                            env=env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            bufsize=1,
+                            **creation_options,
                         )
-                    if _gev_server_is_healthy():
-                        break
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            f"GEV: health check non riuscito entro "
-                            f"{STARTUP_TIMEOUT_SEC}s.\nstdout/stderr:\n"
-                            f"{_process_output() or '(output vuoto)'}"
-                        )
-                    time.sleep(1)
-            except Exception:
-                if _process is not None:
-                    _terminate_process(_process)
-                _close_job_handle()
-                _process = None
-                _started = False
-                raise
+                    _attach_kill_on_close_job(_process)
+                    _output_reader = threading.Thread(
+                        target=_read_output,
+                        args=(_process,),
+                        name="gev-output",
+                        daemon=True,
+                    )
+                    _output_reader.start()
 
-        _started = True
-        _mcp_start_error = None
-        mcp_cli = GEV_DIR / "server" / "mcp" / "stdio.js"
-        if not mcp_cli.is_file():
-            _mcp_start_error = f"GEV MCP entrypoint not found: {mcp_cli}"
-            _log(f"GEV MCP: avvio non riuscito: {_mcp_start_error}")
-        else:
-            try:
-                mcp_client = McpStdioClient(
-                    [node_exe, str(mcp_cli), "--api-base", GEV_HEALTH_URL],
-                    GEV_DIR,
-                    _log,
-                    process_started=_attach_to_existing_job,
-                )
-                mcp_client.start()
-                _mcp_client = mcp_client
-            except Exception as exc:
-                _mcp_start_error = str(exc)
+                    deadline = time.monotonic() + STARTUP_TIMEOUT_SEC
+                    while True:
+                        if _process.poll() is not None:
+                            if _output_reader is not None:
+                                _output_reader.join()
+                            output = _process_output() or "(output vuoto)"
+                            raise RuntimeError(
+                                f"GEV: il server è terminato con exit code "
+                                f"{_process.returncode}.\nstdout/stderr:\n{output}"
+                            )
+                        if _gev_server_is_healthy():
+                            break
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"GEV: health check non riuscito entro "
+                                f"{STARTUP_TIMEOUT_SEC}s.\nstdout/stderr:\n"
+                                f"{_process_output() or '(output vuoto)'}"
+                            )
+                        time.sleep(1)
+                except Exception:
+                    if _process is not None:
+                        _terminate_process(_process)
+                    _close_job_handle()
+                    _process = None
+                    _started = False
+                    raise
+
+            _started = True
+            os.environ["JARVIS_GEV_PORT"] = str(GEV_PORT)
+            _mcp_start_error = None
+            mcp_cli = GEV_DIR / "server" / "mcp" / "stdio.js"
+            if not mcp_cli.is_file():
+                _mcp_start_error = f"GEV MCP entrypoint not found: {mcp_cli}"
                 _log(f"GEV MCP: avvio non riuscito: {_mcp_start_error}")
-        _log(f"GEV: pronto su {GEV_HEALTH_URL}")
+            else:
+                try:
+                    mcp_client = McpStdioClient(
+                        [node_exe, str(mcp_cli), "--api-base", GEV_HEALTH_URL],
+                        GEV_DIR,
+                        _log,
+                        process_started=_attach_to_existing_job,
+                    )
+                    mcp_client.start()
+                    _mcp_client = mcp_client
+                except Exception as exc:
+                    _mcp_start_error = str(exc)
+                    _log(f"GEV MCP: avvio non riuscito: {_mcp_start_error}")
+            _log(f"GEV: pronto su {GEV_HEALTH_URL}")
+    finally:
+        _starting = False
+        _startup_finished.set()
 
 
 # GEV lifecycle hook
 def stop() -> None:
     """Stop the local GEV subprocess; repeated calls are harmless."""
-    global _process, _started, _output_reader, _mcp_client
+    global _process, _started, _starting, _output_reader, _mcp_client
 
     with _process_lock:
+        _starting = False
+        os.environ.pop("JARVIS_GEV_PORT", None)
         mcp_client = _mcp_client
         _mcp_client = None
         if mcp_client is not None:

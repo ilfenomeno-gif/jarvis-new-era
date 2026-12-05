@@ -482,15 +482,17 @@ class _HudOverlay(QWidget):
     """Base for manually positioned HUD overlays that repaint uncovered parent regions."""
 
     def hideEvent(self, e):
-        parent = self.parentWidget()
-        if parent is not None:
-            parent.update(self.geometry())
+        if not self.isWindow():
+            parent = self.parentWidget()
+            if parent is not None:
+                parent.update(self.geometry())
         super().hideEvent(e)
 
     def closeEvent(self, e):
-        parent = self.parentWidget()
-        if parent is not None:
-            parent.update(self.geometry())
+        if not self.isWindow():
+            parent = self.parentWidget()
+            if parent is not None:
+                parent.update(self.geometry())
         super().closeEvent(e)
 
 
@@ -502,6 +504,15 @@ class ConfirmBanner(_HudOverlay):
 
     def __init__(self, title: str, detail: str, parent=None):
         super().__init__(parent)
+        if isinstance(parent, QWidget):
+            self.setWindowFlags(
+                Qt.WindowType.Tool
+                | Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.WindowStaysOnTopHint
+                | Qt.WindowType.WindowDoesNotAcceptFocus
+            )
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
             ConfirmBanner {{
@@ -541,6 +552,7 @@ class ConfirmBanner(_HudOverlay):
         yes.setFixedHeight(32)
         yes.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
         yes.setCursor(Qt.CursorShape.PointingHandCursor)
+        yes.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         yes.setStyleSheet(f"""
             QPushButton {{ background: transparent; color: {C.ACC};
                 border: 1px solid {C.ACC}; border-radius: 3px; }}
@@ -553,6 +565,7 @@ class ConfirmBanner(_HudOverlay):
         no.setFixedHeight(32)
         no.setFont(QFont("Courier New", 9))
         no.setCursor(Qt.CursorShape.PointingHandCursor)
+        no.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         no.setStyleSheet(f"""
             QPushButton {{ background: transparent; color: {C.TEXT_MED};
                 border: 1px solid {C.BORDER}; border-radius: 3px; }}
@@ -563,7 +576,6 @@ class ConfirmBanner(_HudOverlay):
         lay.addLayout(row)
 
         no.setDefault(True)
-        no.setFocus()
 
 
 class MemoryOverlay(_HudOverlay):

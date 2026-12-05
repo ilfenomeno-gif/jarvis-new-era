@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -70,7 +71,7 @@ def terminal_assistant(parameters: dict[str, Any] | None = None, **_context: Any
 
         if action == "create_python":
             res = terminal_helper.create_python_program(
-                filename=str(values.get("filename") or ""),
+                filename=str(values.get("filename") or f"script_{time.strftime('%Y%m%d_%H%M%S')}"),
                 code=str(values.get("code") or ""),
                 directory=values.get("directory") or values.get("cwd"),
                 run_after=bool(values.get("run_after", False)),
@@ -111,8 +112,9 @@ TOOL = {
         "Terminal productivity assistant across the PC: find_files by pattern/extension, "
         "find_executable (where/PATH/Program Files), run quick_command in PowerShell/CMD "
         "(destructive commands require confirmed=true), create_python script with syntax check "
-        "(default workspace Documents/Jarvis/Workspace unless directory is given), run_python, "
-        "and system_info."
+        "(every script is saved in the project folder C:\\Users\\PC\\Desktop\\jarvis.py, also when the user says Desktop; directory may otherwise be Documenti/Downloads or a path), "
+        "run_python, and system_info. To create a script you MUST write the full source in 'code' yourself "
+        "(pick the filename if the user gave none, set run_after=true to run and verify it); never ask the user for code."
     ),
     "parameters": {
         "type": "OBJECT",

@@ -9,6 +9,8 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
+from core.diagnostic_events import emit_event
+
 _REQUIREMENT = re.compile(
     r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)"
     r"(\[[A-Za-z0-9,._-]+\])?"
@@ -73,6 +75,14 @@ def install_requirement(
         raise DependencyInstallError(
             "The requested package is not an allowed project requirement."
         )
+    emit_event(
+        "package_install_started",
+        "info",
+        "Installazione di una dipendenza approvata avviata.",
+        source="packages.dependency_installer",
+        metrics={"requirement": requirement},
+        tags=("package", "install"),
+    )
     requirements_path = Path(requirements_path).resolve()
     project_root = requirements_path.parent
     venv_root = project_root / ".venv"
@@ -89,6 +99,14 @@ def install_requirement(
         try:
             Path(sys.executable).resolve().relative_to(venv_root.resolve())
         except ValueError as exc:
+            emit_event(
+                "package_install_failed",
+                "error",
+                "Ambiente virtuale del progetto non trovato; installazione non eseguita.",
+                source="packages.dependency_installer",
+                metrics={"requirement": requirement, "error_type": "venv_missing"},
+                tags=("package", "install"),
+            )
             raise DependencyInstallError(
                 f"Project virtual environment not found at {venv_root}; "
                 "install was not attempted with a global Python."
@@ -110,14 +128,41 @@ def install_requirement(
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
+        emit_event(
+            "package_install_failed",
+            "error",
+            "Installazione della dipendenza non riuscita.",
+            source="packages.dependency_installer",
+            metrics={"requirement": requirement, "error_type": type(exc).__name__},
+            tags=("package", "install"),
+        )
         raise DependencyInstallError(
             f"Installation of {requirement} failed ({type(exc).__name__})."
         ) from exc
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip()[:500]
+        emit_event(
+            "package_install_failed",
+            "error",
+            "pip ha restituito un errore durante l'installazione della dipendenza.",
+            source="packages.dependency_installer",
+            metrics={
+                "requirement": requirement,
+                "return_code": completed.returncode,
+            },
+            tags=("package", "install"),
+        )
         raise DependencyInstallError(
             f"Installation of {requirement} failed: {detail or 'pip returned an error.'}"
         )
+    emit_event(
+        "package_install_succeeded",
+        "info",
+        "Installazione della dipendenza completata.",
+        source="packages.dependency_installer",
+        metrics={"requirement": requirement},
+        tags=("package", "install"),
+    )
 
 
 def install_missing_module(

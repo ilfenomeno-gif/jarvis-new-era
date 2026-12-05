@@ -1639,6 +1639,33 @@ class NativeJarvisHud(QWidget):
         if action == "map_view":
             self.set_hud_visible(True)
             return True
+        if action == "reveal":
+            on = kwargs.get("on")
+            if on is False:
+                self._log_label.setText("Iris · modalità compatta attiva.")
+                return True
+            self._restore_btn.setVisible(False)
+            for panel in (
+                getattr(self, "_cockpit_left", None),
+                getattr(self, "_cockpit_right", None),
+                getattr(self, "_chat_panel", None),
+            ):
+                if panel is not None:
+                    panel.setVisible(True)
+            if (
+                hasattr(self, "_low_cpu_btn")
+                and on is True
+                and self._low_cpu_btn.isChecked()
+            ):
+                self._low_cpu_btn.setChecked(False)
+            if self.html_center is not None:
+                is_2d_safe = bool(
+                    hasattr(self, "_low_cpu_btn") and self._low_cpu_btn.isChecked()
+                )
+                self.html_center.set_paused(is_2d_safe)
+            self.open_system(None)
+            self._log_label.setText("Iris · HUD attiva in primo piano.")
+            return True
         if action == "open_ring":
             ring = kwargs.get("ring")
             section = kwargs.get("section")

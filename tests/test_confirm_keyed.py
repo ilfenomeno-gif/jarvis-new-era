@@ -376,3 +376,237 @@ def test_missing_local_stt_preserves_hud_confirmation(keyed_gate, monkeypatch):
     assert confirm.pending_title() == "target"
     assert executed == []
     confirm.resolve(False, key=shown[0][0])
+
+
+def test_resolve_from_chat_handles_none_hud_required_and_ordinary(keyed_gate):
+    shown, hidden = keyed_gate
+    assert confirm.resolve_from_chat(True) == (False, "none")
+
+    executed = []
+    confirm.request("process-master-kill", "Kill proc", "pid 1", lambda: executed.append("killed") or "ok")
+    proc_token = shown[-1][0]
+    assert confirm.resolve_from_chat(True) == (False, "hud_required")
+    assert confirm.pending_title() == "Kill proc"
+    assert executed == []
+    confirm.resolve(False, key=proc_token)
+
+    done = threading.Event()
+    confirm.request(
+        "action-open",
+        "Approve action: terminal_open",
+        "terminal_open: {}",
+        lambda: (executed.append("opened"), done.set(), "Opened PID 42")[-1],
+    )
+    ok, title = confirm.resolve_from_chat(True)
+    assert ok is True
+    assert title == "Approve action: terminal_open"
+    assert done.wait(2)
+    assert executed == ["opened"]
+    assert confirm.pending_title() == ""
+    assert len(hidden) == 2
+
+
+def test_bind_on_result_reports_success_context_changed_cancel_and_error(monkeypatch):
+    monkeypatch.setattr(confirm, "_pending", None)
+    monkeypatch.setattr(confirm, "_show_cb", None)
+    monkeypatch.setattr(confirm, "_hide_cb", None)
+    monkeypatch.setattr(confirm, "_log_cb", None)
+    monkeypatch.setattr(confirm, "_result_cb", None)
+    monkeypatch.setattr(confirm, "_keyed_bind", False)
+
+    shown, results = [], []
+    done = threading.Event()
+    confirm.bind(
+        lambda *args: shown.append(args),
+        lambda _k: None,
+        keyed=True,
+        on_result=lambda title, msg, ok: (results.append((title, msg, ok)), done.set()),
+    )
+    try:
+        confirm.request("k1", "T1", "", lambda: "Launched!")
+        confirm.resolve(True, key=shown[-1][0])
+        assert done.wait(2)
+        assert results[-1] == ("T1", "Launched!", True)
+
+        done.clear()
+        confirm.request("k2", "T2", "", lambda: "Active window changed after approval; action cancelled.")
+        confirm.resolve(True, key=shown[-1][0])
+        assert done.wait(2)
+        assert results[-1] == ("T2", "Active window changed after approval; action cancelled.", False)
+
+        done.clear()
+        confirm.request("k3", "T3", "", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+        confirm.resolve(True, key=shown[-1][0])
+        assert done.wait(2)
+        assert results[-1][0] == "T3" and results[-1][2] is False and "boom" in results[-1][1]
+
+        done.clear()
+        confirm.request("k4", "T4", "", lambda: "ok")
+        confirm.resolve(False, key=shown[-1][0])
+        assert done.wait(2)
+        assert results[-1][0] == "T4" and results[-1][2] is False
+    finally:
+        with confirm._lock:
+            confirm._pending = None
+
+
+def test_confirm_banner_top_level_non_activating_and_centered(monkeypatch):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QApplication, QPushButton, QWidget
+    from ui_components.overlays import ConfirmBanner
+    import ui
+
+    app = QApplication.instance() or QApplication([])
+    parent = QWidget()
+    parent.setGeometry(100, 120, 800, 600)
+    banner = ConfirmBanner("Approve action: terminal_open", "detail", parent=parent)
+    try:
+        flags = banner.windowFlags()
+        assert bool(flags & Qt.WindowType.Tool)
+        assert bool(flags & Qt.WindowType.FramelessWindowHint)
+        assert bool(flags & Qt.WindowType.WindowStaysOnTopHint)
+        assert bool(flags & Qt.WindowType.WindowDoesNotAcceptFocus)
+        assert banner.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        assert banner.focusPolicy() == Qt.FocusPolicy.NoFocus
+        buttons = banner.findChildren(QPushButton)
+        assert len(buttons) == 2
+        assert all(btn.focusPolicy() == Qt.FocusPolicy.NoFocus for btn in buttons)
+
+        win_stub = SimpleNamespace(centralWidget=lambda: parent)
+        ui.MainWindow._centre_overlay(win_stub, banner)
+        assert banner.x() >= 100 and banner.y() >= 120
+    finally:
+        banner.close()
+        parent.close()
+        app.processEvents()
+
+
+def test_process_text_command_resolves_hud_and_cloud_pending_without_loop(keyed_gate):
+    import main
+
+    shown, _ = keyed_gate
+    live = object.__new__(main.JarvisLive)
+    logs, chats, idle_calls, sent_live = [], [], [], []
+    live._hud = SimpleNamespace(push_chat=lambda r, m: chats.append((r, m)))
+    live.ui = SimpleNamespace(write_log=logs.append, muted=True, set_state=lambda _s: None)
+    live._asst_name = "Iris"
+    live._brain_router = SimpleNamespace(backend="gemini")
+    live._local_pending_confirmation = None
+    live._loop = None
+    live._user_turn_id = 0
+    live._last_user_text = ""
+    live._current_queue_task_id = lambda: "task-1"
+    live._queue_task_is_active = lambda _tid: True
+    live._set_task_idle_for_command = lambda idle, task_id=None: idle_calls.append((idle, task_id))
+    live._send_live_text_content = lambda *a, **kw: sent_live.append((a, kw))
+
+    executed = threading.Event()
+    confirm.request("open-term", "Approve action: terminal_open", "cmd", lambda: (executed.set(), "PID 99")[-1])
+    live._process_text_command("confermo")
+    assert executed.wait(2)
+    assert live._last_user_text == "confermo"
+    assert live._user_turn_id == 1
+    assert idle_calls[-1] == (True, "task-1")
+    assert sent_live == []
+    assert any("Conferma ricevuta" in msg for msg in logs)
+    assert any(role == "assistant" and "Conferma ricevuta" in msg for role, msg in chats)
+
+    # process-master-* must stay on HUD and inform user
+    confirm.request("process-master-1", "Kill proc", "pid", lambda: "done")
+    proc_token = shown[-1][0]
+    live._process_text_command("confermo")
+    assert confirm.pending_title() == "Kill proc"
+    assert any("pop-up sulla HUD" in msg for _, msg in chats)
+    confirm.resolve(False, key=proc_token)
+
+    # Cloud _local_pending_confirmation for non-open_app_via_terminal tools cancels cleanly
+    live._local_pending_confirmation = {"id": "1", "name": "terminal_run", "args": {"command": "echo hi"}}
+    live._process_text_command("annulla")
+    assert live._local_pending_confirmation is None
+    assert idle_calls[-1] == (True, "task-1")
+    assert any("Azione annullata" in msg for _, msg in chats)
+
+
+def test_tool_dispatcher_routes_ordinary_destructive_registry_actions_to_hud_gate(keyed_gate, monkeypatch):
+    from runtime import tool_dispatcher
+    import main
+
+    shown, _ = keyed_gate
+    monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "1")
+    live = object.__new__(main.JarvisLive)
+    live._action_registry = SimpleNamespace(has=lambda name: name == "app_launcher")
+    live._action_requires_confirmation = lambda name, _args=None: name == "app_launcher"
+    fc = SimpleNamespace(id="1", name="app_launcher", args={"name": "notepad", "confirmed": True})
+
+    gated_args, resp = tool_dispatcher._apply_pre_execution_gates(
+        live, fc, "app_launcher", dict(fc.args), user_confirmed=False,
+    )
+    assert resp is None
+    assert "confirmed" not in gated_args
+    assert shown == []  # HUD prompt happens inside ActionRegistry.run() -> _request_hud_approval()
+
+
+def test_live_session_binds_on_result_with_dynamic_assistant_name(monkeypatch):
+    import asyncio
+    from runtime import live_session
+
+    monkeypatch.setattr(confirm, "_pending", None)
+    monkeypatch.setattr(confirm, "_show_cb", None)
+    monkeypatch.setattr(confirm, "_hide_cb", None)
+    monkeypatch.setattr(confirm, "_log_cb", None)
+    monkeypatch.setattr(confirm, "_result_cb", None)
+    monkeypatch.setattr(confirm, "_keyed_bind", False)
+
+    logs, chats = [], []
+    live = SimpleNamespace(
+        _asst_name="Iris",
+        _proactive=SimpleNamespace(start=lambda: None),
+        _task_orchestrator=SimpleNamespace(start=lambda: asyncio.sleep(0)),
+        _relay_task_events=lambda: asyncio.sleep(0),
+        _sync_hud_plugins=lambda: None,
+        _deliver_scheduled_task=lambda _t: None,
+        _on_phone_connected=lambda: None,
+        _action_registry=SimpleNamespace(),
+        _process_dashboard_commands=lambda: asyncio.sleep(0),
+        _background_tasks=set(),
+        _hud=SimpleNamespace(push_chat=lambda r, m: chats.append((r, m)), say=lambda *_a, **_kw: None),
+        ui=SimpleNamespace(
+            show_confirm=lambda *_a: None,
+            hide_confirm=lambda *_a: None,
+            write_log=logs.append,
+            process_voice_keyed_confirmation=True,
+        ),
+    )
+
+    fake_main = SimpleNamespace(
+        accessibility_hotkeys_enabled=lambda: False,
+        confirm_gate=confirm,
+        set_trim_notifier=lambda _fn: None,
+        audio_devices=SimpleNamespace(configure=lambda *_a: None, prefetch=lambda: None),
+        SEND_SAMPLE_RATE=16000,
+        RECEIVE_SAMPLE_RATE=24000,
+    )
+    monkeypatch.setattr("runtime.live_session._main", lambda: fake_main)
+    monkeypatch.setattr("ui_components.hud_host.use_html_hud", lambda: False)
+    monkeypatch.setattr("core.scheduler.get_scheduler", lambda: SimpleNamespace(start=lambda _cb: None))
+
+    async def _run():
+        await live_session._start_session_services(live)
+
+    asyncio.run(_run())
+    try:
+        assert callable(confirm._result_cb)
+        confirm._result_cb("Approve action: terminal_open", "Opened PID 10", True)
+        assert ("assistant", "Opened PID 10") in chats
+        assert "Iris: Opened PID 10" in logs
+        confirm._result_cb("Approve action: study_whiteboard", "Active window changed after approval; action cancelled.", False)
+        assert ("system", "Approve action: study_whiteboard: Active window changed after approval; action cancelled.") in chats
+        assert any(m.startswith("ERR:") and "Active window changed" in m for m in logs)
+    finally:
+        for t in list(live._background_tasks):
+            t.cancel()
+        with confirm._lock:
+            confirm._pending = None
+        confirm._result_cb = None
+
+

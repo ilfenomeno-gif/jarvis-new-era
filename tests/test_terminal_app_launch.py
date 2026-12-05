@@ -190,3 +190,21 @@ def test_fifo_moves_on_while_process_launch_is_blocked(monkeypatch):
         live._command_fifo.put(None)
         worker.join(timeout=3)
     assert not worker.is_alive()
+
+
+def test_open_app_via_terminal_uses_trusted_internal_subprocess(monkeypatch):
+    from core import guardrails
+
+    seen = []
+
+    def fake_popen(cmd, **kwargs):
+        seen.append((cmd, guardrails.is_trusted_internal()))
+        return SimpleNamespace(pid=321)
+
+    monkeypatch.setattr(launch.os, "name", "nt")
+    monkeypatch.setattr(launch.subprocess, "Popen", fake_popen)
+    out = launch.open_app_via_terminal({"command": "start notepad", "confirmed": True})
+    assert "start notepad" in out
+    assert seen == [(["cmd.exe", "/c", "start", "", "notepad"], True)]
+    assert not guardrails.is_trusted_internal()
+

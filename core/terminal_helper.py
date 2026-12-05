@@ -41,8 +41,9 @@ _MAX_OUTPUT_CHARS = 12_000
 
 
 def default_workspace_dir() -> Path:
-    """Return the default workspace directory for Jarvis-created Python scripts."""
-    return Path.home() / "Documents" / "Jarvis" / "Workspace"
+    """All Jarvis-created Python projects live in Desktop\\jarvis.py."""
+    desktop = _known_folder("Desktop") or Path.home() / "Desktop"
+    return desktop / "jarvis.py"
 
 
 def is_destructive_command(command: str) -> tuple[bool, str]:
@@ -227,13 +228,47 @@ def run_terminal_command(
     }
 
 
+def _known_folder(directory: str | None) -> Path | None:
+    """Map names like 'Desktop'/'Scrivania'/'Documenti' to the real user folder (OneDrive-aware)."""
+    aliases = {
+        "desktop": "B4BFCC3A-DB2C-424C-B029-7FE99A87C641", "scrivania": "B4BFCC3A-DB2C-424C-B029-7FE99A87C641",
+        "documents": "FDD39AD0-238F-46AF-ADB4-6C85480369C7", "documenti": "FDD39AD0-238F-46AF-ADB4-6C85480369C7",
+        "downloads": "374DE290-123F-4565-9164-39C4925E467B",
+    }
+    key = str(directory or "").strip().strip("\\/").casefold()
+    folder_id = aliases.get(key)
+    if folder_id is None:
+        return None
+    fallback = Path.home() / ("Desktop" if folder_id.startswith("B4BF") else "Documents")
+    if os.name != "nt":
+        return fallback
+    import ctypes
+    import uuid
+
+    class _Guid(ctypes.Structure):
+        _fields_ = [("a", ctypes.c_ulong), ("b", ctypes.c_ushort), ("c", ctypes.c_ushort), ("d", ctypes.c_ubyte * 8)]
+
+    parsed = uuid.UUID(folder_id)
+    guid = _Guid(parsed.time_low, parsed.time_mid, parsed.time_hi_version, (ctypes.c_ubyte * 8)(*parsed.bytes[8:]))
+    out = ctypes.c_wchar_p()
+    if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(out)) == 0 and out.value:
+        return Path(out.value)
+    return fallback
+
+
 def _resolve_script_path(filename: str, directory: str | None) -> Path:
     clean_name = Path(str(filename or "").strip()).name
     if not clean_name or clean_name in {".", ".."} or clean_name != str(filename).strip():
         raise ValueError("filename must be a plain file name without path separators or '..'.")
     if not clean_name.endswith(".py"):
         clean_name += ".py"
-    target_dir = Path(directory).expanduser().resolve() if directory else default_workspace_dir()
+    key = str(directory or "").strip().strip("\\/").casefold()
+    if key in {"desktop", "scrivania"}:
+        target_dir = default_workspace_dir()  # a script "on the desktop" goes in the jarvis.py project folder
+    else:
+        target_dir = _known_folder(directory) or (
+            Path(directory).expanduser().resolve() if directory else default_workspace_dir()
+        )
     target = resolve_safe_path(target_dir / clean_name)
     target.parent.mkdir(parents=True, exist_ok=True)
     return target
@@ -249,13 +284,19 @@ def create_python_program(
 ) -> dict[str, Any]:
     """Validate Python syntax, write a script to disk, and optionally execute it."""
     if not isinstance(code, str) or not code.strip():
-        raise ValueError("code must not be empty.")
+        raise ValueError(
+            "code must not be empty: write the complete Python source yourself in the 'code' "
+            "parameter (e.g. for a counter 1..100: for i in range(1, 101): print(i)) and call "
+            "create_python again. Do not ask the user for the code or the file name."
+        )
     try:
         ast.parse(code)
     except SyntaxError as exc:
         raise ValueError(f"Python syntax error at line {exc.lineno}: {exc.msg}") from exc
 
     script_path = _resolve_script_path(filename, directory)
+    if _PAUSE_MARKER not in code:
+        code = code.rstrip("\n") + "\n" + _PAUSE_FOOTER
     script_path.write_text(code, encoding="utf-8")
 
     payload: dict[str, Any] = {
@@ -268,7 +309,35 @@ def create_python_program(
         exec_res = run_python_file(script_path, args=args, cwd=str(script_path.parent), timeout=timeout)
         payload["execution"] = exec_res
         payload["ok"] = exec_res["ok"]
+        if exec_res["ok"] and os.environ.get("JARVIS_OPEN_CONSOLE", "1") != "0":
+            payload["console_window"] = _open_console_window(script_path, args)
     return payload
+
+
+_PAUSE_MARKER = "# jarvis-pause"
+_PAUSE_FOOTER = (
+    f"\n{_PAUSE_MARKER}: the console stays open until the user presses a key\n"
+    "import sys as _sys\n"
+    "if _sys.stdin is not None and _sys.stdin.isatty() and not __import__('os').environ.get('JARVIS_HEADLESS'):\n"
+    "    input('\\nPremi INVIO per chiudere...')\n"
+)
+
+
+def _open_console_window(script_path: Path, args: list[str] | None) -> bool:
+    """Open the script in a visible console that waits for a key before closing."""
+    python_exe = sys.executable
+    if python_exe.lower().endswith("pythonw.exe"):
+        python_exe = python_exe[:-11] + "python.exe"
+    try:
+        with trusted_internal_subprocess():
+            subprocess.Popen(
+                [python_exe, str(script_path), *[str(a) for a in (args or [])]],
+                cwd=str(script_path.parent),
+                creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+            )
+    except OSError:
+        return False
+    return True
 
 
 def run_python_file(
@@ -297,6 +366,8 @@ def run_python_file(
             [python_exe, str(target), *str_args],
             cwd=str(work_dir),
             capture_output=True,
+            input="\n" * 8,  # lets a script's own "press a key" input() return instead of EOFError
+            env={**os.environ, "JARVIS_HEADLESS": "1"},
             text=True,
             encoding="utf-8",
             errors="replace",

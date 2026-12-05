@@ -2137,6 +2137,10 @@ class JarvisLive:
             logging.getLogger(__name__).exception("HUD humanoid visibility command failed")
             self.ui.write_log(f"ERR: Impossibile aggiornare l'umanoide HUD: {exc}")
             return
+        ui = getattr(self, "ui", None)
+        handle_native = getattr(ui, "handle_native_hud_command", None)
+        if callable(handle_native):
+            handle_native("reveal", on=visible)
 
         message = "Iris è attiva nella HUD." if visible else "Iris nascosta; mappa 3D attiva."
         self.ui.write_log(f"SYS: {message}")
@@ -2524,43 +2528,98 @@ class JarvisLive:
             return
         if not from_hud:
             self._hud.push_chat("user", text)
+        self._last_user_text = text
+        self._user_turn_id = getattr(self, "_user_turn_id", 0) + 1
+        is_explicit_confirm = self._is_explicit_confirmation(text)
+        is_explicit_cancel = bool(re.fullmatch(
+            r"(?:no|annulla|cancella|non procedere)(?:\s+.+)?[.!]?",
+            text.strip(),
+            re.IGNORECASE,
+        ))
         pending = getattr(self, "_local_pending_confirmation", None)
-        if (
-            pending and pending.get("name") == "open_app_via_terminal"
-            and getattr(getattr(self, "_brain_router", None), "backend", None) != "local"
-            and (
-                self._is_explicit_confirmation(text)
-                or re.fullmatch(r"(?:no|annulla|cancella|non procedere)(?:\s+.+)?[.!]?", text.strip(), re.IGNORECASE)
-            )
-        ):
-            if not self._loop or not self._loop.is_running():
-                self.ui.write_log("ERR: Impossibile elaborare la conferma: sessione non disponibile.")
-                self._set_task_idle_for_command(True, task_id)
-                return
-            self._set_task_idle_for_command(False, task_id)
-            confirmation = (
-                self._resolve_terminal_app_confirmation(text, task_id=task_id)
-                if task_id is not None
-                else self._resolve_terminal_app_confirmation(text)
-            )
-            future = asyncio.run_coroutine_threadsafe(
-                confirmation, self._loop
-            )
-            if task_id is None:
-                future.add_done_callback(self._report_live_chat_error)
-            else:
-                future.add_done_callback(
-                    lambda completed: self._report_live_chat_error(
-                        completed, task_id=task_id
+        backend = getattr(getattr(self, "_brain_router", None), "backend", None)
+        if pending and backend != "local":
+            if is_explicit_confirm or is_explicit_cancel:
+                if pending.get("name") == "open_app_via_terminal":
+                    if not self._loop or not self._loop.is_running():
+                        self.ui.write_log(
+                            "ERR: Impossibile elaborare la conferma: sessione non disponibile."
+                        )
+                        self._set_task_idle_for_command(True, task_id)
+                        return
+                    self._set_task_idle_for_command(False, task_id)
+                    confirmation = (
+                        self._resolve_terminal_app_confirmation(text, task_id=task_id)
+                        if task_id is not None
+                        else self._resolve_terminal_app_confirmation(text)
                     )
+                else:
+                    if pending.get("name") == "computer_input":
+                        self._computer_input_confirmation_available = bool(
+                            is_explicit_confirm
+                        )
+                    if is_explicit_cancel:
+                        self._local_pending_confirmation = None
+                        reply = "Azione annullata; non è stato avviato nulla."
+                        self.ui.write_log(f"{self._asst_name}: {reply}")
+                        self._hud.push_chat("assistant", reply)
+                        self._set_task_idle_for_command(True, task_id)
+                        return
+                    if not self._loop or not self._loop.is_running():
+                        self._local_pending_confirmation = None
+                        msg = (
+                            "ERR: Impossibile elaborare la conferma: "
+                            "sessione non disponibile."
+                        )
+                        self.ui.write_log(msg)
+                        self._hud.push_chat("system", msg)
+                        self._set_task_idle_for_command(True, task_id)
+                        return
+                    self._set_task_idle_for_command(False, task_id)
+                    confirmation = (
+                        self._resolve_cloud_tool_confirmation(text, task_id=task_id)
+                        if task_id is not None
+                        else self._resolve_cloud_tool_confirmation(text)
+                    )
+                future = asyncio.run_coroutine_threadsafe(
+                    confirmation, self._loop
                 )
-            return
-        if (
-            pending and pending.get("name") == "open_app_via_terminal"
-            and getattr(getattr(self, "_brain_router", None), "backend", None) != "local"
-        ):
+                if task_id is None:
+                    future.add_done_callback(self._report_live_chat_error)
+                else:
+                    future.add_done_callback(
+                        lambda completed: self._report_live_chat_error(
+                            completed, task_id=task_id
+                        )
+                    )
+                return
             self._local_pending_confirmation = None
             self.ui.write_log("SYS: Conferma dell'azione scaduta; richiesta diversa.")
+
+        pending_hud_title = confirm_gate.pending_title()
+        if pending_hud_title and (is_explicit_confirm or is_explicit_cancel):
+            resolved, info = confirm_gate.resolve_from_chat(bool(is_explicit_confirm))
+            if resolved:
+                msg = (
+                    f"Conferma ricevuta per {info}: esecuzione in corso."
+                    if is_explicit_confirm
+                    else f"Azione annullata: {info}."
+                )
+                self.ui.write_log(f"{self._asst_name}: {msg}")
+                self._hud.push_chat("assistant", msg)
+            elif info == "hud_required":
+                msg = (
+                    f"Per sicurezza, conferma o annulla «{pending_hud_title}» "
+                    "direttamente dal pop-up sulla HUD."
+                )
+                self.ui.write_log(f"SYS: {msg}")
+                self._hud.push_chat("system", msg)
+            else:
+                msg = "Nessuna conferma HUD attiva al momento."
+                self.ui.write_log(f"SYS: {msg}")
+                self._hud.push_chat("system", msg)
+            self._set_task_idle_for_command(True, task_id)
+            return
         if is_connector_connection_request(text):
             try:
                 connector_id = connector_connection_id(
@@ -4058,6 +4117,55 @@ class JarvisLive:
         else:
             self._set_task_idle_for_command(True, task_id)
 
+    async def _resolve_cloud_tool_confirmation(
+        self, text: str, *, task_id: str | None = None
+    ) -> None:
+        pending = getattr(self, "_local_pending_confirmation", None)
+        if not pending:
+            self._set_task_idle_for_command(True, task_id)
+            return
+        name = str(pending.get("name") or "")
+        keep_pending_during_call = name in {
+            "computer_input",
+            "agent_loop",
+            "file_processor",
+            "dev_agent",
+        }
+        try:
+            if not self._is_explicit_confirmation(text):
+                self._local_pending_confirmation = None
+                reply = "Azione annullata; non è stato avviato nulla."
+                self.ui.write_log(f"{self._asst_name}: {reply}")
+                self._hud.push_chat("assistant", reply)
+                return
+            args = dict(pending.get("args") or {})
+            args["confirmed"] = True
+            if not keep_pending_during_call:
+                self._local_pending_confirmation = None
+            tool_call = SimpleNamespace(
+                id=pending.get("id"),
+                name=name,
+                args=args,
+            )
+            response = (
+                await self._execute_tool(tool_call, user_confirmed=True, task_id=task_id)
+                if task_id is not None
+                else await self._execute_tool(tool_call, user_confirmed=True)
+            )
+            res_dict = getattr(response, "response", None) or {}
+            res_val = res_dict.get("result")
+            reply = (
+                str(res_val)
+                if res_val not in (None, "")
+                else json.dumps(res_dict, ensure_ascii=False, default=str)
+            )
+            self.ui.write_log(f"{self._asst_name}: {reply}")
+            self._hud.push_chat("assistant", reply)
+        finally:
+            if getattr(self, "_local_pending_confirmation", None) is pending:
+                self._local_pending_confirmation = None
+            self._set_task_idle_for_command(True, task_id)
+
     def _schedule_geo_route(
         self, text: str
     ) -> bool:
@@ -4141,6 +4249,9 @@ class JarvisLive:
         with self._speaking_lock:
             self._is_speaking = value
         if value:
+            active = getattr(self, "_active_queue_command", None)
+            if active is not None:
+                active.touch()
             self._set_task_idle(False)
         elif (
             self._turn_done_event is not None

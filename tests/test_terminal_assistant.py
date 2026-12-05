@@ -79,6 +79,18 @@ def test_create_and_run_python_program_and_syntax_guard(tmp_path):
     assert good["execution"]["returncode"] == 0
     assert "OK jarvis" in good["execution"]["stdout"]
 
+    paused = json.loads(
+        terminal_assistant(
+            {
+                "action": "create_python",
+                "filename": "paused",
+                "directory": str(tmp_path),
+                "code": "print('done')\ninput('Premi INVIO per chiudere...')\n",
+                "run_after": True,
+            }
+        )
+    )
+    assert paused["ok"] is True and "EOFError" not in paused["execution"]["stderr"]
 
 def test_destructive_quick_command_blocked_without_confirmation(tmp_path):
     blocked = json.loads(

@@ -244,8 +244,11 @@ def test_hybrid_center_html_offline_and_valid_js(tmp_path):
         "setTransform",
         "ResizeObserver",
         "openRing",
+        "drawNeuralNetwork",
+        "rgba(143, 252, 255, 0.75)",
     ):
         assert token in html
+    assert "drawNeuralNetwork(w, h);" in html
     assert "2D SAFE (J.A.R.V.I.S)" not in html
     for mod in MODULES:
         assert mod["id"] in html
@@ -883,3 +886,171 @@ def test_cockpit_widgets_parsers_integrity_and_dictation_toggle(monkeypatch):
     overlay = PluginManagerOverlay([])
     assert isinstance(overlay, QDialog)
     overlay.close()
+
+
+def test_guardrails_allow_arp_and_ipconfig_only_inside_trusted_internal(monkeypatch):
+    from core import guardrails
+
+    for exe, args in (
+        ("arp", ["-a"]),
+        ("arp.exe", ["-a"]),
+        ("ipconfig", ["/all"]),
+        ("ipconfig.exe", ["/all"]),
+    ):
+        with pytest.raises(PermissionError):
+            guardrails.validate_command([exe, *args], internal=False)
+        guardrails.validate_command([exe, *args], internal=True)
+
+    calls: list[list[str]] = []
+
+    def fake_original_run(cmd, *args, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    orig_run = getattr(subprocess, "_original_run", subprocess.run)
+    orig_popen = getattr(subprocess, "_original_popen", subprocess.Popen)
+    monkeypatch.setattr(subprocess, "run", orig_run)
+    monkeypatch.setattr(subprocess, "Popen", orig_popen)
+    monkeypatch.setattr(subprocess, "_original_run", fake_original_run, raising=False)
+    monkeypatch.setattr(subprocess, "_original_popen", orig_popen, raising=False)
+    guardrails.install_subprocess_guards()
+
+    with pytest.raises(PermissionError):
+        subprocess.run(["arp", "-a"], capture_output=True, text=True)
+    with pytest.raises(PermissionError):
+        subprocess.run(["ipconfig", "/all"], capture_output=True, text=True)
+
+    with guardrails.trusted_internal_subprocess():
+        subprocess.run(["arp", "-a"], capture_output=True, text=True)
+        subprocess.run(["ipconfig", "/all"], capture_output=True, text=True)
+
+    assert calls == [["arp", "-a"], ["ipconfig", "/all"]]
+
+
+def test_wifi_radar_widget_ethernet_arp_under_guards_and_stale_signal_reset(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtGui import QImage, QPainter
+    from PyQt6.QtWidgets import QApplication
+
+    from core import guardrails
+    import ui_components.hud_widgets as hud_widgets_mod
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    assert app is not None
+
+    italian_arp_output = (
+        "\nInterfaccia: 192.168.1.100 --- 0x3\n"
+        "  Indirizzo Internet    Indirizzo fisico      Tipo\n"
+        "  192.168.1.1           74-4d-28-e8-a7-47     dinamico\n"
+        "  192.168.1.101         84-c8-a0-ce-48-bc     dinamico\n"
+        "  192.168.1.110         08-57-fb-d4-e3-cc     dinamico\n"
+        "  192.168.1.121         f0-a6-54-7a-b1-c1     dinamico\n"
+        "  192.168.1.127         f4-4e-b4-4a-82-f3     dinamico\n"
+        "  192.168.1.202         10-f6-0a-26-67-c7     dinamico\n"
+        "  192.168.1.255         ff-ff-ff-ff-ff-ff     statico\n"
+        "  224.0.0.22            01-00-5e-00-00-16     statico\n"
+        "  239.255.255.250       01-00-5e-7f-ff-fa     statico\n"
+        "  255.255.255.255       ff-ff-ff-ff-ff-ff     statico\n"
+        "\nInterfaccia: 192.168.56.1 --- 0xc\n"
+        "  Indirizzo Internet    Indirizzo fisico      Tipo\n"
+        "  192.168.56.255        ff-ff-ff-ff-ff-ff     statico\n"
+        "  224.0.0.22            01-00-5e-00-00-16     statico\n"
+    )
+
+    recorded_calls: list[tuple[list[str], dict]] = []
+
+    def fake_original_run(cmd, *args, **kwargs):
+        recorded_calls.append((list(cmd), dict(kwargs)))
+        if cmd[0] == "netsh":
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="La funzione WlanQueryInterface restituisce l'errore 5.",
+                stderr="",
+            )
+        if cmd[0] == "arp":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=italian_arp_output,
+                stderr="",
+            )
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    orig_run = getattr(subprocess, "_original_run", subprocess.run)
+    orig_popen = getattr(subprocess, "_original_popen", subprocess.Popen)
+    monkeypatch.setattr(subprocess, "run", orig_run)
+    monkeypatch.setattr(subprocess, "Popen", orig_popen)
+    monkeypatch.setattr(subprocess, "_original_run", fake_original_run, raising=False)
+    monkeypatch.setattr(subprocess, "_original_popen", orig_popen, raising=False)
+    guardrails.install_subprocess_guards()
+
+    monkeypatch.setattr(hud_widgets_mod.platform, "system", lambda: "Windows")
+
+    radar = hud_widgets_mod.WifiRadarWidget()
+    try:
+        radar._scanning = True
+        radar._run_scan_bg()
+        app.processEvents()
+
+        assert len(recorded_calls) == 2
+        assert recorded_calls[0][0] == ["netsh", "wlan", "show", "interfaces"]
+        assert recorded_calls[0][1].get("encoding") == "oem"
+        assert recorded_calls[0][1].get("errors") == "replace"
+        assert recorded_calls[1][0] == ["arp", "-a"]
+        assert recorded_calls[1][1].get("encoding") == "oem"
+        assert recorded_calls[1][1].get("errors") == "replace"
+
+        assert len(radar._hosts) == 8
+        assert [ip for _, _, ip in radar._hosts] == [
+            "192.168.1.1",
+            "192.168.1.100",
+            "192.168.1.101",
+            "192.168.1.110",
+            "192.168.1.121",
+            "192.168.1.127",
+            "192.168.1.202",
+            "192.168.56.1",
+        ]
+        assert radar._info_label.text() == "CONTACTS: 8"
+        assert radar._ssid == "LAN / Ethernet"
+        assert radar._signal_pct == 100
+        assert "LAN / Ethernet" in radar.toolTip()
+        assert "Wi-Fi · Segnale --" not in radar.toolTip()
+
+        # Render all 8 host blips and labels cleanly
+        radar.resize(220, 190)
+        target = QImage(220, 190, QImage.Format.Format_ARGB32)
+        painter = QPainter(target)
+        radar._canvas.render(painter)
+        painter.end()
+
+        # Even if netsh raises an exception, arp -a still populates hosts
+        def fake_netsh_exc(cmd, *args, **kwargs):
+            if cmd[0] == "netsh":
+                raise RuntimeError("wlan service unavailable")
+            return subprocess.CompletedProcess(cmd, 0, stdout=italian_arp_output, stderr="")
+
+        monkeypatch.setattr(subprocess, "_original_run", fake_netsh_exc, raising=False)
+        radar._hosts = []
+        radar._scanning = True
+        radar._run_scan_bg()
+        app.processEvents()
+        assert len(radar._hosts) == 8
+
+        # Stale Wi-Fi signal % and SSID are cleared when both SSID and ARP hosts are empty
+        radar._apply_scan_result({
+            "wlan": {"ssid": "CasaFibra_5G", "signal_pct": 88},
+            "hosts": ["192.168.1.1"],
+        })
+        assert radar._ssid == "CasaFibra_5G"
+        assert radar._signal_pct == 88
+
+        radar._apply_scan_result({"wlan": {}, "hosts": []})
+        assert radar._signal_pct == 0
+        assert radar._ssid == "Wi-Fi"
+        assert radar._info_label.text() == "CONTACTS: 0"
+        assert "Segnale --" in radar.toolTip()
+    finally:
+        radar.stop_timers()
+        radar.close()
