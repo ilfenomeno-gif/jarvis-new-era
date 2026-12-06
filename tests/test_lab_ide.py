@@ -150,11 +150,12 @@ def test_lab_isolated_chats_enter_submit_3d_ui_and_watchdog(monkeypatch):
         assert "Solo in cockpit" in hud._chat_view.toPlainText()
         assert "Solo in cockpit" not in hud.lab_ide._chat_view.toPlainText()
 
-        # Lab page hides cockpit panel and keeps lab messages strictly inside lab_ide
+        # Lab page hides cockpit panel and keeps lab messages strictly inside lab_ide (100% opaque armor UI)
         assert hud.set_active_page("lab") == "lab"
         assert hud._chat_panel.isHidden() is True
-        assert not hud.lab_ide._bg_pixmap.isNull()
-        assert hud.lab_ide.arc_reactor.width() == 56
+        assert hud.windowOpacity() == 1.0
+        assert not hasattr(hud, "_holo_btn")
+        assert hud.lab_ide.arc_reactor.width() == 58
 
         hud.append_chat("assistant", "Risposta solo nel lab IDE")
         assert "Risposta solo nel lab IDE" in hud.lab_ide._chat_view.toPlainText()
