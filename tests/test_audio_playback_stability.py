@@ -262,3 +262,57 @@ def test_deduplicate_repeated_utterances_collapses_doubled_greeting() -> None:
     ):
         main._append_transcript(buf, chunk)
     assert main._deduplicate_repeated_utterances(" ".join(buf)) == "Buongiorno. Come posso assisterLa oggi?"
+
+
+def test_adaptive_jitter_buffer_self_tunes_and_persists_profile(tmp_path) -> None:
+    from core.voice_pipeline import AdaptiveJitterBuffer, VoiceProfileStore
+
+    profile_path = tmp_path / "voice_profile.json"
+    profile = VoiceProfileStore(profile_path)
+    assert profile.target_latency_ms == 120
+
+    jb = AdaptiveJitterBuffer(target_latency_ms=profile.target_latency_ms, chunk_bytes=2048)
+    # Odd-byte chunk primes once target latency (120ms = 5760 bytes) is reached
+    jb.put(b"\x01\x02" * 1000 + b"\x03")
+    out0, _ = jb.pop_batch()
+    assert out0 == b""
+    jb.put(b"\x04" + b"\x05\x06" * 2000)
+    out1, onset1 = jb.pop_batch()
+    assert onset1 is True and len(out1) == 2048 and len(out1) % 2 == 0
+
+    # Simulate an underrun mid-turn -> self-tuning raises latency target and saves
+    jb.turn_underruns = 2
+    _, new_ms = jb.finish_turn_metrics(profile)
+    assert new_ms == 140
+    profile.save()
+
+    reloaded = VoiceProfileStore(profile_path)
+    assert reloaded.target_latency_ms == 140
+    assert reloaded.sessions_tuned == 1
+    assert reloaded.total_underruns == 2
+
+
+def test_ui_telemetry_decoupler_and_mic_queue_overflow_safety() -> None:
+    from core.voice_pipeline import UiTelemetryDecoupler
+
+    calls: list[float] = []
+
+    class SlowOrBrokenUI:
+        def set_audio_level(self, lvl: float) -> None:
+            calls.append(lvl)
+            raise RuntimeError("HTML HUD busy")
+
+    decoupler = UiTelemetryDecoupler(min_interval_s=0.05)
+    ui = SlowOrBrokenUI()
+    # Never raises even if UI throws; throttles rapid updates
+    decoupler.push_level(ui, 0.5)
+    decoupler.push_level(ui, 0.6)
+    assert len(calls) == 1
+
+    # Mic overflow drops oldest stale chunk instead of raising QueueFull
+    q: asyncio.Queue[dict] = asyncio.Queue(maxsize=2)
+    audio_io._enqueue_mic_frame(q, {"data": b"old"})
+    audio_io._enqueue_mic_frame(q, {"data": b"mid"})
+    audio_io._enqueue_mic_frame(q, {"data": b"fresh"})
+    assert q.get_nowait()["data"] == b"mid"
+    assert q.get_nowait()["data"] == b"fresh"

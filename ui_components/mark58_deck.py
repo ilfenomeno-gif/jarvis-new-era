@@ -1088,6 +1088,11 @@ class _Mark58DockBtn(QPushButton):
                 p.drawLine(QLineF(cx - 7, cy, cx - 2, cy + 4))
                 p.drawLine(QLineF(cx + 2, cy - 4, cx + 7, cy))
                 p.drawLine(QLineF(cx + 7, cy, cx + 2, cy + 4))
+            elif self._key == "gev":
+                p.drawEllipse(QPointF(cx, cy), 7.5, 7.5)
+                p.drawEllipse(QPointF(cx, cy), 3.2, 7.5)
+                p.drawLine(QLineF(cx - 7.5, cy, cx + 7.5, cy))
+                p.drawEllipse(QPointF(cx, cy), 1.5, 1.5)
             else:  # screen
                 for sx, sy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
                     px, py = cx - sx * 7, cy - sy * 6
@@ -1125,6 +1130,7 @@ class Mark58DockBar(QWidget):
             ("memory", "MEMORY", "memory"),
             ("board", "BOARD", "page_whiteboard"),
             ("ide", "IDE", "page_lab"),
+            ("gev", "GEV", "gev"),
             ("screen", "SCREEN", "fullscreen"),
         )
         for key, lbl, act in items:
@@ -1156,7 +1162,7 @@ class Mark58DockBar(QWidget):
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             w, h = float(self.width()), float(self.height())
             cx = w * 0.5
-            dock_w = min(560.0, w * 0.56)
+            dock_w = min(630.0, w * 0.64)
             cut = 16.0
 
             # Chamfered dock trapezoid background

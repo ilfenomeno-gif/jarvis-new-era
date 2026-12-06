@@ -14,12 +14,22 @@ from datetime import datetime
 
 import numpy as np
 
+from core.voice_pipeline import AdaptiveJitterBuffer, UiTelemetryDecoupler, VoiceProfileStore
 from runtime import get_main_module as _main
 
 _ECHO_TAIL_SECONDS = 0.35
 _FADE_IN_SAMPLES = 96
-_PREBUFFER_TARGET_BYTES = 14_400
-_MAX_BATCH_BYTES = 19_200
+
+
+def _enqueue_mic_frame(out_queue, payload: dict) -> None:
+    """Enqueue a mic PCM frame, dropping oldest stale frame on overflow instead of raising."""
+    if out_queue is None:
+        return
+    if out_queue.full():
+        with suppress(asyncio.QueueEmpty):
+            out_queue.get_nowait()
+    with suppress(asyncio.QueueFull):
+        out_queue.put_nowait(payload)
 
 
 def _drain_audio_queue(live) -> int:
@@ -153,6 +163,7 @@ async def listen_audio(live):
 
     voice_clock = [None]
     active_rate = [main.SEND_SAMPLE_RATE]
+    mic_telemetry = UiTelemetryDecoupler(min_interval_s=0.05)
 
     def callback(indata, frames, time_info, status):
         if active_rate[0] != main.SEND_SAMPLE_RATE:
@@ -221,12 +232,11 @@ async def listen_audio(live):
 
         for data in permitted_frames:
             loop.call_soon_threadsafe(
-                live.out_queue.put_nowait, {"data": data, "mime_type": "audio/pcm"},
+                _enqueue_mic_frame, live.out_queue, {"data": data, "mime_type": "audio/pcm"},
             )
 
         if not jarvis_speaking and audio_allowed:
-            with suppress(Exception):
-                live.ui.set_audio_level(main._pcm_level(indata))
+            mic_telemetry.push_level(live.ui, main._pcm_level(indata))
 
     try:
         sd = main._lazy("sd")
@@ -727,143 +737,180 @@ async def play_audio(live):
             _report_audio_error(exc)
             raise
 
-    speaking_active = False
-    last_write_end = 0.0
-    carry_byte = b""
+    loop = asyncio.get_running_loop()
+    profile = getattr(live, "_voice_profile", None)
+    if not isinstance(profile, VoiceProfileStore):
+        profile = VoiceProfileStore()
+        live._voice_profile = profile
+    jitter = getattr(live, "_jitter_buffer", None)
+    if not isinstance(jitter, AdaptiveJitterBuffer):
+        jitter = AdaptiveJitterBuffer(target_latency_ms=profile.target_latency_ms)
+        live._jitter_buffer = jitter
+    else:
+        jitter.clear()
+
+    ui_telemetry = UiTelemetryDecoupler(min_interval_s=0.045)
+    state_lock = threading.Lock()
+    stop_writer = threading.Event()
+    writer_busy = threading.Event()
+    last_write_end = [0.0]
+    speaking_announced = [False]
+    stream_holder = [stream]
+    spk_dev_holder = [spk_dev]
+
+    def _ui_log_safe(msg: str) -> None:
+        with suppress(Exception):
+            loop.call_soon_threadsafe(live.ui.write_log, msg)
+
+    def _set_speaking_safe(val: bool, lvl: float | None = None) -> None:
+        with suppress(Exception):
+            loop.call_soon_threadsafe(lambda v=val, lv=lvl: live.set_speaking(v, level=lv))
+
+    def _audio_writer_loop() -> None:
+        while not stop_writer.is_set():
+            jitter.wait_for_data(timeout=0.04)
+            if stop_writer.is_set():
+                break
+            while not stop_writer.is_set():
+                if getattr(live, "_interrupted", False) or live._page_reader_audio_active.is_set():
+                    jitter.clear()
+                    break
+                pcm_bytes, is_onset = jitter.pop_batch()
+                if not pcm_bytes:
+                    break
+                cur_stream = stream_holder[0]
+                if cur_stream is None:
+                    continue
+
+                pcm_bytes = _apply_edge_ramp(pcm_bytes, fade_in=is_onset)
+                pcm_arr = np.frombuffer(pcm_bytes, dtype=np.int16)
+                level = main._pcm_level(pcm_arr)
+                ui_telemetry.push_level(live.ui, level)
+                if not speaking_announced[0]:
+                    speaking_announced[0] = True
+                    _set_speaking_safe(True, level)
+
+                writer_busy.set()
+                try:
+                    if live._echo_guard is not None:
+                        live._echo_guard.note_output(pcm_arr, main.RECEIVE_SAMPLE_RATE, level)
+                    cur_stream.write(pcm_bytes)
+                    with state_lock:
+                        last_write_end[0] = time.monotonic()
+                except sd.PortAudioError as exc:
+                    failed_device = spk_dev_holder[0]
+                    _close_spk(cur_stream)
+                    stream_holder[0] = None
+                    if failed_device is not None:
+                        try:
+                            fallback = main.audio_devices.select_output(
+                                "",
+                                sample_rate=main.RECEIVE_SAMPLE_RATE,
+                                exclude=(failed_device,),
+                            )
+                            new_stream = _open_spk(fallback)
+                            new_stream.write(pcm_bytes)
+                            stream_holder[0] = new_stream
+                            spk_dev_holder[0] = fallback
+                            with state_lock:
+                                last_write_end[0] = time.monotonic()
+                            _ui_log_safe(
+                                "SYS: Selected speaker failed; switched to the "
+                                "system default output."
+                            )
+                        except (RuntimeError, sd.PortAudioError) as fallback_exc:
+                            if stream_holder[0] is not None:
+                                _close_spk(stream_holder[0])
+                                stream_holder[0] = None
+                            with suppress(Exception):
+                                loop.call_soon_threadsafe(_report_audio_error, fallback_exc)
+                            _set_speaking_safe(False, None)
+                    else:
+                        with suppress(Exception):
+                            loop.call_soon_threadsafe(_report_audio_error, exc)
+                        _set_speaking_safe(False, None)
+                finally:
+                    writer_busy.clear()
+
+    writer_thread = threading.Thread(
+        target=_audio_writer_loop, name="jarvis-audio-writer", daemon=True,
+    )
+    writer_thread.start()
+
     try:
         while True:
             try:
-                chunk = await asyncio.wait_for(live.audio_in_queue.get(), timeout=0.1)
+                chunk = await asyncio.wait_for(live.audio_in_queue.get(), timeout=0.05)
             except TimeoutError:
-                carry_byte = b""
+                turn_done = bool(live._turn_done_event and live._turn_done_event.is_set())
+                # Flush short single-chunk utterances if no more data arrived within 50ms
+                if turn_done or (live.audio_in_queue.empty() and jitter.buffered_bytes() > 0):
+                    jitter.mark_turn_done(True)
+                else:
+                    jitter.mark_turn_done(False)
                 if (
-                    live._turn_done_event
-                    and live._turn_done_event.is_set()
+                    turn_done
                     and live.audio_in_queue.empty()
+                    and jitter.buffered_bytes() == 0
+                    and not writer_busy.is_set()
                 ):
                     barge_evt = getattr(live, "_barge_in_active", None)
                     interrupted_now = bool(getattr(live, "_interrupted", False)) or bool(
                         barge_evt is not None and barge_evt.is_set()
                     )
+                    with state_lock:
+                        write_end = last_write_end[0]
                     remaining = (
-                        _ECHO_TAIL_SECONDS - (time.monotonic() - last_write_end)
-                        if (last_write_end > 0.0 and not interrupted_now)
+                        _ECHO_TAIL_SECONDS - (time.monotonic() - write_end)
+                        if (write_end > 0.0 and not interrupted_now)
                         else 0.0
                     )
                     if remaining > 0.005:
-                        speaking_active = False
                         continue
+                    jitter.finish_turn_metrics(profile)
                     if live._echo_guard is not None:
                         live._echo_guard.reset()
                     live.set_speaking(False)
                     live._turn_done_event.clear()
-                    last_write_end = 0.0
-                speaking_active = False
+                    speaking_announced[0] = False
+                    with state_lock:
+                        last_write_end[0] = 0.0
                 continue
 
             ambient = getattr(live, "_ambient", None)
             if ambient is not None and ambient.is_silent():
-                carry_byte = b""
+                jitter.clear()
                 continue
             if getattr(live, "_interrupted", False):
                 _drain_audio_queue(live)
-                carry_byte = b""
-                speaking_active = False
+                jitter.clear()
+                speaking_announced[0] = False
                 continue
 
-            was_silent = not speaking_active
-            batch = bytearray(carry_byte)
-            batch.extend(chunk)
-            carry_byte = b""
-
-            # Adaptive pre-buffer on speech onset absorbs Gemini / WASAPI jitter
-            if was_silent:
-                speaking_active = True
-                turn_done = bool(live._turn_done_event and live._turn_done_event.is_set())
-                if not turn_done:
-                    for _ in range(4):
-                        if (
-                            len(batch) >= _PREBUFFER_TARGET_BYTES
-                            or getattr(live, "_interrupted", False)
-                            or (live._turn_done_event and live._turn_done_event.is_set())
-                        ):
-                            break
-                        try:
-                            nxt = await asyncio.wait_for(live.audio_in_queue.get(), timeout=0.03)
-                            batch.extend(nxt)
-                        except TimeoutError:
-                            break
-            while len(batch) < _MAX_BATCH_BYTES:
+            jitter.put(chunk)
+            while True:
                 try:
-                    batch.extend(live.audio_in_queue.get_nowait())
+                    nxt = live.audio_in_queue.get_nowait()
                 except asyncio.QueueEmpty:
                     break
-            if getattr(live, "_interrupted", False):
-                _drain_audio_queue(live)
-                carry_byte = b""
-                speaking_active = False
-                continue
-            if len(batch) % 2:
-                carry_byte = bytes((batch.pop(),))
-            if not batch:
-                continue
-            if stream is None:
-                continue
-
-            pcm_bytes = _apply_edge_ramp(bytes(batch), fade_in=was_silent)
-
-            if not live._page_reader_audio_active.is_set():
-                level = main._pcm_level(np.frombuffer(pcm_bytes, dtype=np.int16))
-                live.set_speaking(True, level=level)
-                with suppress(Exception):
-                    live.ui.set_audio_level(level)
-
-            if live._page_reader_audio_active.is_set():
-                continue
-            try:
-                if live._echo_guard is not None:
-                    output_pcm = np.frombuffer(pcm_bytes, dtype=np.int16)
-                    live._echo_guard.note_output(
-                        output_pcm, main.RECEIVE_SAMPLE_RATE, main._pcm_level(output_pcm),
-                    )
-                await asyncio.to_thread(stream.write, pcm_bytes)
-                last_write_end = time.monotonic()
-            except sd.PortAudioError as exc:
-                failed_device = spk_dev
-                _close_spk(stream)
-                stream = None
-                if failed_device is not None:
-                    try:
-                        fallback = await asyncio.to_thread(
-                            main.audio_devices.select_output,
-                            "",
-                            sample_rate=main.RECEIVE_SAMPLE_RATE,
-                            exclude=(failed_device,),
-                        )
-                        stream = _open_spk(fallback)
-                        await asyncio.to_thread(stream.write, pcm_bytes)
-                        last_write_end = time.monotonic()
-                    except (RuntimeError, sd.PortAudioError) as fallback_exc:
-                        if stream is not None:
-                            _close_spk(stream)
-                            stream = None
-                        _report_audio_error(fallback_exc)
-                        live.set_speaking(False)
-                    else:
-                        spk_dev = fallback
-                        live.ui.write_log(
-                            "SYS: Selected speaker failed; switched to the "
-                            "system default output."
-                        )
-                else:
-                    _report_audio_error(exc)
-                    live.set_speaking(False)
-            except (RuntimeError, asyncio.CancelledError):
-                break
+                jitter.put(nxt)
+            turn_done = bool(live._turn_done_event and live._turn_done_event.is_set())
+            jitter.mark_turn_done(turn_done)
+    except RuntimeError:
+        pass
+    except asyncio.CancelledError:
+        if not writer_busy.is_set() and not getattr(live, "_interrupted", False):
+            raise
     except Exception as exc:
         main._live_log(f"[JARVIS] ❌ Play: {exc}", logging.ERROR)
         raise
     finally:
+        stop_writer.set()
+        jitter.mark_turn_done(True)
+        jitter._data_ready.set()
+        writer_thread.join(timeout=1.5)
+        jitter.clear()
+        profile.save()
         live.set_speaking(False)
-        if stream is not None:
-            _close_spk(stream)
+        if stream_holder[0] is not None:
+            _close_spk(stream_holder[0])

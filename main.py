@@ -4351,6 +4351,9 @@ class JarvisLive:
     def interrupt(self) -> None:
         """Stop JARVIS mid-speech: drain queued audio and open mic immediately."""
         self._interrupted = True
+        jb = getattr(self, "_jitter_buffer", None)
+        if jb is not None:
+            jb.clear()
         q = self.audio_in_queue
         if q:
             drained = 0
@@ -4378,6 +4381,9 @@ class JarvisLive:
             loop.call_soon_threadsafe(self._stop_playback_for_barge_in)
 
     def _stop_playback_for_barge_in(self) -> None:
+        jb = getattr(self, "_jitter_buffer", None)
+        if jb is not None:
+            jb.clear()
         audio_queue = self.audio_in_queue
         if audio_queue is not None:
             while True:
@@ -4899,6 +4905,20 @@ class JarvisLive:
         session = self.session
         while True:
             msg = await self.out_queue.get()
+            if isinstance(msg, dict) and msg.get("mime_type") == "audio/pcm":
+                buf = bytearray(msg.get("data") or b"")
+                while len(buf) < 4096:
+                    try:
+                        nxt = self.out_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    if isinstance(nxt, dict) and nxt.get("mime_type") == "audio/pcm":
+                        buf.extend(nxt.get("data") or b"")
+                    else:
+                        async with JarvisLive._audio_send_lock(self):
+                            if not await JarvisLive._send_live(self, "send_realtime_input", session=session, audio=nxt):
+                                return
+                msg = {"data": bytes(buf), "mime_type": "audio/pcm"}
             async with JarvisLive._audio_send_lock(self):
                 if not await JarvisLive._send_live(self, "send_realtime_input", session=session, audio=msg):
                     return

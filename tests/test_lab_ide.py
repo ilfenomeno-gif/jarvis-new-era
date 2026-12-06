@@ -242,10 +242,11 @@ def test_mark58_deck_layout_states_gauges_dock_and_drop(monkeypatch):
         hud.m58_dock.buttons["controls"].click()
         assert hud._right_panel.isHidden() is False
 
+        hud.m58_dock.buttons["gev"].click()
         hud.m58_dock.buttons["screen"].click()
         hud._mic_toggle_btn.click()
         hud._interrupt_btn.click()
-        assert sys_actions[-3:] == ["fullscreen", "mute", "interrupt"]
+        assert sys_actions[-4:] == ["gev", "fullscreen", "mute", "interrupt"]
     finally:
         hud.stop_timers()
         hud.close()
