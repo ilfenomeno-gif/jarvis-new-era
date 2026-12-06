@@ -24,6 +24,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QTextBrowser,
+    QToolTip,
     QVBoxLayout,
 )
 
@@ -364,6 +365,7 @@ class WifiRadarWidget(QFrame):
         self.setStyleSheet(_CARD_QSS)
         self._sweep_deg = 0.0
         self._ssid = "Wi-Fi"
+        self._network_name = ""
         self._signal_pct = 0
         self._net_rate_text = "0 B/s"
         self._hosts: list[tuple[float, float, str]] = []
@@ -418,6 +420,10 @@ class WifiRadarWidget(QFrame):
         self._net_rate_text = str(text or "0 B/s")
         self._refresh_caption()
 
+    def network_display_name(self) -> str:
+        """Return the active Wi-Fi SSID or Ethernet/Internet network label."""
+        return self._network_name or self._ssid or "LAN / Ethernet"
+
     def _refresh_caption(self) -> None:
         sig_txt = f"{self._signal_pct}%" if self._signal_pct else "--"
         ssid = self._ssid or "LAN"
@@ -436,6 +442,7 @@ class WifiRadarWidget(QFrame):
     def _run_scan_bg(self) -> None:
         wlan_info: dict[str, Any] = {}
         arp_hosts: list[str] = []
+        net_name = ""
         is_windows = platform.system() == "Windows"
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         run_kwargs: dict[str, Any] = {
@@ -458,6 +465,30 @@ class WifiRadarWidget(QFrame):
                     wlan_info = parse_netsh_wlan_output(proc.stdout)
         except Exception:
             pass
+        if not wlan_info.get("ssid"):
+            try:
+                import psutil
+
+                stats = psutil.net_if_stats()
+                skip_tokens = (
+                    "loopback", "vethernet", "virtual", "vmware", "pseudo",
+                    "radmin", "vpn", "tap", "tun", "hamachi", "zerotier",
+                    "tailscale", "wsl", "hyper-v",
+                )
+                candidates = [
+                    name
+                    for name, st in stats.items()
+                    if st.isup and not any(tok in name.casefold() for tok in skip_tokens)
+                ]
+                candidates.sort(
+                    key=lambda nm: (
+                        0 if any(k in nm.casefold() for k in ("ethernet", "wi-fi", "wlan")) else 1
+                    )
+                )
+                if candidates:
+                    net_name = candidates[0]
+            except Exception:
+                pass
         try:
             with trusted_internal_subprocess():
                 proc_arp = subprocess.run(
@@ -468,22 +499,28 @@ class WifiRadarWidget(QFrame):
         except Exception:
             pass
         if not self._stopped:
-            self._scan_ready_sig.emit({"wlan": wlan_info, "hosts": arp_hosts})
+            self._scan_ready_sig.emit(
+                {"wlan": wlan_info, "hosts": arp_hosts, "net_name": net_name}
+            )
 
     def _apply_scan_result(self, payload: dict[str, Any]) -> None:
         self._scanning = False
         wlan = payload.get("wlan") or {}
         raw_hosts = list(payload.get("hosts") or [])
         ssid = str(wlan.get("ssid") or "").strip()
+        iface_name = str(payload.get("net_name") or "").strip()
         if ssid:
             self._ssid = ssid
+            self._network_name = ssid
             sig = wlan.get("signal_pct")
             self._signal_pct = int(sig) if isinstance(sig, int) else 0
         elif raw_hosts:
             self._ssid = "LAN / Ethernet"
+            self._network_name = f"LAN / {iface_name}" if iface_name else "LAN / Ethernet"
             self._signal_pct = 100
         else:
             self._ssid = "Wi-Fi"
+            self._network_name = iface_name or "Wi-Fi"
             self._signal_pct = 0
         blips: list[tuple[float, float, str]] = []
         for ip in raw_hosts[:16]:
@@ -507,8 +544,64 @@ class _RadarPaintSurface(QFrame):
     def __init__(self, owner: WifiRadarWidget) -> None:
         super().__init__(owner)
         self._owner = owner
+        self._hovered_idx = -1
+        self._hit_targets: list[tuple[float, float, str, str]] = []
+        self.setMouseTracking(True)
         self.setMinimumSize(160, 145)
         self.setStyleSheet("background: transparent; border: 0;")
+
+    def _compute_targets(self) -> list[tuple[float, float, str, str]]:
+        w, h = max(1, self.width()), max(1, self.height())
+        cx, cy = w * 0.5, h * 0.5
+        r = max(24.0, min(w, h) * 0.44)
+        targets: list[tuple[float, float, str, str]] = [
+            (cx, cy, "router", self._owner.network_display_name()),
+        ]
+        for ang, rad_frac, ip in self._owner._hosts:
+            bx = cx + math.cos(ang) * r * rad_frac
+            by = cy + math.sin(ang) * r * rad_frac
+            targets.append((bx, by, "host", str(ip)))
+        return targets
+
+    def tooltip_for_point(self, x: float, y: float) -> tuple[int, str]:
+        """Return ``(target_index, tooltip_text)`` for a cursor position over a radar dot."""
+        targets = self._hit_targets or self._compute_targets()
+        best_idx = -1
+        best_dist2 = 144.0  # 12 px hit radius
+        for idx, (tx, ty, _kind, _val) in enumerate(targets):
+            dx = x - tx
+            dy = y - ty
+            d2 = dx * dx + dy * dy
+            if d2 <= best_dist2:
+                best_dist2 = d2
+                best_idx = idx
+        if best_idx < 0:
+            return -1, ""
+        _tx, _ty, kind, val = targets[best_idx]
+        net = self._owner.network_display_name()
+        sig = f"{self._owner._signal_pct}%" if self._owner._signal_pct else "--"
+        if kind == "router":
+            return best_idx, f"Rete: {net}\nSegnale: {sig}\nVelocità: {self._owner._net_rate_text}"
+        return best_idx, f"Rete: {net}\nHost: {val}"
+
+    def mouseMoveEvent(self, event) -> None:
+        pos = event.position()
+        idx, text = self.tooltip_for_point(pos.x(), pos.y())
+        if idx != self._hovered_idx:
+            self._hovered_idx = idx
+            self.update()
+        if text:
+            QToolTip.showText(event.globalPosition().toPoint(), text, self)
+        else:
+            QToolTip.hideText()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        if self._hovered_idx != -1:
+            self._hovered_idx = -1
+            self.update()
+        QToolTip.hideText()
+        super().leaveEvent(event)
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
@@ -539,16 +632,26 @@ class _RadarPaintSurface(QFrame):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawEllipse(QPointF(cx, cy), r, r)
 
+            targets = self._compute_targets()
+            self._hit_targets = targets
+
             # Router center node
+            if self._hovered_idx == 0:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QColor("#e8f8ff"), 1.4))
+                painter.drawEllipse(QPointF(cx, cy), 7.5, 7.5)
             painter.setBrush(QColor("#00e5ff"))
             painter.setPen(QPen(QColor("#d8f6ff"), 0.8))
             painter.drawEllipse(QPointF(cx, cy), 3.0, 3.0)
 
             # LAN device blips + compact node ID labels for up to 8 blips
             painter.setFont(QFont("Consolas", 7))
-            for idx, (ang, rad_frac, ip) in enumerate(self._owner._hosts):
-                bx = cx + math.cos(ang) * r * rad_frac
-                by = cy + math.sin(ang) * r * rad_frac
+            for idx, (bx, by, _kind, ip) in enumerate(targets[1:]):
+                target_idx = idx + 1
+                if target_idx == self._hovered_idx:
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.setPen(QPen(QColor("#e8f8ff"), 1.4))
+                    painter.drawEllipse(QPointF(bx, by), 7.0, 7.0)
                 painter.setBrush(QColor("#00e5ff"))
                 painter.setPen(QPen(QColor("#e8f8ff"), 0.9))
                 painter.drawEllipse(QPointF(bx, by), 2.4, 2.4)

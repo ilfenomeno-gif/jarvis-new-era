@@ -56,6 +56,7 @@ from ui_components.hud_widgets import (
     compute_system_integrity,
 )
 from ui_components.hybrid_center import HybridHtmlCenterView
+from ui_components.lab_ide import JarvisLabIdeWidget
 from ui_components.native_hud_data import (
     DATA_SECTIONS,
     DEPENDENCIES_MAP,
@@ -65,6 +66,7 @@ from ui_components.native_hud_data import (
     SCENARIOS,
     SYSTEM_ACTIONS,
 )
+from ui_components.native_whiteboard import NativeStudyWhiteboard
 
 GAUGE_KEYS = ("CPU", "MEM", "NET", "GPU", "TMP", "UP", "PROC", "OS")
 
@@ -347,7 +349,6 @@ class NativeOrbitalCanvas(QWidget):
         try:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             w, h = self.width(), self.height()
-            painter.fillRect(0, 0, w, h, QColor("#000000"))
             self._hit_targets.clear()
 
             if self.low_cpu and self._safe_pixmap is not None and not self._safe_pixmap.isNull():
@@ -508,6 +509,18 @@ class NativeJarvisHud(QWidget):
 
         self.setObjectName("NativeJarvisHud")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAcceptDrops(True)
+        self._bg_phase = 0.0
+        self._bg_particles = [
+            (
+                ((i * 73 + 19) % 100) / 100.0,
+                ((i * 41 + 13) % 100) / 100.0,
+                0.015 + (i % 4) * 0.008,
+                1.0 + (i % 3) * 0.65,
+                40 + (i % 5) * 18,
+            )
+            for i in range(42)
+        ]
         self.setStyleSheet(
             """
             QWidget#NativeJarvisHud { background: #000000; color: #c8ebff; }
@@ -562,8 +575,36 @@ class NativeJarvisHud(QWidget):
         top_bar.addWidget(self.clock_widget)
         root.addLayout(top_bar)
 
-        # Middle HUD: clean robotic center + flanking cockpit columns
-        mid = QHBoxLayout()
+        # Compact holographic 3-page navigation bar (Cockpit | Lavagna Studio | Laboratorio IDE)
+        nav_row = QHBoxLayout()
+        nav_row.setContentsMargins(2, 0, 2, 0)
+        nav_row.setSpacing(6)
+        self._page_nav_buttons: dict[str, QPushButton] = {}
+        for page_key, page_label in (
+            ("cockpit", "01 · COCKPIT"),
+            ("whiteboard", "02 · LAVAGNA STUDIO"),
+            ("lab", "03 · LABORATORIO IDE"),
+        ):
+            pbtn = QPushButton(page_label)
+            pbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+            pbtn.clicked.connect(lambda _c=False, pk=page_key: self.set_active_page(pk))
+            nav_row.addWidget(pbtn)
+            self._page_nav_buttons[page_key] = pbtn
+        nav_row.addStretch(1)
+        drop_hint = QLabel("DRAG & DROP MULTI-FILE ATTIVO")
+        drop_hint.setStyleSheet(
+            "color: #528aa8; font-family: 'Consolas', monospace; font-size: 8.5px; "
+            "letter-spacing: 0.10em; border: 0; background: transparent;"
+        )
+        nav_row.addWidget(drop_hint)
+        root.addLayout(nav_row)
+
+        # Middle HUD wrapped inside a transparent Cockpit page so robotic pulses show across background
+        self._cockpit_page = QWidget()
+        self._cockpit_page.setObjectName("CockpitPage")
+        self._cockpit_page.setStyleSheet("QWidget#CockpitPage { background: transparent; border: 0; }")
+        mid = QHBoxLayout(self._cockpit_page)
+        mid.setContentsMargins(0, 0, 0, 0)
         mid.setSpacing(8)
 
         self._left_panel = self._build_left_panel()
@@ -592,6 +633,7 @@ class NativeJarvisHud(QWidget):
         center_col = QVBoxLayout()
         center_col.setSpacing(6)
         self._center_stack = QStackedWidget()
+        self._center_stack.setStyleSheet("QStackedWidget { background: transparent; border: 0; }")
         self.orbital = NativeOrbitalCanvas(
             on_pick=lambda mid_id: self.pick(mid_id, open_card=True),
             on_pick_sub=self._pick_subcomponent,
@@ -637,7 +679,18 @@ class NativeJarvisHud(QWidget):
         self._right_panel.hide()
         mid.addWidget(self._right_panel)
 
-        root.addLayout(mid, stretch=1)
+        self._page_stack = QStackedWidget()
+        self._page_stack.setStyleSheet("QStackedWidget { background: transparent; border: 0; }")
+        self.whiteboard_page = NativeStudyWhiteboard(
+            on_close=lambda: self.set_active_page("cockpit"),
+        )
+        self.lab_ide = JarvisLabIdeWidget(on_send_text=self._handle_lab_send)
+        self._page_stack.addWidget(self._cockpit_page)
+        self._page_stack.addWidget(self.whiteboard_page)
+        self._page_stack.addWidget(self.lab_ide)
+        self._active_page = "cockpit"
+        self.set_active_page("cockpit")
+        root.addWidget(self._page_stack, stretch=1)
 
         # Full-width bottom chat command bar
         self._chat_size_mode = "normal"
@@ -668,6 +721,12 @@ class NativeJarvisHud(QWidget):
         self._audio_flush_timer = QTimer(self)
         self._audio_flush_timer.setInterval(50)
         self._audio_flush_timer.timeout.connect(self._flush_audio_level)
+
+        self._bg_timer = QTimer(self)
+        self._bg_timer.setInterval(35)
+        self._bg_timer.timeout.connect(self._tick_bg)
+        if os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() != "offscreen":
+            self._bg_timer.start()
         self._audio_flush_timer.start()
 
         self._prev_net: tuple[float, int] | None = None
@@ -1269,6 +1328,148 @@ class NativeJarvisHud(QWidget):
     def _dispatch_system_action(self, action: str) -> None:
         if callable(self._on_system_action):
             self._on_system_action(action)
+        elif action == "whiteboard":
+            self.set_active_page("whiteboard")
+        elif action == "lab":
+            self.set_active_page("lab")
+
+    def set_active_page(self, page: str) -> str:
+        """Switch HUD page cleanly between 'cockpit', 'whiteboard', and 'lab'."""
+        key = str(page or "cockpit").strip().lower()
+        mapping = {
+            "cockpit": self._cockpit_page,
+            "whiteboard": self.whiteboard_page,
+            "lab": self.lab_ide,
+        }
+        if key not in mapping:
+            key = "cockpit"
+        self._active_page = key
+        if key == "whiteboard":
+            self.whiteboard_page.ensure_default_page()
+        self._page_stack.setCurrentWidget(mapping[key])
+        for pkey, btn in self._page_nav_buttons.items():
+            if pkey == key:
+                btn.setStyleSheet(
+                    "QPushButton { background: #072235; color: #00e5ff; "
+                    "border: 1px solid #00e5ff; border-radius: 2px; "
+                    "padding: 3px 12px; font-family: 'Consolas', monospace; "
+                    "font-size: 9.5px; font-weight: bold; letter-spacing: 0.08em; }"
+                )
+            else:
+                btn.setStyleSheet(
+                    "QPushButton { background: #000000; color: #528aa8; "
+                    "border: 1px solid rgba(0, 212, 255, 45); border-radius: 2px; "
+                    "padding: 3px 12px; font-family: 'Consolas', monospace; "
+                    "font-size: 9.5px; font-weight: bold; letter-spacing: 0.08em; } "
+                    "QPushButton:hover { color: #d8f6ff; border-color: #00d4ff; }"
+                )
+        self.update()
+        return key
+
+    def _handle_lab_send(self, prompt: str) -> None:
+        files = self.lab_ide.imported_paths() if hasattr(self, "lab_ide") else []
+        preview = ", ".join(p.name for p in files[:3])
+        if len(files) > 3:
+            preview += f" +{len(files) - 3}"
+        self.append_chat("user", f"[Laboratorio IDE: {preview or 'file'}]")
+        if callable(self._on_send_text):
+            self._on_send_text(prompt)
+
+    def dragEnterEvent(self, event) -> None:
+        mime = event.mimeData()
+        if mime is not None and mime.hasUrls() and any(u.isLocalFile() for u in mime.urls()):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event) -> None:
+        mime = event.mimeData()
+        if mime is not None and mime.hasUrls():
+            paths = [
+                Path(u.toLocalFile())
+                for u in mime.urls()
+                if u.isLocalFile() and u.toLocalFile()
+            ]
+            if paths and hasattr(self, "lab_ide"):
+                self.lab_ide.import_files(paths)
+                self.set_active_page("lab")
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
+
+    def _tick_bg(self) -> None:
+        self._bg_phase = (self._bg_phase + 0.018) % 1.0
+        if self._active_page == "cockpit":
+            self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        try:
+            w, h = self.width(), self.height()
+            painter.fillRect(0, 0, w, h, QColor("#000000"))
+            if getattr(self, "_active_page", "cockpit") != "cockpit":
+                return
+
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            phase = getattr(self, "_bg_phase", 0.0)
+
+            # Subtle drifting cyan particles across the robotic HUD background
+            painter.setPen(Qt.PenStyle.NoPen)
+            for idx, (fx, fy, speed, rad, alpha) in enumerate(getattr(self, "_bg_particles", ())):
+                px = ((fx + phase * speed * (1 if idx % 2 == 0 else -1)) % 1.0) * w
+                py = ((fy + math.sin(phase * math.pi * 2.0 + idx) * 0.012) % 1.0) * h
+                painter.setBrush(QColor(0, 229, 255, alpha))
+                painter.drawEllipse(QPointF(px, py), rad, rad)
+
+            # Circuit lines linking the central hub to left & right cockpit functions with electric pulses
+            cx, cy = w * 0.5, h * 0.46
+            left_x = 238.0
+            right_x = max(left_x + 80.0, w - 246.0)
+            anchors = (
+                (left_x, h * 0.20, 0.45),
+                (left_x, h * 0.38, 0.52),
+                (left_x, h * 0.58, 0.60),
+                (left_x, h * 0.76, 0.48),
+                (right_x, h * 0.20, 0.45),
+                (right_x, h * 0.38, 0.52),
+                (right_x, h * 0.58, 0.60),
+                (right_x, h * 0.76, 0.48),
+            )
+            for idx, (tx, ty, elbow_frac) in enumerate(anchors):
+                elbow_x = cx + (tx - cx) * elbow_frac
+                p0 = QPointF(cx, cy)
+                p1 = QPointF(elbow_x, ty)
+                p2 = QPointF(tx, ty)
+
+                painter.setPen(QPen(QColor(0, 212, 255, 34), 1.0))
+                painter.drawLine(p0, p1)
+                painter.drawLine(p1, p2)
+
+                # Moving electric pulse along p0 -> p1 -> p2
+                t = (phase * 1.4 + idx * 0.13) % 1.0
+                if t < 0.55:
+                    u = t / 0.55
+                    hx = p0.x() + (p1.x() - p0.x()) * u
+                    hy = p0.y() + (p1.y() - p0.y()) * u
+                    tail_u = max(0.0, u - 0.14)
+                    tx0 = p0.x() + (p1.x() - p0.x()) * tail_u
+                    ty0 = p0.y() + (p1.y() - p0.y()) * tail_u
+                else:
+                    u = (t - 0.55) / 0.45
+                    hx = p1.x() + (p2.x() - p1.x()) * u
+                    hy = p1.y() + (p2.y() - p1.y()) * u
+                    tail_u = max(0.0, u - 0.18)
+                    tx0 = p1.x() + (p2.x() - p1.x()) * tail_u
+                    ty0 = p1.y() + (p2.y() - p1.y()) * tail_u
+
+                painter.setPen(QPen(QColor(0, 229, 255, 165), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.drawLine(QPointF(tx0, ty0), QPointF(hx, hy))
+                painter.setBrush(QColor("#e8f8ff"))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawEllipse(QPointF(hx, hy), 2.2, 2.2)
+        finally:
+            painter.end()
+        super().paintEvent(event)
 
     def _on_section_changed(self, index: int) -> None:
         if index == 0:
@@ -1644,6 +1845,7 @@ class NativeJarvisHud(QWidget):
             if on is False:
                 self._log_label.setText("Iris · modalità compatta attiva.")
                 return True
+            self.set_active_page("cockpit")
             self._restore_btn.setVisible(False)
             for panel in (
                 getattr(self, "_cockpit_left", None),
@@ -1665,6 +1867,12 @@ class NativeJarvisHud(QWidget):
                 self.html_center.set_paused(is_2d_safe)
             self.open_system(None)
             self._log_label.setText("Iris · HUD attiva in primo piano.")
+            return True
+        if action in {"whiteboard", "study_board_open"}:
+            self.set_active_page("whiteboard")
+            return True
+        if action == "lab":
+            self.set_active_page("lab")
             return True
         if action == "open_ring":
             ring = kwargs.get("ring")
@@ -1726,6 +1934,8 @@ class NativeJarvisHud(QWidget):
         self._scenario_timer.stop()
         self._audio_flush_timer.stop()
         self._stats_timer.stop()
+        if hasattr(self, "_bg_timer"):
+            self._bg_timer.stop()
         if hasattr(self, "clock_widget"):
             self.clock_widget.stop_timers()
         if hasattr(self, "wifi_radar"):

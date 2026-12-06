@@ -1930,25 +1930,55 @@ class MainWindow(QMainWindow):
         return getattr(self, "_native_hud", None) or self.hud
 
     def _close_native_whiteboard(self) -> None:
+        native = getattr(self, "_native_hud", None)
+        if native is not None and hasattr(native, "set_active_page"):
+            native.set_active_page("cockpit")
         self._hud_cam_stack.setCurrentWidget(self._active_hud_widget())
 
     def _open_native_whiteboard(self) -> None:
+        native = getattr(self, "_native_hud", None)
+        if native is not None and hasattr(native, "set_active_page"):
+            native.set_active_page("whiteboard")
+            self._hud_cam_stack.setCurrentWidget(self._active_hud_widget())
+            self._main_content_stack.setCurrentWidget(self._browser_split)
+            return
         board = getattr(self, "_native_whiteboard", None)
         if board is not None:
+            board.ensure_default_page()
             self._hud_cam_stack.setCurrentWidget(board)
 
     def _on_native_study_board_command(self, payload: dict) -> None:
         action = str(payload.get("action", "")).strip()
+        native = getattr(self, "_native_hud", None)
         if action == "study_board_close":
+            if native is not None and hasattr(native, "whiteboard_page"):
+                native.whiteboard_page.clear()
             self._native_whiteboard.clear()
             self._close_native_whiteboard()
             return
         if action == "study_board_show":
+            title = str(payload.get("title", "Lavagna Studio"))
+            map_type = str(payload.get("map_type", "mind_map"))
+            label = str(payload.get("label", "MAPPA"))
+            svg = str(payload.get("svg", ""))
+            loaded = False
+            if native is not None and hasattr(native, "whiteboard_page"):
+                loaded = native.whiteboard_page.load_svg(
+                    title=title,
+                    map_type=map_type,
+                    label=label,
+                    svg_xml=svg,
+                )
+            if loaded and native is not None:
+                native.set_active_page("whiteboard")
+                self._hud_cam_stack.setCurrentWidget(self._active_hud_widget())
+                self._main_content_stack.setCurrentWidget(self._browser_split)
+                return
             loaded = self._native_whiteboard.load_svg(
-                title=str(payload.get("title", "Lavagna Studio")),
-                map_type=str(payload.get("map_type", "mind_map")),
-                label=str(payload.get("label", "MAPPA")),
-                svg_xml=str(payload.get("svg", "")),
+                title=title,
+                map_type=map_type,
+                label=label,
+                svg_xml=svg,
             )
             if loaded:
                 self._hud_cam_stack.setCurrentWidget(self._native_whiteboard)

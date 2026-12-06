@@ -15,11 +15,12 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QTabBar,
     QVBoxLayout,
     QWidget,
 )
 
-from core.study_maps import default_maps_dir
+from core.study_maps import default_maps_dir, generate_study_map
 from ui_components.theme import C
 
 
@@ -70,6 +71,7 @@ class NativeStudyWhiteboard(QWidget):
         self._current_title = "Mappa di Studio"
         self._current_map_type = "mind_map"
         self._current_svg = ""
+        self._pages: list[dict[str, str]] = []
         self._renderer = QSvgRenderer(self)
         self._svg_item: QGraphicsSvgItem | None = None
 
@@ -118,6 +120,43 @@ class NativeStudyWhiteboard(QWidget):
 
         root.addLayout(header)
 
+        # Page tabs + quick-generate template buttons so the board is multi-page & never blank
+        pages_bar = QHBoxLayout()
+        pages_bar.setContentsMargins(0, 0, 0, 0)
+        pages_bar.setSpacing(6)
+
+        self._page_tabs = QTabBar()
+        self._page_tabs.setTabsClosable(True)
+        self._page_tabs.setExpanding(False)
+        self._page_tabs.setStyleSheet(
+            f"QTabBar::tab {{ background: #030910; color: {C.TEXT_DIM}; "
+            f"border: 1px solid {C.BORDER}; border-bottom: 0; border-radius: 2px; "
+            f"padding: 4px 10px; font-family: 'Consolas', monospace; font-size: 10px; margin-right: 3px; }} "
+            f"QTabBar::tab:selected {{ background: #071e30; color: {C.PRI}; border-color: {C.PRI}; font-weight: bold; }}"
+        )
+        self._page_tabs.currentChanged.connect(self._on_page_tab_changed)
+        self._page_tabs.tabCloseRequested.connect(self._close_page_tab)
+        pages_bar.addWidget(self._page_tabs, stretch=1)
+
+        tpl_css = (
+            f"QPushButton {{ background: #000000; color: {C.ACC}; "
+            f"border: 1px solid rgba(0, 212, 255, 70); border-radius: 2px; padding: 2px 7px; "
+            f"font-family: 'Consolas', monospace; font-size: 9.5px; font-weight: bold; }} "
+            f"QPushButton:hover {{ border-color: {C.PRI}; color: #ffffff; background: #072235; }}"
+        )
+        for tpl_label, mtype in (
+            ("+ Concettuale", "concept_map"),
+            ("+ Mentale", "mind_map"),
+            ("+ Timeline", "timeline"),
+            ("+ Flowchart", "flowchart"),
+        ):
+            tbtn = QPushButton(tpl_label)
+            tbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+            tbtn.setStyleSheet(tpl_css)
+            tbtn.clicked.connect(lambda _c=False, mt=mtype: self.generate_quick_map(mt))
+            pages_bar.addWidget(tbtn)
+        root.addLayout(pages_bar)
+
         self._scene = QGraphicsScene(self)
         self._view = _ZoomableGraphicsView(self._scene, self)
         root.addWidget(self._view, stretch=1)
@@ -127,7 +166,7 @@ class NativeStudyWhiteboard(QWidget):
         self._status_label.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
         root.addWidget(self._status_label)
 
-    def load_svg(self, *, title: str, map_type: str, label: str, svg_xml: str) -> bool:
+    def _render_current_svg(self, *, title: str, map_type: str, label: str, svg_xml: str) -> bool:
         self._current_title = str(title or "Mappa di Studio").strip()
         self._current_map_type = str(map_type or "mind_map").strip()
         self._current_svg = str(svg_xml or "")
@@ -151,8 +190,161 @@ class NativeStudyWhiteboard(QWidget):
         self._scene.setSceneRect(item.boundingRect())
         self._svg_item = item
         self._view.reset_zoom(item)
-        self._status_label.setText("Mappa caricata · trascina per spostarti, rotella per zoom.")
+        self._status_label.setText(
+            f"Pagina {max(1, self._page_tabs.currentIndex() + 1)}/{max(1, len(self._pages))} · "
+            "trascina per spostarti, rotella per zoom."
+        )
         return True
+
+    def load_svg(self, *, title: str, map_type: str, label: str, svg_xml: str) -> bool:
+        clean_title = str(title or "Mappa di Studio").strip()
+        clean_type = str(map_type or "mind_map").strip()
+        clean_label = str(label or clean_type).strip()
+        clean_svg = str(svg_xml or "")
+        if not clean_svg:
+            self._scene.clear()
+            self._svg_item = None
+            self._current_svg = ""
+            self._status_label.setText("Nessun contenuto SVG.")
+            return False
+
+        match_idx = next(
+            (
+                i
+                for i, page in enumerate(self._pages)
+                if page["title"] == clean_title and page["map_type"] == clean_type
+            ),
+            None,
+        )
+        entry = {
+            "title": clean_title,
+            "map_type": clean_type,
+            "label": clean_label,
+            "svg": clean_svg,
+        }
+        self._page_tabs.blockSignals(True)
+        try:
+            if match_idx is not None:
+                self._pages[match_idx] = entry
+                self._page_tabs.setTabText(match_idx, f"{match_idx + 1:02d} · {clean_title[:22]}")
+                self._page_tabs.setCurrentIndex(match_idx)
+            else:
+                self._pages.append(entry)
+                new_idx = self._page_tabs.addTab(
+                    f"{len(self._pages):02d} · {clean_title[:22]}"
+                )
+                self._page_tabs.setCurrentIndex(new_idx)
+        finally:
+            self._page_tabs.blockSignals(False)
+
+        return self._render_current_svg(
+            title=clean_title,
+            map_type=clean_type,
+            label=clean_label,
+            svg_xml=clean_svg,
+        )
+
+    def _on_page_tab_changed(self, index: int) -> None:
+        if 0 <= index < len(self._pages):
+            page = self._pages[index]
+            self._render_current_svg(
+                title=page["title"],
+                map_type=page["map_type"],
+                label=page["label"],
+                svg_xml=page["svg"],
+            )
+
+    def _close_page_tab(self, index: int) -> None:
+        if not (0 <= index < len(self._pages)):
+            return
+        self._pages.pop(index)
+        self._page_tabs.blockSignals(True)
+        try:
+            self._page_tabs.removeTab(index)
+            for idx, page in enumerate(self._pages):
+                self._page_tabs.setTabText(idx, f"{idx + 1:02d} · {page['title'][:22]}")
+        finally:
+            self._page_tabs.blockSignals(False)
+
+        if not self._pages:
+            self._scene.clear()
+            self._svg_item = None
+            self._current_svg = ""
+            self._title_label.setText("LAVAGNA STUDIO")
+            self._badge_label.setText("MAPPA")
+            self._status_label.setText("Nessuna pagina aperta — usa i pulsanti + sopra per creare una mappa.")
+            return
+
+        next_idx = min(index, len(self._pages) - 1)
+        self._page_tabs.setCurrentIndex(next_idx)
+        self._on_page_tab_changed(next_idx)
+
+    def generate_quick_map(self, map_type: str, title: str | None = None) -> bool:
+        """Create and open a ready-to-inspect SVG study map in a new whiteboard tab."""
+        templates: dict[str, tuple[str, dict]] = {
+            "concept_map": (
+                "Lavagna Studio · Panoramica",
+                {
+                    "nodes": [
+                        {"id": "1", "label": "J.A.R.V.I.S."},
+                        {"id": "2", "label": "Mappe Studio"},
+                        {"id": "3", "label": "Laboratorio IDE"},
+                        {"id": "4", "label": "Esporta SVG / PNG"},
+                    ],
+                    "edges": [
+                        {"from": "1", "to": "2", "label": "genera"},
+                        {"from": "1", "to": "3", "label": "analizza file"},
+                        {"from": "2", "to": "4", "label": "salva"},
+                    ],
+                },
+            ),
+            "mind_map": (
+                "Mappa Mentale Rapida",
+                {
+                    "branches": [
+                        {"title": "Concetti Chiave", "items": ["Idea principale", "Dettagli"]},
+                        {"title": "Azioni", "items": ["Zoom & Pan", "Export SVG/PNG"]},
+                        {"title": "Fonti", "items": ["Voce / Chat", "Laboratorio IDE"]},
+                    ],
+                },
+            ),
+            "timeline": (
+                "Timeline Operativa",
+                {
+                    "events": [
+                        {"date": "Fase 1", "title": "Acquisizione", "detail": "Raccolta dati o file"},
+                        {"date": "Fase 2", "title": "Analisi", "detail": "Sintesi e collegamenti"},
+                        {"date": "Fase 3", "title": "Output", "detail": "Mappa ed export"},
+                    ],
+                },
+            ),
+            "flowchart": (
+                "Flusso Decisionale",
+                {
+                    "steps": [
+                        "Input Utente",
+                        "Analisi JARVIS",
+                        "Generazione Mappa",
+                        "Verifica & Export",
+                    ],
+                },
+            ),
+        }
+        default_title, data = templates.get(map_type, templates["concept_map"])
+        chosen_title = title or f"{default_title} ({len(self._pages) + 1})"
+        res = generate_study_map(map_type, chosen_title, data=data)
+        return self.load_svg(
+            title=res["title"],
+            map_type=res["map_type"],
+            label=res["label"],
+            svg_xml=res["svg"],
+        )
+
+    def ensure_default_page(self) -> bool:
+        """Populate an initial starter map if the whiteboard is currently empty."""
+        if self._pages and self._current_svg:
+            return True
+        return self.generate_quick_map("concept_map", title="Lavagna Studio · Panoramica")
 
     def zoom_in(self) -> float:
         return self._view.zoom_by(1.15)
@@ -201,6 +393,13 @@ class NativeStudyWhiteboard(QWidget):
         return path
 
     def clear(self) -> None:
+        self._pages.clear()
+        self._page_tabs.blockSignals(True)
+        try:
+            while self._page_tabs.count() > 0:
+                self._page_tabs.removeTab(0)
+        finally:
+            self._page_tabs.blockSignals(False)
         self._scene.clear()
         self._svg_item = None
         self._current_svg = ""
