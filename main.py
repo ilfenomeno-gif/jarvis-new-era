@@ -452,29 +452,79 @@ def _clean_transcript(text: str) -> str:
     return text.strip()
 
 
+def _deduplicate_repeated_utterances(text: str) -> str:
+    """Collapse consecutive duplicated phrases or sentences without altering normal prose."""
+    clean = " ".join(str(text or "").split())
+    if not clean:
+        return ""
+    tokens = clean.split(" ")
+    if len(tokens) < 2:
+        return clean
+
+    changed = True
+    while changed and len(tokens) >= 2:
+        changed = False
+        max_k = len(tokens) // 2
+        for k in range(max_k, 1, -1):
+            i = 0
+            while i + 2 * k <= len(tokens):
+                left = [t.casefold() for t in tokens[i : i + k]]
+                right = [t.casefold() for t in tokens[i + k : i + 2 * k]]
+                if left == right:
+                    del tokens[i + k : i + 2 * k]
+                    changed = True
+                    continue
+                i += 1
+            if changed:
+                break
+        if not changed:
+            # Also collapse consecutive identical punctuated 1-word sentences (e.g. "Buongiorno! Buongiorno!")
+            i = 0
+            while i + 1 < len(tokens):
+                t0 = tokens[i]
+                t1 = tokens[i + 1]
+                if t0.endswith((".", "!", "?")) and t0.casefold() == t1.casefold():
+                    del tokens[i + 1]
+                    changed = True
+                    continue
+                i += 1
+    return " ".join(tokens)
+
+
 def _append_transcript(buffer: list[str], text: str) -> None:
     """Merge cumulative Live transcription updates without echoing fragments."""
-    if not text:
+    clean = " ".join(str(text or "").split())
+    if not clean:
         return
     if not buffer:
-        buffer.append(text)
+        buffer.append(clean)
         return
+
+    joined = " ".join(buffer).strip()
+    joined_low = joined.casefold()
+    clean_low = clean.casefold()
+    if clean_low == joined_low or joined_low.startswith(clean_low) or joined_low.endswith(clean_low):
+        return
+    if clean_low.startswith(joined_low):
+        buffer[:] = [clean]
+        return
+
     previous = buffer[-1]
-    if text == previous or previous.startswith(text):
+    prev_low = previous.casefold()
+    if clean_low.startswith(prev_low):
+        buffer[-1] = clean
         return
-    if text.startswith(previous):
-        buffer[-1] = text
-        return
-    prev_words = previous.split()
-    curr_words = text.split()
-    max_overlap = min(6, len(prev_words), len(curr_words))
+
+    prev_words = joined.split()
+    curr_words = clean.split()
+    max_overlap = min(12, len(prev_words), len(curr_words))
     for k in range(max_overlap, 0, -1):
         if [w.casefold() for w in prev_words[-k:]] == [w.casefold() for w in curr_words[:k]]:
             remainder = " ".join(curr_words[k:]).strip()
             if remainder:
                 buffer.append(remainder)
             return
-    buffer.append(text)
+    buffer.append(clean)
 
 
 DEFAULT_LOCAL_TOOL_CYCLES = 12

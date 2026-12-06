@@ -236,3 +236,29 @@ def test_append_transcript_deduplicates_overlapping_words() -> None:
     # Full duplicate or prefix contraction stays idempotent
     main._append_transcript(buf, "bene oggi?")
     assert " ".join(buf) == "Ciao come stai bene oggi?"
+
+
+def test_append_transcript_ignores_full_cumulative_echo_after_chunks() -> None:
+    buf: list[str] = []
+    main._append_transcript(buf, "Buongiorno.")
+    main._append_transcript(buf, "Come posso")
+    main._append_transcript(buf, "assisterLa oggi?")
+    main._append_transcript(buf, "Buongiorno. Come posso assisterLa oggi?")
+    assert main._deduplicate_repeated_utterances(" ".join(buf)) == "Buongiorno. Come posso assisterLa oggi?"
+
+
+def test_deduplicate_repeated_utterances_collapses_doubled_greeting() -> None:
+    doubled = "Buongiorno. Come posso assisterLa oggi? Buongiorno. Come posso assisterLa oggi?"
+    assert main._deduplicate_repeated_utterances(doubled) == "Buongiorno. Come posso assisterLa oggi?"
+
+    # Chunked full replay across a turn also collapses cleanly
+    buf: list[str] = []
+    for chunk in (
+        "Buongiorno.",
+        "Come posso assisterLa oggi?",
+        "Buongiorno.",
+        "Come posso",
+        "assisterLa oggi?",
+    ):
+        main._append_transcript(buf, chunk)
+    assert main._deduplicate_repeated_utterances(" ".join(buf)) == "Buongiorno. Come posso assisterLa oggi?"

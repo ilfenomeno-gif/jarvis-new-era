@@ -446,7 +446,7 @@ async def _handle_turn_complete(
     barge_in_turn = bool(
         getattr(live, "_barge_in_active", None) and live._barge_in_active.is_set()
     )
-    full_in = " ".join(in_buf).strip()
+    full_in = main._deduplicate_repeated_utterances(" ".join(in_buf).strip())
     local_voice_handled = False
     if full_in:
         live._observe_pattern_feedback(full_in)
@@ -477,7 +477,7 @@ async def _handle_turn_complete(
         local_voice_handled = ambient_handled or live._route_voice_transcript(full_in)
 
     in_buf.clear()
-    full_out = " ".join(out_buf).strip()
+    full_out = main._deduplicate_repeated_utterances(" ".join(out_buf).strip())
     if full_out and getattr(live, "_local_reply_echo_pending", False):
         live._local_reply_echo_pending = False
         full_out = ""
