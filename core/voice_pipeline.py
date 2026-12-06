@@ -26,7 +26,7 @@ class VoiceProfileStore:
     def __init__(self, path: Path | None = None) -> None:
         self._path = Path(path) if path is not None else _DEFAULT_PROFILE_PATH
         self._lock = threading.Lock()
-        self.target_latency_ms: int = 120
+        self.target_latency_ms: int = 180
         self.echo_tail_ms: int = 350
         self.mic_coalesce_bytes: int = 4096
         self.sessions_tuned: int = 0
@@ -41,7 +41,7 @@ class VoiceProfileStore:
                 data = json.loads(self._path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
                     self.target_latency_ms = _clamp_int(
-                        data.get("target_latency_ms"), 70, 260, self.target_latency_ms
+                        data.get("target_latency_ms"), 80, 320, self.target_latency_ms
                     )
                     self.echo_tail_ms = _clamp_int(
                         data.get("echo_tail_ms"), 200, 550, self.echo_tail_ms
@@ -57,9 +57,9 @@ class VoiceProfileStore:
         with self._lock:
             if underruns > 0:
                 self.total_underruns += int(underruns)
-                self.target_latency_ms = min(260, self.target_latency_ms + 20)
-            elif peak_latency_ms > 0 and self.target_latency_ms > 80:
-                self.target_latency_ms = max(80, self.target_latency_ms - 5)
+                self.target_latency_ms = min(320, self.target_latency_ms + 20)
+            elif peak_latency_ms > 0 and self.target_latency_ms > 90:
+                self.target_latency_ms = max(90, self.target_latency_ms - 5)
             return self.target_latency_ms
 
     def save(self) -> None:
@@ -83,15 +83,15 @@ class AdaptiveJitterBuffer:
     def __init__(
         self,
         *,
-        target_latency_ms: int = 120,
-        max_buffer_ms: int = 2000,
+        target_latency_ms: int = 180,
+        max_buffer_ms: int = 2500,
         chunk_bytes: int = 9600,
     ) -> None:
         self._lock = threading.Lock()
         self._data_ready = threading.Event()
         self._buf = bytearray()
         self._carry = b""
-        self._target_latency_ms = _clamp_int(target_latency_ms, 60, 300, 120)
+        self._target_latency_ms = _clamp_int(target_latency_ms, 80, 320, 180)
         self._max_bytes = max(chunk_bytes * 2, int(max_buffer_ms * _BYTES_PER_MS_24K))
         self._chunk_bytes = max(1024, int(chunk_bytes) - (int(chunk_bytes) % 2))
         self._primed = False
@@ -107,7 +107,7 @@ class AdaptiveJitterBuffer:
 
     def set_target_latency_ms(self, ms: int) -> None:
         with self._lock:
-            self._target_latency_ms = _clamp_int(ms, 60, 300, self._target_latency_ms)
+            self._target_latency_ms = _clamp_int(ms, 80, 320, self._target_latency_ms)
 
     def put(self, pcm_bytes: bytes) -> None:
         if not pcm_bytes:
@@ -184,6 +184,48 @@ class AdaptiveJitterBuffer:
             if len(self._buf) < 2:
                 self._data_ready.clear()
             return out, is_onset
+
+    def read_callback(self, byte_count: int) -> tuple[bytes, bool, bool]:
+        """Exact-length non-blocking read for real-time PortAudio output callbacks.
+
+        Returns ``(pcm_bytes_exact_len, has_audio, is_onset)``. Outputs zero silence
+        whenever still priming or recovering from a network gap so hardware clocks stay steady.
+        """
+        req = max(2, int(byte_count))
+        req -= req % 2
+        with self._lock:
+            avail = len(self._buf)
+            target_bytes = self._target_latency_ms * _BYTES_PER_MS_24K
+            is_onset = not self._primed
+
+            if not self._primed:
+                if avail >= target_bytes or (self._turn_done and avail >= 2):
+                    self._primed = True
+                else:
+                    return b"\x00" * req, False, False
+
+            if avail == 0:
+                if not self._turn_done:
+                    self.turn_underruns += 1
+                    self._primed = False
+                self._data_ready.clear()
+                return b"\x00" * req, False, False
+
+            if avail >= req:
+                out = bytes(self._buf[:req])
+                del self._buf[:req]
+                if len(self._buf) < 2:
+                    self._data_ready.clear()
+                return out, True, is_onset
+
+            # Partial buffer left: pad cleanly to exact req length
+            part = bytes(self._buf)
+            self._buf.clear()
+            self._data_ready.clear()
+            if not self._turn_done:
+                self.turn_underruns += 1
+                self._primed = False
+            return part + (b"\x00" * (req - len(part))), True, is_onset
 
     def finish_turn_metrics(self, profile: VoiceProfileStore | None = None) -> tuple[int, int]:
         """Reset turn counters and let VoiceProfileStore self-tune latency."""

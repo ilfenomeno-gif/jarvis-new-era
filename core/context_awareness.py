@@ -260,6 +260,7 @@ class ContextEngine:
         self._thread: threading.Thread | None = None
         self._window_listeners: set[Callable[[], None]] = set()
         self._busy_provider: Callable[[], bool] | None = None
+        self._calendar_retry_after = 0.0
         self._context = {
             "window_title": None, "window_category": None, "app_name": None,
             "app_process": None, "time_of_day": None,
@@ -284,6 +285,10 @@ class ContextEngine:
             ("locked", self._lock_reader),
             ("calendar", lambda: self._calendar_reader(now)),
         ):
+            if name == "calendar" and time.monotonic() < self._calendar_retry_after:
+                values["calendar"] = {"status": "unavailable"}
+                values["calendar_updated_monotonic"] = None
+                continue
             try:
                 result = reader()
                 if name == "window":
@@ -327,8 +332,11 @@ class ContextEngine:
                 else:
                     values["calendar"] = result
                     values["calendar_updated_monotonic"] = time.monotonic()
+                    self._calendar_retry_after = 0.0
             except Exception as exc:
                 errors[name] = type(exc).__name__
+                if name == "calendar" and isinstance(exc, ConnectorError):
+                    self._calendar_retry_after = time.monotonic() + 600.0
                 if (name == "window" and os.environ.get("JARVIS_LOG_LEGACY") != "1"
                         and os.environ.get("JARVIS_LOG_DIAGNOSTIC", "1") == "1"):
                     _LOG.warning(

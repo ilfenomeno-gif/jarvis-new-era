@@ -269,25 +269,25 @@ def test_adaptive_jitter_buffer_self_tunes_and_persists_profile(tmp_path) -> Non
 
     profile_path = tmp_path / "voice_profile.json"
     profile = VoiceProfileStore(profile_path)
-    assert profile.target_latency_ms == 120
+    assert profile.target_latency_ms == 180
 
     jb = AdaptiveJitterBuffer(target_latency_ms=profile.target_latency_ms, chunk_bytes=2048)
-    # Odd-byte chunk primes once target latency (120ms = 5760 bytes) is reached
+    # Odd-byte chunk primes once target latency (180ms = 8640 bytes) is reached
     jb.put(b"\x01\x02" * 1000 + b"\x03")
     out0, _ = jb.pop_batch()
     assert out0 == b""
-    jb.put(b"\x04" + b"\x05\x06" * 2000)
+    jb.put(b"\x04" + b"\x05\x06" * 3500)
     out1, onset1 = jb.pop_batch()
     assert onset1 is True and len(out1) == 2048 and len(out1) % 2 == 0
 
     # Simulate an underrun mid-turn -> self-tuning raises latency target and saves
     jb.turn_underruns = 2
     _, new_ms = jb.finish_turn_metrics(profile)
-    assert new_ms == 140
+    assert new_ms == 200
     profile.save()
 
     reloaded = VoiceProfileStore(profile_path)
-    assert reloaded.target_latency_ms == 140
+    assert reloaded.target_latency_ms == 200
     assert reloaded.sessions_tuned == 1
     assert reloaded.total_underruns == 2
 
@@ -316,3 +316,48 @@ def test_ui_telemetry_decoupler_and_mic_queue_overflow_safety() -> None:
     audio_io._enqueue_mic_frame(q, {"data": b"fresh"})
     assert q.get_nowait()["data"] == b"mid"
     assert q.get_nowait()["data"] == b"fresh"
+
+
+def test_jitter_buffer_read_callback_outputs_continuous_silence_until_primed_and_recovers() -> None:
+    from core.voice_pipeline import AdaptiveJitterBuffer
+
+    jb = AdaptiveJitterBuffer(target_latency_ms=100)  # 4800 bytes target
+    jb.put(b"\x10\x20" * 1000)  # 2000 bytes (< 4800 target)
+    sil, has_audio, onset = jb.read_callback(2048)
+    assert len(sil) == 2048 and has_audio is False and onset is False and sil == b"\x00" * 2048
+
+    # Reach priming threshold (2000 + 3000 = 5000 >= 4800)
+    jb.put(b"\x30\x40" * 1500)
+    b1, has_audio1, onset1 = jb.read_callback(2048)
+    assert len(b1) == 2048 and has_audio1 is True and onset1 is True
+
+    b2, has_audio2, onset2 = jb.read_callback(2048)
+    assert len(b2) == 2048 and has_audio2 is True and onset2 is False
+
+    # Partial remainder padded cleanly + marks underrun and un-primes for re-sync
+    b3, has_audio3, _ = jb.read_callback(2048)
+    assert len(b3) == 2048 and has_audio3 is True
+    assert jb.turn_underruns == 1
+
+
+def test_context_awareness_calendar_connector_error_backs_off() -> None:
+    from core.connectors import ConnectorError
+    from core.context_awareness import ContextEngine
+
+    calls = [0]
+
+    def broken_calendar(_now):
+        calls[0] += 1
+        raise ConnectorError("offline")
+
+    engine = ContextEngine(
+        window_reader=lambda: ("Editor", "work"),
+        idle_reader=lambda: 0.0,
+        calendar_reader=broken_calendar,
+        lock_reader=lambda: False,
+    )
+    engine.update()
+    engine.update()
+    engine.update()
+    assert calls[0] == 1
+    assert engine.get_context()["calendar"]["status"] == "unavailable"
