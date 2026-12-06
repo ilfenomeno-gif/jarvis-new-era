@@ -1612,6 +1612,20 @@ class JarvisLabIdeWidget(QWidget):
             source_text = arg.strip() or self._last_assistant_reply
             ok = self.apply_code_from_text(source_text)
             return "applied" if ok else None
+        if low.startswith("/brain"):
+            from core.multi_agent_brain import heuristic_plan
+
+            _, _, arg_obj = raw.partition(" ")
+            objective = arg_obj.strip() or "Analizza e migliora il progetto corrente"
+            steps = heuristic_plan(objective, ("researcher", "analyst", "coder", "debugger"))
+            lines = [f"Piano Cervello Multi-Agente ({len(steps)} step DAG):"]
+            for st in steps:
+                deps = f" <- {', '.join(st.depends_on)}" if st.depends_on else " (parallelo iniziale)"
+                lines.append(f"- {st.id} [{st.role}]{deps}: {st.task}")
+            summary = "\n".join(lines)
+            self._status_lbl.setText(f"Brain DAG pronto ({len(steps)} step)")
+            self.append_chat("assistant", summary)
+            return summary
 
         expanded_map = {
             "/plan": "Crea un piano tecnico dettagliato passo-passo basato sui file importati.",

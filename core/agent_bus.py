@@ -47,6 +47,12 @@ class AgentBus:
     def agents(self) -> tuple[Agent, ...]:
         return tuple(self._agents.values())
 
+    def roles(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(agent.role for agent in self._agents.values()))
+
+    def agent_for_role(self, role: str) -> Agent | None:
+        return next((a for a in self._agents.values() if a.role == role), None)
+
     def subscribe(self, handler: Callable[[Event], Awaitable[None]]) -> Subscription:
         return self.events.subscribe("agent.message", handler)
 
@@ -55,7 +61,9 @@ class AgentBus:
             raise ValueError("message must be non-empty text")
         await self.events.publish(Event("agent.message", {"message": message}))
 
-    async def dispatch_task(self, agent_id: str, task: str) -> str:
+    async def dispatch_task(
+        self, agent_id: str, task: str, *, timeout: float | None = None
+    ) -> str:
         if not isinstance(task, str) or not task.strip():
             raise ValueError("task must be non-empty text")
         try:
@@ -66,7 +74,12 @@ class AgentBus:
             agent.status = "working"
             _LOG.info("[AGENT] Attività avviata: %s", agent.id)
             try:
-                result = await agent.handle(task)
+                coro = agent.handle(task)
+                result = (
+                    await asyncio.wait_for(coro, timeout=timeout)
+                    if timeout is not None
+                    else await coro
+                )
                 if not isinstance(result, str):
                     raise TypeError("agent result must be text")
                 return result

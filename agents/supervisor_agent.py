@@ -1,7 +1,8 @@
 import json
 import re
-from pathlib import Path
 import sys
+from pathlib import Path
+
 
 def get_base_dir():
     if getattr(sys, "frozen", False):
@@ -17,7 +18,6 @@ def _get_api_key() -> str:
 
 def _get_model(model_name: str = "gemini-flash-latest"):
     from google import genai
-    import time
     _c = genai.Client(api_key=_get_api_key())
     class _W:
         def generate_content(self, contents):
@@ -53,7 +53,15 @@ Return ONLY valid JSON with this structure:
         text = re.sub(r"\r?\n?```\s*$", "", text)
         return json.loads(text.strip())
     except Exception as e:
-        return {"error": str(e), "plan_summary": "Failed to parse plan"}
+        clean = str(task_description or "").strip()
+        return {
+            "plan_summary": f"Piano fallback per: {clean[:120]}" if clean else "Piano fallback",
+            "research_tasks": [f"Analizza requisiti e API per: {clean[:80]}"] if clean else [],
+            "coding_tasks": [f"Implementa soluzione modulare per: {clean[:80]}"] if clean else [],
+            "testing_tasks": ["Esegui pytest e verifica edge case"],
+            "fallback": True,
+            "error": str(e),
+        }
 
 def supervisor_action(parameters: dict, **kwargs) -> str:
     task = parameters.get("task", "")
