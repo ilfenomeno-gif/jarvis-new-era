@@ -195,56 +195,8 @@ class JarvisLabIdeWidget(QWidget):
         )
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 8, 10, 8)
-        root.setSpacing(8)
-
-        # ── Top Technical Header ─────────────────────────────────────────────
-        top_bar = QFrame()
-        top_bar.setStyleSheet(
-            "QFrame { background: rgba(10, 17, 26, 220); "
-            "border: 1px solid rgba(56, 189, 248, 85); border-radius: 6px; }"
-        )
-        top_lay = QHBoxLayout(top_bar)
-        top_lay.setContentsMargins(12, 6, 12, 6)
-        top_lay.setSpacing(12)
-
-        brand_lbl = QLabel("J.A.R.V.I.S. // ARTIFICIAL INTELLIGENCE")
-        brand_lbl.setStyleSheet(
-            "color: #38BDF8; font-family: 'Segoe UI', sans-serif; font-size: 11px; "
-            "font-weight: 700; letter-spacing: 0.14em; border: 0; background: transparent;"
-        )
-        top_lay.addWidget(brand_lbl)
-
-        core_badge = QLabel("LABORATORIO IDE // J.A.R.V.I.S.")
-        core_badge.setStyleSheet(
-            "color: #E2E8F0; background: #121C29; border: 1px solid #4A5868; "
-            "border-radius: 4px; padding: 2px 8px; font-family: 'Consolas', monospace; "
-            "font-size: 10px; font-weight: bold;"
-        )
-        top_lay.addWidget(core_badge)
-        top_lay.addStretch(1)
-
-        self._hdr_metrics_lbl = QLabel("FILE: 000 · DIM: 0 B · FORMATO: PRONTO")
-        self._hdr_metrics_lbl.setStyleSheet(
-            "color: #7DD3FC; font-family: 'Consolas', monospace; font-size: 10.5px; "
-            "font-weight: bold; letter-spacing: 0.06em; border: 0; background: transparent;"
-        )
-        top_lay.addWidget(self._hdr_metrics_lbl)
-        top_lay.addStretch(1)
-
-        self._ide_clock_lbl = QLabel(time.strftime("%H:%M:%S"))
-        self._ide_clock_lbl.setStyleSheet(
-            "color: #F8FAFC; font-family: 'Consolas', monospace; font-size: 14px; "
-            "font-weight: bold; letter-spacing: 0.1em; border: 0; background: transparent;"
-        )
-        top_lay.addWidget(self._ide_clock_lbl)
-        root.addWidget(top_bar)
-
-        self._clock_timer = QTimer(self)
-        self._clock_timer.setInterval(1000)
-        self._clock_timer.timeout.connect(self._update_clock)
-        if os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() != "offscreen":
-            self._clock_timer.start()
+        root.setContentsMargins(6, 4, 6, 4)
+        root.setSpacing(6)
 
         btn_qss = (
             "QPushButton { background: rgba(18, 28, 41, 225); color: #7DD3FC; "
@@ -257,16 +209,35 @@ class JarvisLabIdeWidget(QWidget):
         main_split = QSplitter(Qt.Orientation.Horizontal, self)
         main_split.setHandleWidth(3)
 
-        # Curved Ultrawide Monitor Bezel Container
+        # Curved Ultrawide Monitor Bezel Container (single unified core bar, zero duplicate clock/header)
         monitor_bezel = QFrame()
         monitor_bezel.setObjectName("CurvedMonitorBezel")
         monitor_bezel.setStyleSheet(
             "QFrame#CurvedMonitorBezel { background: rgba(10, 17, 26, 222); "
             "border: 2px solid #4A5868; border-radius: 12px; }"
         )
-        monitor_lay = QHBoxLayout(monitor_bezel)
-        monitor_lay.setContentsMargins(8, 8, 8, 8)
-        monitor_lay.setSpacing(6)
+        monitor_outer = QVBoxLayout(monitor_bezel)
+        monitor_outer.setContentsMargins(8, 6, 8, 8)
+        monitor_outer.setSpacing(6)
+
+        mon_hdr = QHBoxLayout()
+        mon_hdr.setContentsMargins(2, 0, 2, 0)
+        mon_hdr.setSpacing(10)
+        core_badge = QLabel("LABORATORIO IDE // J.A.R.V.I.S.")
+        core_badge.setStyleSheet(
+            "color: #38BDF8; background: #121C29; border: 1px solid #4A5868; "
+            "border-radius: 4px; padding: 2px 8px; font-family: 'Consolas', monospace; "
+            "font-size: 10px; font-weight: bold; letter-spacing: 0.08em;"
+        )
+        mon_hdr.addWidget(core_badge)
+        mon_hdr.addStretch(1)
+        self._hdr_metrics_lbl = QLabel("FILE: 000 · DIM: 0 B · FORMATO: PRONTO")
+        self._hdr_metrics_lbl.setStyleSheet(
+            "color: #7DD3FC; font-family: 'Consolas', monospace; font-size: 10px; "
+            "font-weight: bold; letter-spacing: 0.06em; border: 0; background: transparent;"
+        )
+        mon_hdr.addWidget(self._hdr_metrics_lbl)
+        monitor_outer.addLayout(mon_hdr)
 
         mon_split = QSplitter(Qt.Orientation.Horizontal, monitor_bezel)
         mon_split.setHandleWidth(2)
@@ -379,7 +350,7 @@ class JarvisLabIdeWidget(QWidget):
         self._add_welcome_tab()
         mon_split.addWidget(center_frame)
         mon_split.setSizes([240, 560])
-        monitor_lay.addWidget(mon_split)
+        monitor_outer.addWidget(mon_split, stretch=1)
         main_split.addWidget(monitor_bezel)
 
         # ── Right Glassmorphic Sidebar Assistant (Top Console+Chat | Bottom Arc+Input) ──
@@ -518,11 +489,7 @@ class JarvisLabIdeWidget(QWidget):
             painter.end()
         super().paintEvent(event)
 
-    def _update_clock(self) -> None:
-        self._ide_clock_lbl.setText(time.strftime("%H:%M:%S"))
-
     def stop_timers(self) -> None:
-        self._clock_timer.stop()
         if hasattr(self, "arc_reactor"):
             self.arc_reactor.stop_timer()
 

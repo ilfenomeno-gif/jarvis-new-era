@@ -24,7 +24,6 @@ from PyQt6.QtWidgets import (
 )
 
 from core.study_maps import default_maps_dir, generate_study_map
-from ui_components.theme import C
 
 
 class _ZoomableGraphicsView(QGraphicsView):
@@ -41,7 +40,7 @@ class _ZoomableGraphicsView(QGraphicsView):
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
-        self.setStyleSheet(f"QGraphicsView {{ background: #020c14; border: 1px solid {C.BORDER}; }}")
+        self.setStyleSheet("QGraphicsView { background: #0A111A; border: 1px solid #2C3744; border-radius: 6px; }")
 
     def wheelEvent(self, event) -> None:
         delta = event.angleDelta().y()
@@ -86,7 +85,7 @@ class NativeStudyWhiteboard(QWidget):
         self._svg_item: QGraphicsSvgItem | None = None
 
         self.setObjectName("NativeStudyWhiteboard")
-        self.setStyleSheet(f"QWidget#NativeStudyWhiteboard {{ background: {C.DARK}; }}")
+        self.setStyleSheet("QWidget#NativeStudyWhiteboard { background: #0A111A; color: #E2E8F0; }")
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
@@ -96,23 +95,23 @@ class NativeStudyWhiteboard(QWidget):
         header.setSpacing(6)
 
         self._title_label = QLabel("LAVAGNA STUDIO")
-        self._title_label.setFont(QFont("Courier New", 9, QFont.Weight.Bold))
-        self._title_label.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+        self._title_label.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+        self._title_label.setStyleSheet("color: #38BDF8; background: transparent;")
         header.addWidget(self._title_label)
 
         self._badge_label = QLabel("MAPPA")
-        self._badge_label.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        self._badge_label.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
         self._badge_label.setStyleSheet(
-            f"color: {C.ACC}; border: 1px solid {C.BORDER}; border-radius: 4px; padding: 2px 6px;"
+            "color: #F59E0B; background: #121C29; border: 1px solid #4A5868; border-radius: 4px; padding: 2px 7px;"
         )
         header.addWidget(self._badge_label)
         header.addStretch(1)
 
         btn_css = (
-            f"QPushButton {{ background: {C.PANEL}; color: {C.PRI}; "
-            f"border: 1px solid {C.BORDER}; border-radius: 4px; padding: 3px 8px; "
-            f"font-family: 'Courier New'; font-size: 11px; }}"
-            f"QPushButton:hover {{ border-color: {C.PRI}; }}"
+            "QPushButton { background: #121C29; color: #7DD3FC; "
+            "border: 1px solid rgba(56, 189, 248, 85); border-radius: 4px; padding: 3px 8px; "
+            "font-family: 'Consolas', monospace; font-size: 10px; font-weight: bold; } "
+            "QPushButton:hover { border-color: #38BDF8; background: #1E3A5F; color: #F8FAFC; }"
         )
         for text, slot in (
             ("Zoom −", self.zoom_out),
@@ -139,20 +138,20 @@ class NativeStudyWhiteboard(QWidget):
         self._page_tabs.setTabsClosable(True)
         self._page_tabs.setExpanding(False)
         self._page_tabs.setStyleSheet(
-            f"QTabBar::tab {{ background: #030910; color: {C.TEXT_DIM}; "
-            f"border: 1px solid {C.BORDER}; border-bottom: 0; border-radius: 2px; "
-            f"padding: 4px 10px; font-family: 'Consolas', monospace; font-size: 10px; margin-right: 3px; }} "
-            f"QTabBar::tab:selected {{ background: #071e30; color: {C.PRI}; border-color: {C.PRI}; font-weight: bold; }}"
+            "QTabBar::tab { background: #121C29; color: #94A3B8; "
+            "border: 1px solid #2C3744; border-bottom: 0; border-radius: 3px; "
+            "padding: 4px 10px; font-family: 'Consolas', monospace; font-size: 10px; margin-right: 3px; } "
+            "QTabBar::tab:selected { background: #0A111A; color: #38BDF8; border-color: #38BDF8; font-weight: bold; }"
         )
         self._page_tabs.currentChanged.connect(self._on_page_tab_changed)
         self._page_tabs.tabCloseRequested.connect(self._close_page_tab)
         pages_bar.addWidget(self._page_tabs, stretch=1)
 
         tpl_css = (
-            f"QPushButton {{ background: #000000; color: {C.ACC}; "
-            f"border: 1px solid rgba(0, 212, 255, 70); border-radius: 2px; padding: 2px 7px; "
-            f"font-family: 'Consolas', monospace; font-size: 9.5px; font-weight: bold; }} "
-            f"QPushButton:hover {{ border-color: {C.PRI}; color: #ffffff; background: #072235; }}"
+            "QPushButton { background: #121C29; color: #7DD3FC; "
+            "border: 1px solid rgba(56, 189, 248, 85); border-radius: 3px; padding: 2px 7px; "
+            "font-family: 'Consolas', monospace; font-size: 9.5px; font-weight: bold; } "
+            "QPushButton:hover { border-color: #38BDF8; color: #F8FAFC; background: #1E3A5F; }"
         )
         for tpl_label, mtype in (
             ("+ Concettuale", "concept_map"),
@@ -173,7 +172,7 @@ class NativeStudyWhiteboard(QWidget):
         topic_bar.setSpacing(6)
         topic_lbl = QLabel("CREA SU TEMA")
         topic_lbl.setStyleSheet(
-            "color: #7bb4d4; font-family: 'Consolas', monospace; font-size: 9px; font-weight: bold;"
+            "color: #7DD3FC; font-family: 'Consolas', monospace; font-size: 9px; font-weight: bold;"
         )
         topic_bar.addWidget(topic_lbl)
 
@@ -190,19 +189,19 @@ class NativeStudyWhiteboard(QWidget):
         ):
             self._type_combo.addItem(label, kind)
         self._type_combo.setStyleSheet(
-            "QComboBox { background: #03101c; color: #bfefff; border: 1px solid rgba(0, 212, 255, 70); "
-            "border-radius: 2px; padding: 3px 8px; font-family: 'Segoe UI', sans-serif; font-size: 10px; } "
-            "QComboBox QAbstractItemView { background: #03101c; color: #d8f6ff; selection-background-color: #093450; }"
+            "QComboBox { background: #121C29; color: #E2E8F0; border: 1px solid #4A5868; "
+            "border-radius: 4px; padding: 3px 8px; font-family: 'Segoe UI', sans-serif; font-size: 10px; } "
+            "QComboBox QAbstractItemView { background: #121C29; color: #E2E8F0; selection-background-color: #1E3A5F; }"
         )
         topic_bar.addWidget(self._type_combo)
 
         self._topic_input = QLineEdit()
         self._topic_input.setPlaceholderText(
-            "Chiedi qualsiasi argomento (es. filosofia, rivoluzione francese, algoritmo di Dijkstra)…"
+            "Chiedi qualsiasi argomento (es. filosofia, epoca romana, algoritmo di Dijkstra)…"
         )
         self._topic_input.setStyleSheet(
-            "QLineEdit { background: #020810; color: #e2f8ff; border: 1px solid rgba(0, 212, 255, 75); "
-            "border-radius: 2px; padding: 4px 8px; font-family: 'Segoe UI', sans-serif; font-size: 11px; }"
+            "QLineEdit { background: #0A111A; color: #F8FAFC; border: 1px solid rgba(56, 189, 248, 95); "
+            "border-radius: 4px; padding: 4px 8px; font-family: 'Segoe UI', sans-serif; font-size: 11px; }"
         )
         self._topic_input.returnPressed.connect(lambda: self.request_topic_map())
         topic_bar.addWidget(self._topic_input, stretch=1)
@@ -210,10 +209,10 @@ class NativeStudyWhiteboard(QWidget):
         self._create_topic_btn = QPushButton("Crea Mappa")
         self._create_topic_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._create_topic_btn.setStyleSheet(
-            "QPushButton { background: #05263d; color: #00e5ff; border: 1px solid #00d4ff; "
-            "border-radius: 2px; padding: 4px 12px; font-family: 'Consolas', monospace; "
+            "QPushButton { background: #121C29; color: #F59E0B; border: 1px solid #F59E0B; "
+            "border-radius: 4px; padding: 4px 12px; font-family: 'Consolas', monospace; "
             "font-size: 10px; font-weight: bold; } "
-            "QPushButton:hover { background: #093b5e; color: #ffffff; }"
+            "QPushButton:hover { background: #F59E0B; color: #0A111A; }"
         )
         self._create_topic_btn.clicked.connect(lambda: self.request_topic_map())
         topic_bar.addWidget(self._create_topic_btn)
@@ -224,8 +223,8 @@ class NativeStudyWhiteboard(QWidget):
         root.addWidget(self._view, stretch=1)
 
         self._status_label = QLabel("Pronta · trascina per spostarti, rotella per zoomare.")
-        self._status_label.setFont(QFont("Courier New", 8))
-        self._status_label.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        self._status_label.setFont(QFont("Consolas", 8))
+        self._status_label.setStyleSheet("color: #94A3B8; background: transparent;")
         root.addWidget(self._status_label)
 
     def _render_current_svg(self, *, title: str, map_type: str, label: str, svg_xml: str) -> bool:
