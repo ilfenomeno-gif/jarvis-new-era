@@ -1125,7 +1125,7 @@ class Mark58DockBar(QWidget):
             ("memory", "MEMORY", "memory"),
             ("board", "BOARD", "page_whiteboard"),
             ("ide", "IDE", "page_lab"),
-            ("screen", "SCREEN", "gev"),
+            ("screen", "SCREEN", "fullscreen"),
         )
         for key, lbl, act in items:
             btn = _Mark58DockBtn(key, lbl, self)
