@@ -16,6 +16,41 @@ import numpy as np
 
 from runtime import get_main_module as _main
 
+_ECHO_TAIL_SECONDS = 0.35
+_FADE_IN_SAMPLES = 96
+_PREBUFFER_TARGET_BYTES = 14_400
+_MAX_BATCH_BYTES = 19_200
+
+
+def _drain_audio_queue(live) -> int:
+    """Discard any buffered audio chunks cleanly without raising."""
+    q = getattr(live, "audio_in_queue", None)
+    if q is None:
+        return 0
+    drained = 0
+    while True:
+        try:
+            q.get_nowait()
+            drained += 1
+        except Exception:
+            break
+    return drained
+
+
+def _apply_edge_ramp(pcm_bytes: bytes, *, fade_in: bool = False) -> bytes:
+    """Apply a subtle ~4 ms fade-in ramp at speech onset to prevent WASAPI clicks."""
+    if not fade_in or len(pcm_bytes) < 4:
+        return pcm_bytes
+    usable = len(pcm_bytes) - (len(pcm_bytes) % 2)
+    samples = np.frombuffer(pcm_bytes[:usable], dtype=np.int16)
+    ramp_len = min(_FADE_IN_SAMPLES, samples.shape[0])
+    if ramp_len <= 1:
+        return pcm_bytes[:usable]
+    out = samples.copy()
+    ramp = np.linspace(0.0, 1.0, num=ramp_len, endpoint=True, dtype=np.float32)
+    out[:ramp_len] = np.rint(out[:ramp_len].astype(np.float32) * ramp).astype(np.int16)
+    return out.tobytes()
+
 
 def _resample_int16(frame, src_rate: int, dst_rate: int):
     """Linearly resample an int16 mono/column frame from ``src_rate`` to ``dst_rate``."""
@@ -528,6 +563,8 @@ async def receive_audio(live):
                 sc = response.server_content
                 input_transcription = getattr(sc, "input_transcription", None) if sc is not None else None
                 if input_transcription is not None and getattr(input_transcription, "text", None) and not in_buf:
+                    if getattr(live, "_interrupted", False):
+                        live._interrupted = False
                     main.JarvisLive._live_turn_tracker(live).register(session, None)
                 response_turn_token, response_task_id = main.JarvisLive._live_turn_tracker(live).current(session)
 
@@ -538,12 +575,23 @@ async def receive_audio(live):
                     live._resume_handle = sru.new_handle
 
                 ambient_handled = _record_input_transcription(live, sc, in_buf, ambient_handled, response_task_id)
+                audio_bytes = live_audio_data(response)
+                if sc and getattr(sc, "interrupted", False):
+                    _drain_audio_queue(live)
+                    out_buf.clear()
+                    output_started = False
+                    if not audio_bytes:
+                        live.set_speaking(False)
+                        if getattr(live, "_turn_done_event", None) is not None:
+                            live._turn_done_event.clear()
                 output_started = await _enqueue_model_audio(
-                    live, live_audio_data(response), output_started, response_task_id,
+                    live, audio_bytes, output_started, response_task_id,
                 )
 
                 if sc:
-                    if sc.output_transcription and sc.output_transcription.text:
+                    if getattr(sc, "interrupted", False):
+                        out_buf.clear()
+                    elif sc.output_transcription and sc.output_transcription.text:
                         touch = getattr(live, "_touch_active_queue_command", None)
                         if callable(touch):
                             touch()
@@ -680,51 +728,92 @@ async def play_audio(live):
             raise
 
     speaking_active = False
+    last_write_end = 0.0
+    carry_byte = b""
     try:
         while True:
             try:
                 chunk = await asyncio.wait_for(live.audio_in_queue.get(), timeout=0.1)
             except TimeoutError:
+                carry_byte = b""
                 if (
                     live._turn_done_event
                     and live._turn_done_event.is_set()
                     and live.audio_in_queue.empty()
                 ):
+                    barge_evt = getattr(live, "_barge_in_active", None)
+                    interrupted_now = bool(getattr(live, "_interrupted", False)) or bool(
+                        barge_evt is not None and barge_evt.is_set()
+                    )
+                    remaining = (
+                        _ECHO_TAIL_SECONDS - (time.monotonic() - last_write_end)
+                        if (last_write_end > 0.0 and not interrupted_now)
+                        else 0.0
+                    )
+                    if remaining > 0.005:
+                        speaking_active = False
+                        continue
                     if live._echo_guard is not None:
                         live._echo_guard.reset()
                     live.set_speaking(False)
                     live._turn_done_event.clear()
+                    last_write_end = 0.0
                 speaking_active = False
                 continue
 
             ambient = getattr(live, "_ambient", None)
             if ambient is not None and ambient.is_silent():
+                carry_byte = b""
+                continue
+            if getattr(live, "_interrupted", False):
+                _drain_audio_queue(live)
+                carry_byte = b""
+                speaking_active = False
                 continue
 
-            batch = bytearray(chunk)
-            # Brief burst pre-buffer on speech onset absorbs Gemini / WASAPI jitter
-            if not speaking_active:
+            was_silent = not speaking_active
+            batch = bytearray(carry_byte)
+            batch.extend(chunk)
+            carry_byte = b""
+
+            # Adaptive pre-buffer on speech onset absorbs Gemini / WASAPI jitter
+            if was_silent:
                 speaking_active = True
                 turn_done = bool(live._turn_done_event and live._turn_done_event.is_set())
                 if not turn_done:
-                    for _ in range(2):
-                        if len(batch) >= 9600:
+                    for _ in range(4):
+                        if (
+                            len(batch) >= _PREBUFFER_TARGET_BYTES
+                            or getattr(live, "_interrupted", False)
+                            or (live._turn_done_event and live._turn_done_event.is_set())
+                        ):
                             break
                         try:
-                            nxt = await asyncio.wait_for(live.audio_in_queue.get(), timeout=0.025)
+                            nxt = await asyncio.wait_for(live.audio_in_queue.get(), timeout=0.03)
                             batch.extend(nxt)
                         except TimeoutError:
                             break
-            while len(batch) < 19200:
+            while len(batch) < _MAX_BATCH_BYTES:
                 try:
                     batch.extend(live.audio_in_queue.get_nowait())
                 except asyncio.QueueEmpty:
                     break
+            if getattr(live, "_interrupted", False):
+                _drain_audio_queue(live)
+                carry_byte = b""
+                speaking_active = False
+                continue
+            if len(batch) % 2:
+                carry_byte = bytes((batch.pop(),))
+            if not batch:
+                continue
             if stream is None:
                 continue
 
+            pcm_bytes = _apply_edge_ramp(bytes(batch), fade_in=was_silent)
+
             if not live._page_reader_audio_active.is_set():
-                level = main._pcm_level(np.frombuffer(bytes(batch), dtype=np.int16))
+                level = main._pcm_level(np.frombuffer(pcm_bytes, dtype=np.int16))
                 live.set_speaking(True, level=level)
                 with suppress(Exception):
                     live.ui.set_audio_level(level)
@@ -733,11 +822,12 @@ async def play_audio(live):
                 continue
             try:
                 if live._echo_guard is not None:
-                    output_pcm = np.frombuffer(bytes(batch), dtype=np.int16)
+                    output_pcm = np.frombuffer(pcm_bytes, dtype=np.int16)
                     live._echo_guard.note_output(
                         output_pcm, main.RECEIVE_SAMPLE_RATE, main._pcm_level(output_pcm),
                     )
-                await asyncio.to_thread(stream.write, bytes(batch))
+                await asyncio.to_thread(stream.write, pcm_bytes)
+                last_write_end = time.monotonic()
             except sd.PortAudioError as exc:
                 failed_device = spk_dev
                 _close_spk(stream)
@@ -751,7 +841,8 @@ async def play_audio(live):
                             exclude=(failed_device,),
                         )
                         stream = _open_spk(fallback)
-                        await asyncio.to_thread(stream.write, bytes(batch))
+                        await asyncio.to_thread(stream.write, pcm_bytes)
+                        last_write_end = time.monotonic()
                     except (RuntimeError, sd.PortAudioError) as fallback_exc:
                         if stream is not None:
                             _close_spk(stream)

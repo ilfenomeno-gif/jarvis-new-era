@@ -1,0 +1,238 @@
+"""Regression tests for JARVIS speech smoothness, barge-in/interrupt recovery & echo tail."""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+import main
+from runtime import audio_io
+
+
+def _make_bare_live() -> main.JarvisLive:
+    live = main.JarvisLive.__new__(main.JarvisLive)
+    live._speaking_lock = threading.Lock()
+    live._is_speaking = False
+    live._active_queue_command = None
+    live._turn_done_event = asyncio.Event()
+    live.audio_in_queue = asyncio.Queue()
+    live._page_reader_audio_active = threading.Event()
+    live._echo_guard = None
+    live._barge_in_active = threading.Event()
+    live._ambient = None
+    live._interrupted = False
+    live._resume_handle = None
+    live._wake_word_gate = None
+    live._brain_router = SimpleNamespace(backend="gemini")
+    live._live_personality = None
+    live._local_pending_confirmation = None
+    live._recent_user_texts = []
+    live._session_log = []
+    live._dashboard = None
+    live._asst_name = "JARVIS"
+    live._pending_vision = None
+    live._vision_close_pending = False
+    live._vision_cam_active = False
+    live._vision_busy = False
+    live._last_user_speech = 0.0
+    live._hud = SimpleNamespace(
+        set_speaking=lambda *_a, **_k: None,
+        push_chat=lambda *_a, **_k: None,
+        say=lambda *_a, **_k: None,
+    )
+    live.ui = SimpleNamespace(
+        muted=False,
+        write_log=lambda *_a, **_k: None,
+        set_state=lambda *_a, **_k: None,
+        set_audio_level=lambda *_a, **_k: None,
+        show_gemini_chat=lambda: None,
+    )
+    live._set_task_idle = lambda *_a, **_k: None
+    live._set_task_idle_for_command = lambda *_a, **_k: None
+    live._observe_pattern_feedback = lambda *_a: None
+    live._route_voice_transcript = lambda *_a: False
+    return live
+
+
+def test_set_speaking_does_not_spam_ui_state_while_speaking() -> None:
+    live = _make_bare_live()
+    ui_states: list[str] = []
+    hud_levels: list[float | None] = []
+    live.ui.set_state = ui_states.append
+    live._hud.set_speaking = lambda _v, level=None: hud_levels.append(level)
+
+    for i in range(20):
+        live.set_speaking(True, level=0.1 + i * 0.01)
+    live.set_speaking(False, level=0.0)
+    live.set_speaking(False, level=0.0)
+
+    assert ui_states == ["SPEAKING", "LISTENING"]
+    assert len(hud_levels) == 22
+
+
+def test_server_interrupted_drains_stale_audio_queue_and_stops_overlap() -> None:
+    async def scenario() -> None:
+        live = _make_bare_live()
+        # Seed stale unplayed chunks from an interrupted turn
+        live.audio_in_queue.put_nowait(b"\x01\x02" * 600)
+        live.audio_in_queue.put_nowait(b"\x03\x04" * 600)
+        live._turn_done_event.set()
+        spoken_flags: list[bool] = []
+        live.set_speaking = lambda val, **_kw: spoken_flags.append(val)
+
+        msg_interrupted = SimpleNamespace(
+            server_content=SimpleNamespace(
+                input_transcription=None,
+                output_transcription=SimpleNamespace(text="vecchia frase"),
+                interrupted=True,
+                turn_complete=False,
+                model_turn=None,
+            ),
+            session_resumption_update=None,
+            tool_call=None,
+        )
+        fresh_pcm = b"\x10\x00" * 100
+        msg_new_turn = SimpleNamespace(
+            server_content=SimpleNamespace(
+                input_transcription=SimpleNamespace(text="dimmi", finished=True),
+                output_transcription=SimpleNamespace(text="Nuova risposta."),
+                interrupted=False,
+                turn_complete=True,
+                model_turn=SimpleNamespace(
+                    parts=[SimpleNamespace(inline_data=SimpleNamespace(data=fresh_pcm))]
+                ),
+            ),
+            session_resumption_update=None,
+            tool_call=None,
+        )
+
+        said: list[str] = []
+        live._hud.say = lambda txt, **_kw: said.append(txt)
+
+        class FakeSession:
+            async def receive(self):
+                yield msg_interrupted
+                yield msg_new_turn
+                raise asyncio.CancelledError
+
+        live.session = FakeSession()
+        with pytest.raises(asyncio.CancelledError):
+            await audio_io.receive_audio(live)
+
+        assert False in spoken_flags
+        queued = []
+        while not live.audio_in_queue.empty():
+            queued.append(live.audio_in_queue.get_nowait())
+        assert b"".join(queued) == fresh_pcm
+        assert said == ["Nuova risposta."]
+
+    asyncio.run(scenario())
+
+
+def test_interrupt_after_turn_complete_does_not_mute_next_turn() -> None:
+    async def scenario() -> None:
+        live = _make_bare_live()
+        live._session_ready_event = asyncio.Event()
+        live._session_ready_event.set()
+        live.interrupt()
+        assert live._interrupted is True
+
+        # Sending a new turn clears sticky _interrupted so next audio isn't dropped
+        live.session = SimpleNamespace(send_client_content=AsyncMock())
+        ok = await main.JarvisLive._send_live(
+            live,
+            "send_client_content",
+            session=live.session,
+            turns={"parts": [{"text": "prossima domanda"}]},
+            turn_complete=True,
+        )
+        assert ok is True
+        assert live._interrupted is False
+
+        started = await audio_io._enqueue_model_audio(live, b"\x05\x00" * 200, False, None)
+        assert started is True
+        assert not live.audio_in_queue.empty()
+
+    asyncio.run(scenario())
+
+
+def test_play_audio_echo_tail_delays_mic_reopen_and_prevents_stutter_underruns(monkeypatch) -> None:
+    written_batches: list[bytes] = []
+    write_times: list[float] = []
+    speaking_events: list[tuple[float, bool]] = []
+    loop_holder: list[asyncio.AbstractEventLoop] = []
+    done_holder: list[asyncio.Event] = []
+
+    class FakeStream:
+        def start(self) -> None:
+            pass
+
+        def write(self, data: bytes) -> None:
+            written_batches.append(data)
+            write_times.append(time.monotonic())
+
+        def stop(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    live = _make_bare_live()
+
+    def record_speaking(value: bool, **_kw) -> None:
+        speaking_events.append((time.monotonic(), value))
+        if not value and written_batches and done_holder:
+            loop_holder[0].call_soon_threadsafe(done_holder[0].set)
+
+    live.set_speaking = record_speaking
+    monkeypatch.setattr(audio_io, "_ECHO_TAIL_SECONDS", 0.22)
+    monkeypatch.setattr(main, "get_output_device", lambda: "Default")
+    monkeypatch.setattr(main.audio_devices, "select_output", lambda *_a, **_k: None)
+    monkeypatch.setattr(main.audio_devices, "output_extra_settings", lambda _d: None)
+    monkeypatch.setattr(main.sd, "RawOutputStream", lambda **_k: FakeStream())
+
+    async def scenario() -> None:
+        done_reopened = asyncio.Event()
+        done_holder.append(done_reopened)
+        loop_holder.append(asyncio.get_running_loop())
+        task = asyncio.create_task(audio_io.play_audio(live))
+        try:
+            # Feed odd-byte + jittered small chunks to verify int16 alignment & pre-buffering
+            live.audio_in_queue.put_nowait(b"\x20\x10" * 1200 + b"\x05")
+            await asyncio.sleep(0.015)
+            live.audio_in_queue.put_nowait(b"\x06" + (b"\x20\x10" * 1200))
+            await asyncio.sleep(0.015)
+            live.audio_in_queue.put_nowait(b"\x20\x10" * 1200)
+            live._turn_done_event.set()
+
+            await asyncio.wait_for(done_reopened.wait(), timeout=2.0)
+            reopen_at = next(t for t, val in reversed(speaking_events) if val is False)
+
+            total_written = sum(len(b) for b in written_batches)
+            assert total_written == 7202
+            assert all(len(b) % 2 == 0 for b in written_batches)
+            assert write_times
+            assert (reopen_at - write_times[-1]) >= 0.16
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())
+
+
+def test_append_transcript_deduplicates_overlapping_words() -> None:
+    buf: list[str] = []
+    main._append_transcript(buf, "Ciao come")
+    main._append_transcript(buf, "come stai")
+    main._append_transcript(buf, "stai bene oggi?")
+    assert " ".join(buf) == "Ciao come stai bene oggi?"
+
+    # Full duplicate or prefix contraction stays idempotent
+    main._append_transcript(buf, "bene oggi?")
+    assert " ".join(buf) == "Ciao come stai bene oggi?"

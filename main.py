@@ -465,6 +465,15 @@ def _append_transcript(buffer: list[str], text: str) -> None:
     if text.startswith(previous):
         buffer[-1] = text
         return
+    prev_words = previous.split()
+    curr_words = text.split()
+    max_overlap = min(6, len(prev_words), len(curr_words))
+    for k in range(max_overlap, 0, -1):
+        if [w.casefold() for w in prev_words[-k:]] == [w.casefold() for w in curr_words[:k]]:
+            remainder = " ".join(curr_words[k:]).strip()
+            if remainder:
+                buffer.append(remainder)
+            return
     buffer.append(text)
 
 
@@ -2252,6 +2261,8 @@ class JarvisLive:
                 live._last_live_send = time.monotonic()
                 if method == "send_realtime_input":
                     live._last_audio_sent = live._last_live_send
+                elif method == "send_client_content" and getattr(live, "_interrupted", False):
+                    live._interrupted = False
             keep_turn = tracker is not None
             return True
         finally:
@@ -4260,6 +4271,7 @@ class JarvisLive:
 
     def set_speaking(self, value: bool, level: float | None = None):
         with self._speaking_lock:
+            was_speaking = bool(getattr(self, "_is_speaking", False))
             self._is_speaking = value
         if value:
             active = getattr(self, "_active_queue_command", None)
@@ -4273,10 +4285,11 @@ class JarvisLive:
         ):
             self._set_task_idle(True)
         self._hud.set_speaking(value, level=level)
-        if value:
-            self.ui.set_state("SPEAKING")
-        elif not self.ui.muted:
-            self.ui.set_state("LISTENING")
+        if value != was_speaking:
+            if value:
+                self.ui.set_state("SPEAKING")
+            elif not self.ui.muted:
+                self.ui.set_state("LISTENING")
 
     def _set_page_reader_audio_active(self, active: bool) -> None:
         if active:
