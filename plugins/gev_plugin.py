@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 import math
 import os
 import re
@@ -211,7 +212,8 @@ PLUGIN = {
 
 
 def _log(message: str) -> None:
-    print(message, flush=True)
+    with contextlib.suppress(OSError, ValueError):
+        print(message, flush=True)
     try:
         GEV_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         with GEV_LOG_PATH.open("a", encoding="utf-8") as log_file:

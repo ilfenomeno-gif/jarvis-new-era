@@ -8,8 +8,9 @@ import os
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
-from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QLineF, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QBrush,
     QColor,
@@ -20,6 +21,7 @@ from PyQt6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
     QPolygonF,
     QRadialGradient,
 )
@@ -137,21 +139,31 @@ class Mark58HeaderBar(QWidget):
         self._muted = False
         self._speaking = False
         self._spin = 0.0
+        self._stopped = False
+        self._static_bg: QPixmap | None = None
+        self._static_bg_key: tuple[Any, ...] | None = None
         self.setFixedHeight(54)
 
         self._clock_timer = QTimer(self)
         self._clock_timer.setInterval(1000)
-        self._clock_timer.timeout.connect(self.update)
+        self._clock_timer.timeout.connect(self._tick_clock)
         self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(80)
+        self._anim_timer.setInterval(120)
         self._anim_timer.timeout.connect(self._tick)
         if os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() != "offscreen":
             self._clock_timer.start()
             self._anim_timer.start()
 
+    def _tick_clock(self) -> None:
+        if not self.isVisible():
+            return
+        self.update(QRect(max(0, self.width() - 230), 0, 230, max(1, self.height())))
+
     def _tick(self) -> None:
-        self._spin = (self._spin + 2.5) % 360.0
-        self.update()
+        if not self.isVisible():
+            return
+        self._spin = (self._spin + 3.6) % 360.0
+        self.update(QRect(8, 2, 42, max(1, self.height() - 4)))
 
     def set_state(self, state: str, *, muted: bool | None = None, speaking: bool | None = None) -> None:
         self._state = str(state or "LISTENING").upper()
@@ -159,103 +171,139 @@ class Mark58HeaderBar(QWidget):
             self._muted = bool(muted)
         if speaking is not None:
             self._speaking = bool(speaking)
+        self._static_bg_key = None
         self.update()
 
     def stop_timers(self) -> None:
+        self._stopped = True
         self._clock_timer.stop()
         self._anim_timer.stop()
 
-    def paintEvent(self, _event) -> None:
+    def hideEvent(self, event) -> None:
+        self._clock_timer.stop()
+        self._anim_timer.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._stopped and os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() != "offscreen":
+            if not self._clock_timer.isActive():
+                self._clock_timer.start()
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+
+    def _ensure_static_bg(self, iw: int, ih: int) -> QPixmap:
+        key = (iw, ih, self._state, self._muted, self._speaking, self._name)
+        if self._static_bg is not None and self._static_bg_key == key:
+            return self._static_bg
+        pm = QPixmap(iw, ih)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        if p.isActive():
+            try:
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                w, h = float(iw), float(ih)
+                cx = w * 0.5
+                mid_w = min(280.0, w * 0.25)
+
+                # Bottom angled baseline across left, center trapezoid cutout, and right
+                poly = QPolygonF([
+                    QPointF(0.0, h - 6.0),
+                    QPointF(cx - mid_w * 0.56, h - 6.0),
+                    QPointF(cx - mid_w * 0.46, 8.0),
+                    QPointF(cx + mid_w * 0.46, 8.0),
+                    QPointF(cx + mid_w * 0.56, h - 6.0),
+                    QPointF(w, h - 6.0),
+                ])
+                p.setPen(QPen(_alpha(M58.PRI, 0.45), 1.3))
+                p.drawPolyline(poly)
+
+                # Fine ruler ticks left and right under subtitle
+                p.setPen(QPen(_alpha(M58.PRI, 0.26), 1.0))
+                for x in range(62, int(cx - mid_w * 0.58), 6):
+                    th = 5.0 if x % 24 == 0 else 2.5
+                    p.drawLine(QLineF(x, h - 6.0 - th, x, h - 6.0))
+                for x in range(int(cx + mid_w * 0.58), int(w - 16), 6):
+                    th = 5.0 if x % 24 == 0 else 2.5
+                    p.drawLine(QLineF(x, h - 6.0 - th, x, h - 6.0))
+
+                # Brand & Mark LVIII subtitle
+                p.setPen(QColor(M58.WHITE))
+                p.setFont(QFont("Segoe UI", 14, QFont.Weight.DemiBold))
+                p.drawText(QRectF(56, 4, 240, 24), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._name)
+                p.setPen(QColor(M58.TEXT_DIM))
+                p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+                p.drawText(
+                    QRectF(56, 28, 300, 14),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    "MARK LVIII  ·  PERSONAL AI SYSTEM",
+                )
+
+                # Center state bracket pill [ ● SPEAKING / MUTED ]
+                lbl, st_col = _state_color(self._state, self._muted, self._speaking)
+                bw = min(210.0, mid_w * 0.78)
+                bx0, bx1 = cx - bw * 0.5, cx + bw * 0.5
+                by0, by1 = 12.0, h - 14.0
+                p.fillRect(QRectF(bx0, by0, bw, by1 - by0), _alpha(st_col.name(), 0.08))
+                p.setPen(QPen(st_col, 1.5))
+                for sx, xb in ((1, bx0), (-1, bx1)):
+                    p.drawLine(QLineF(xb, by0, xb, by1))
+                    p.drawLine(QLineF(xb, by0, xb + sx * 8.0, by0))
+                    p.drawLine(QLineF(xb, by1, xb + sx * 8.0, by1))
+                dot_g = QRadialGradient(bx0 + 18.0, (by0 + by1) * 0.5, 7.0)
+                dot_g.setColorAt(0.0, st_col)
+                dot_g.setColorAt(1.0, _alpha(st_col.name(), 0.0))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(dot_g)
+                p.drawEllipse(QPointF(bx0 + 18.0, (by0 + by1) * 0.5), 7.0, 7.0)
+                p.setBrush(st_col)
+                p.drawEllipse(QPointF(bx0 + 18.0, (by0 + by1) * 0.5), 3.0, 3.0)
+                p.setPen(st_col)
+                p.setFont(QFont("Consolas", 10, QFont.Weight.Bold))
+                p.drawText(QRectF(bx0 + 26.0, by0, bw - 32.0, by1 - by0), Qt.AlignmentFlag.AlignCenter, lbl)
+            finally:
+                p.end()
+        self._static_bg = pm
+        self._static_bg_key = key
+        return pm
+
+    def paintEvent(self, event) -> None:
+        iw, ih = max(1, self.width()), max(1, self.height())
+        static_bg = self._ensure_static_bg(iw, ih)
         p = QPainter(self)
         if not p.isActive():
             return
         try:
-            p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            w, h = float(self.width()), float(self.height())
-            cx = w * 0.5
-            mid_w = min(280.0, w * 0.25)
+            dirty = event.rect() if event is not None and not event.rect().isNull() else QRect(0, 0, iw, ih)
+            p.drawPixmap(dirty, static_bg, dirty)
 
-            # Bottom angled baseline across left, center trapezoid cutout, and right
-            poly = QPolygonF([
-                QPointF(0.0, h - 6.0),
-                QPointF(cx - mid_w * 0.56, h - 6.0),
-                QPointF(cx - mid_w * 0.46, 8.0),
-                QPointF(cx + mid_w * 0.46, 8.0),
-                QPointF(cx + mid_w * 0.56, h - 6.0),
-                QPointF(w, h - 6.0),
-            ])
-            p.setPen(QPen(_alpha(M58.PRI, 0.45), 1.3))
-            p.drawPolyline(poly)
+            h = float(ih)
+            w = float(iw)
+            if dirty.intersects(QRect(8, 2, 42, max(1, ih - 4))):
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                lx, ly, lr = 28.0, h * 0.46, 17.0
+                p.setPen(QPen(_alpha(M58.PRI, 0.65), 1.4))
+                p.setBrush(QColor(M58.PANEL2))
+                p.drawEllipse(QPointF(lx, ly), lr, lr)
+                p.save()
+                p.translate(lx, ly)
+                p.rotate(self._spin)
+                p.setPen(QPen(QColor(M58.PRI), 1.3))
+                for i in range(12):
+                    a = math.radians(i * 30.0)
+                    p.drawLine(QLineF(math.cos(a) * 5.0, math.sin(a) * 5.0, math.cos(a) * (lr - 3.0), math.sin(a) * (lr - 3.0)))
+                p.restore()
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(M58.WHITE))
+                p.drawEllipse(QPointF(lx, ly), 3.0, 3.0)
 
-            # Fine ruler ticks left and right under subtitle
-            p.setPen(QPen(_alpha(M58.PRI, 0.26), 1.0))
-            for x in range(62, int(cx - mid_w * 0.58), 6):
-                th = 5.0 if x % 24 == 0 else 2.5
-                p.drawLine(QLineF(x, h - 6.0 - th, x, h - 6.0))
-            for x in range(int(cx + mid_w * 0.58), int(w - 16), 6):
-                th = 5.0 if x % 24 == 0 else 2.5
-                p.drawLine(QLineF(x, h - 6.0 - th, x, h - 6.0))
-
-            # Left Circular ArcLogo emblem
-            lx, ly, lr = 28.0, h * 0.46, 17.0
-            p.setPen(QPen(_alpha(M58.PRI, 0.65), 1.4))
-            p.setBrush(QColor(M58.PANEL2))
-            p.drawEllipse(QPointF(lx, ly), lr, lr)
-            p.save()
-            p.translate(lx, ly)
-            p.rotate(self._spin)
-            p.setPen(QPen(QColor(M58.PRI), 1.3))
-            for i in range(12):
-                a = math.radians(i * 30.0)
-                p.drawLine(QLineF(math.cos(a) * 5.0, math.sin(a) * 5.0, math.cos(a) * (lr - 3.0), math.sin(a) * (lr - 3.0)))
-            p.restore()
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(M58.WHITE))
-            p.drawEllipse(QPointF(lx, ly), 3.0, 3.0)
-
-            # Brand & Mark LVIII subtitle
-            p.setPen(QColor(M58.WHITE))
-            p.setFont(QFont("Segoe UI", 14, QFont.Weight.DemiBold))
-            p.drawText(QRectF(56, 4, 240, 24), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._name)
-            p.setPen(QColor(M58.TEXT_DIM))
-            p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
-            p.drawText(
-                QRectF(56, 28, 300, 14),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                "MARK LVIII  ·  PERSONAL AI SYSTEM",
-            )
-
-            # Center state bracket pill [ ● SPEAKING / MUTED ]
-            lbl, st_col = _state_color(self._state, self._muted, self._speaking)
-            bw = min(210.0, mid_w * 0.78)
-            bx0, bx1 = cx - bw * 0.5, cx + bw * 0.5
-            by0, by1 = 12.0, h - 14.0
-            p.fillRect(QRectF(bx0, by0, bw, by1 - by0), _alpha(st_col.name(), 0.08))
-            p.setPen(QPen(st_col, 1.5))
-            for sx, xb in ((1, bx0), (-1, bx1)):
-                p.drawLine(QLineF(xb, by0, xb, by1))
-                p.drawLine(QLineF(xb, by0, xb + sx * 8.0, by0))
-                p.drawLine(QLineF(xb, by1, xb + sx * 8.0, by1))
-            # Dot
-            dot_g = QRadialGradient(bx0 + 18.0, (by0 + by1) * 0.5, 7.0)
-            dot_g.setColorAt(0.0, st_col)
-            dot_g.setColorAt(1.0, _alpha(st_col.name(), 0.0))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(dot_g)
-            p.drawEllipse(QPointF(bx0 + 18.0, (by0 + by1) * 0.5), 7.0, 7.0)
-            p.setBrush(st_col)
-            p.drawEllipse(QPointF(bx0 + 18.0, (by0 + by1) * 0.5), 3.0, 3.0)
-            p.setPen(st_col)
-            p.setFont(QFont("Consolas", 10, QFont.Weight.Bold))
-            p.drawText(QRectF(bx0 + 26.0, by0, bw - 32.0, by1 - by0), Qt.AlignmentFlag.AlignCenter, lbl)
-
-            # Right Digital Clock + Date
-            p.setPen(QColor(M58.WHITE))
-            p.setFont(QFont("Consolas", 16, QFont.Weight.Normal))
-            p.drawText(QRectF(w - 220, 4, 210, 26), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, time.strftime("%H:%M:%S"))
-            p.setPen(QColor(M58.TEXT_DIM))
-            p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
-            p.drawText(QRectF(w - 220, 28, 210, 14), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, time.strftime("%a %d %b %Y"))
+            if dirty.intersects(QRect(max(0, iw - 230), 0, 230, ih)):
+                p.setPen(QColor(M58.WHITE))
+                p.setFont(QFont("Consolas", 16, QFont.Weight.Normal))
+                p.drawText(QRectF(w - 220, 4, 210, 26), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, time.strftime("%H:%M:%S"))
+                p.setPen(QColor(M58.TEXT_DIM))
+                p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+                p.drawText(QRectF(w - 220, 28, 210, 14), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, time.strftime("%a %d %b %Y"))
         finally:
             p.end()
 
@@ -280,12 +328,15 @@ class Mark58Panel(QWidget):
         self._tag = str(tag or "")
         self._code_on_right = bool(code_on_right)
         self._header_widgets: list[QWidget] = []
+        self._panel_bg: QPixmap | None = None
+        self._panel_bg_key: tuple[Any, ...] | None = None
         self.body = QVBoxLayout(self)
         self.body.setContentsMargins(10, self.HEADER + 6, 10, 10)
         self.body.setSpacing(6)
 
     def set_tag(self, text: str) -> None:
         self._tag = str(text or "")
+        self._panel_bg_key = None
         self.update()
 
     def add_header_widget(self, w: QWidget) -> None:
@@ -307,84 +358,107 @@ class Mark58Panel(QWidget):
             w.move(int(x), int((self.HEADER - w.height()) * 0.5 + 1))
             x -= 6
 
-    def paintEvent(self, _event) -> None:
+    def _ensure_panel_bg(self, iw: int, ih: int) -> QPixmap:
+        right_used = sum((hw.width() + 6) for hw in self._header_widgets if not hw.isHidden())
+        key = (iw, ih, self._title, self._code, self._tag, self._code_on_right, right_used)
+        if self._panel_bg is not None and self._panel_bg_key == key:
+            return self._panel_bg
+        pm = QPixmap(iw, ih)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        if p.isActive():
+            try:
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                w, h = float(iw), float(ih)
+                r = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+
+                grad = QLinearGradient(0, 0, 0, h)
+                grad.setColorAt(0.0, QColor("#021622"))
+                grad.setColorAt(0.35, QColor(M58.PANEL))
+                grad.setColorAt(1.0, QColor("#00090f"))
+                p.fillRect(r, QBrush(grad))
+
+                # Subtle horizontal scanlines
+                p.setPen(QPen(_alpha(M58.PRI, 0.04), 1.0))
+                for y in range(2, int(h), 3):
+                    p.drawLine(QLineF(2, y, w - 2, y))
+
+                # Hairline border + vertical tick marks along opposite edge
+                p.setPen(QPen(_alpha(M58.PRI, 0.28), 1.0))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(r)
+
+                tick_x = w - 3.0 if not self._code_on_right else 3.0
+                sign = -1.0 if not self._code_on_right else 1.0
+                p.setPen(QPen(_alpha(M58.PRI, 0.25), 1.0))
+                for y_idx, y in enumerate(range(int(self.HEADER + 8), int(h - 10), 8)):
+                    tlen = 5.0 if y_idx % 4 == 0 else 2.5
+                    p.drawLine(QLineF(tick_x, y, tick_x + sign * tlen, y))
+
+                # Crisp L-shaped cyan corner brackets
+                k = min(14.0, w * 0.12, h * 0.15)
+                p.setPen(QPen(QColor(M58.PRI), 1.8))
+                for cx, cy, dx, dy in ((1.5, 1.5, 1, 1), (w - 1.5, 1.5, -1, 1), (1.5, h - 1.5, 1, -1), (w - 1.5, h - 1.5, -1, -1)):
+                    p.drawLine(QLineF(cx, cy, cx + dx * k, cy))
+                    p.drawLine(QLineF(cx, cy, cx, cy + dy * k))
+
+                # Code badge pill ("01" .. "07") + Title + Tag
+                code_w = 24.0
+                if not self._code_on_right:
+                    p.fillRect(QRectF(8, 7, code_w, 15), QColor(M58.PRI))
+                    p.setPen(QColor(M58.BG))
+                    p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+                    p.drawText(QRectF(8, 7, code_w, 15), Qt.AlignmentFlag.AlignCenter, self._code)
+                    title_x = 8 + code_w + 8
+                    p.setPen(QColor(M58.WHITE))
+                    p.setFont(QFont("Consolas", 9, QFont.Weight.Bold))
+                    p.drawText(QRectF(title_x, 5, w - title_x - 70, 19), Qt.AlignmentFlag.AlignVCenter, self._title)
+                    if self._tag:
+                        col_tag = M58.AMB if self._tag in {"LIVE", "REC"} else M58.TEXT_DIM
+                        p.setPen(QColor(col_tag))
+                        p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+                        right_limit = w - 12 - right_used
+                        p.drawText(QRectF(title_x, 6, right_limit - title_x, 17), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, self._tag)
+                else:
+                    cx_badge = w - 8 - code_w
+                    p.fillRect(QRectF(cx_badge, 7, code_w, 15), QColor(M58.PRI))
+                    p.setPen(QColor(M58.BG))
+                    p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+                    p.drawText(QRectF(cx_badge, 7, code_w, 15), Qt.AlignmentFlag.AlignCenter, self._code)
+                    if self._tag:
+                        p.setPen(QColor(M58.TEXT_DIM))
+                        p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+                        p.drawText(QRectF(10, 6, 70, 17), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self._tag)
+                    p.setPen(QColor(M58.WHITE))
+                    p.setFont(QFont("Consolas", 9, QFont.Weight.Bold))
+                    p.drawText(QRectF(72, 5, cx_badge - 80, 19), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, self._title)
+
+                # Segmented divider rule under header
+                yh = float(self.HEADER)
+                x = 10.0
+                pen_hi = QPen(_alpha(M58.PRI, 0.55), 1.0)
+                pen_lo = QPen(_alpha(M58.PRI, 0.20), 1.0)
+                split_x = w * 0.45
+                while x < w - 12:
+                    seg = min(14.0, w - 12 - x)
+                    p.setPen(pen_hi if x < split_x else pen_lo)
+                    p.drawLine(QLineF(x, yh, x + seg, yh))
+                    x += 18.0
+            finally:
+                p.end()
+        self._panel_bg = pm
+        self._panel_bg_key = key
+        return pm
+
+    def paintEvent(self, event) -> None:
+        iw, ih = max(1, self.width()), max(1, self.height())
+        bg = self._ensure_panel_bg(iw, ih)
         p = QPainter(self)
         if not p.isActive():
             return
         try:
-            p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            w, h = float(self.width()), float(self.height())
-            r = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
-
-            grad = QLinearGradient(0, 0, 0, h)
-            grad.setColorAt(0.0, QColor("#021622"))
-            grad.setColorAt(0.35, QColor(M58.PANEL))
-            grad.setColorAt(1.0, QColor("#00090f"))
-            p.fillRect(r, QBrush(grad))
-
-            # Subtle horizontal scanlines
-            p.setPen(QPen(_alpha(M58.PRI, 0.04), 1.0))
-            for y in range(2, int(h), 3):
-                p.drawLine(QLineF(2, y, w - 2, y))
-
-            # Hairline border + vertical tick marks along opposite edge
-            p.setPen(QPen(_alpha(M58.PRI, 0.28), 1.0))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRect(r)
-
-            tick_x = w - 3.0 if not self._code_on_right else 3.0
-            sign = -1.0 if not self._code_on_right else 1.0
-            p.setPen(QPen(_alpha(M58.PRI, 0.25), 1.0))
-            for y_idx, y in enumerate(range(int(self.HEADER + 8), int(h - 10), 8)):
-                tlen = 5.0 if y_idx % 4 == 0 else 2.5
-                p.drawLine(QLineF(tick_x, y, tick_x + sign * tlen, y))
-
-            # Crisp L-shaped cyan corner brackets
-            k = min(14.0, w * 0.12, h * 0.15)
-            p.setPen(QPen(QColor(M58.PRI), 1.8))
-            for cx, cy, dx, dy in ((1.5, 1.5, 1, 1), (w - 1.5, 1.5, -1, 1), (1.5, h - 1.5, 1, -1), (w - 1.5, h - 1.5, -1, -1)):
-                p.drawLine(QLineF(cx, cy, cx + dx * k, cy))
-                p.drawLine(QLineF(cx, cy, cx, cy + dy * k))
-
-            # Code badge pill ("01" .. "07") + Title + Tag
-            code_w = 24.0
-            if not self._code_on_right:
-                p.fillRect(QRectF(8, 7, code_w, 15), QColor(M58.PRI))
-                p.setPen(QColor(M58.BG))
-                p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
-                p.drawText(QRectF(8, 7, code_w, 15), Qt.AlignmentFlag.AlignCenter, self._code)
-                title_x = 8 + code_w + 8
-                p.setPen(QColor(M58.WHITE))
-                p.setFont(QFont("Consolas", 9, QFont.Weight.Bold))
-                p.drawText(QRectF(title_x, 5, w - title_x - 70, 19), Qt.AlignmentFlag.AlignVCenter, self._title)
-                if self._tag:
-                    col_tag = M58.AMB if self._tag in {"LIVE", "REC"} else M58.TEXT_DIM
-                    p.setPen(QColor(col_tag))
-                    p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
-                    right_limit = w - 12 - sum((hw.width() + 6) for hw in self._header_widgets if not hw.isHidden())
-                    p.drawText(QRectF(title_x, 6, right_limit - title_x, 17), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, self._tag)
-            else:
-                cx_badge = w - 8 - code_w
-                p.fillRect(QRectF(cx_badge, 7, code_w, 15), QColor(M58.PRI))
-                p.setPen(QColor(M58.BG))
-                p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
-                p.drawText(QRectF(cx_badge, 7, code_w, 15), Qt.AlignmentFlag.AlignCenter, self._code)
-                if self._tag:
-                    p.setPen(QColor(M58.TEXT_DIM))
-                    p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
-                    p.drawText(QRectF(10, 6, 70, 17), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self._tag)
-                p.setPen(QColor(M58.WHITE))
-                p.setFont(QFont("Consolas", 9, QFont.Weight.Bold))
-                p.drawText(QRectF(72, 5, cx_badge - 80, 19), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, self._title)
-
-            # Segmented divider rule under header
-            yh = float(self.HEADER)
-            x = 10.0
-            while x < w - 12:
-                seg = min(14.0, w - 12 - x)
-                p.setPen(QPen(_alpha(M58.PRI, 0.55 if x < w * 0.45 else 0.20), 1.0))
-                p.drawLine(QLineF(x, yh, x + seg, yh))
-                x += 18.0
+            dirty = event.rect() if event is not None and not event.rect().isNull() else QRect(0, 0, iw, ih)
+            p.drawPixmap(dirty, bg, dirty)
         finally:
             p.end()
 
@@ -467,16 +541,35 @@ class Mark58OpenWindowsWidget(QWidget):
         self._grid.setContentsMargins(0, 0, 0, 0)
         self._grid.setSpacing(5)
         self._windows: list[tuple[int, str]] = []
+        self._stopped = False
 
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(3500)
-        self._poll_timer.timeout.connect(self.refresh_windows)
+        self._poll_timer.timeout.connect(self._poll_if_visible)
         if os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() != "offscreen":
             self._poll_timer.start()
-            QTimer.singleShot(300, self.refresh_windows)
+            QTimer.singleShot(300, self._poll_if_visible)
+
+    def _poll_if_visible(self) -> None:
+        if self.isVisible():
+            self.refresh_windows()
 
     def stop_timers(self) -> None:
+        self._stopped = True
         self._poll_timer.stop()
+
+    def hideEvent(self, event) -> None:
+        self._poll_timer.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if (
+            not self._stopped
+            and os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() != "offscreen"
+            and not self._poll_timer.isActive()
+        ):
+            self._poll_timer.start()
 
     def refresh_windows(self) -> int:
         wins = _list_open_windows_win32(6)
@@ -592,6 +685,12 @@ class Mark58FileDropBox(QWidget):
             p.end()
 
 
+_STARBURST_TRIG_56 = tuple(
+    (math.cos(math.radians(i * (360.0 / 56))), math.sin(math.radians(i * (360.0 / 56))))
+    for i in range(56)
+)
+
+
 class Mark58DeckCanvas(QWidget):
     """Animated Mark-LVIII Centerpiece: Degree scale, CPU/MEM arcs, Pentagon core, Voice starburst & Oscilloscope."""
 
@@ -610,15 +709,32 @@ class Mark58DeckCanvas(QWidget):
         self._cpu = 10.0
         self._mem = 72.0
         self._net_text = "28 KB/s"
+        self._stopped = False
+        self._static_bg: QPixmap | None = None
+        self._static_bg_key: tuple[Any, ...] | None = None
 
         self._timer = QTimer(self)
-        self._timer.setInterval(55)
+        self._timer.setInterval(66)
         self._timer.timeout.connect(self._step)
         if os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() != "offscreen":
             self._timer.start()
 
     def stop_timer(self) -> None:
+        self._stopped = True
         self._timer.stop()
+
+    def hideEvent(self, event) -> None:
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if (
+            not self._stopped
+            and os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() != "offscreen"
+            and not self._timer.isActive()
+        ):
+            self._timer.start()
 
     def set_telemetry(self, cpu: float, mem: float, net_text: str) -> None:
         self._cpu = max(0.0, min(100.0, float(cpu)))
@@ -637,19 +753,136 @@ class Mark58DeckCanvas(QWidget):
         self.update()
 
     def _step(self) -> None:
+        if not self.isVisible():
+            return
         self._live_amp *= 0.85
         self._amp += (self._live_amp - self._amp) * 0.42
         rate = 0.025 if self.muted else (0.075 if self.speaking else 0.045)
         self._phase = (self._phase + rate) % 1000.0
         self.update()
 
+    def _ensure_static_bg(self, iw: int, ih: int) -> QPixmap:
+        cpu_i = int(round(self._cpu))
+        mem_i = int(round(self._mem))
+        key = (iw, ih, self.muted, self.speaking, self.state, cpu_i, mem_i, self._net_text)
+        if self._static_bg is not None and self._static_bg_key == key:
+            return self._static_bg
+        pm = QPixmap(iw, ih)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        if p.isActive():
+            try:
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                w, h = float(iw), float(ih)
+                cx = w * 0.5
+                cy = h * 0.41
+                r = min(w * 0.36, h * 0.33)
+                if r >= 40:
+                    st_lbl, acc_col = _state_color(self.state, self.muted, self.speaking)
+                    main_col = QColor(M58.MUTED if self.muted else M58.PRI)
+
+                    def static_arc(rad: float, width: float, start_deg: float, span_deg: float, col: QColor, alpha: float) -> None:
+                        pen = QPen(_alpha(col.name(), alpha), width)
+                        pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+                        p.setPen(pen)
+                        p.setBrush(Qt.BrushStyle.NoBrush)
+                        p.drawArc(QRectF(cx - rad, cy - rad, rad * 2.0, rad * 2.0), int(start_deg * 16), int(span_deg * 16))
+
+                    def arc_text(text: str, rad: float, centre_deg: float, size: int, col: QColor, bottom: bool = False) -> None:
+                        p.setFont(QFont("Consolas", size, QFont.Weight.Bold))
+                        step = 6.5
+                        p.setPen(col)
+                        n = len(text)
+                        for i, ch in enumerate(text):
+                            off = (i - (n - 1) * 0.5) * step
+                            ang = centre_deg - off if bottom else centre_deg + off
+                            ar = math.radians(ang)
+                            p.save()
+                            p.translate(cx + math.cos(ar) * rad, cy + math.sin(ar) * rad)
+                            p.rotate(ang - 90.0 if bottom else ang + 90.0)
+                            p.drawText(QRectF(-8, -8, 16, 16), Qt.AlignmentFlag.AlignCenter, ch)
+                            p.restore()
+
+                    # Soft ambient radial glow
+                    bg_glow = QRadialGradient(cx, cy, r * 1.15)
+                    bg_glow.setColorAt(0.0, _alpha(acc_col.name() if (self.speaking or self.muted) else main_col.name(), 0.22))
+                    bg_glow.setColorAt(0.65, _alpha(main_col.name(), 0.05))
+                    bg_glow.setColorAt(1.0, _alpha(main_col.name(), 0.0))
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(bg_glow)
+                    p.drawEllipse(QPointF(cx, cy), r * 1.15, r * 1.15)
+
+                    # 1. Outer 360 degree compass scale (000..330)
+                    p.setPen(QPen(_alpha(main_col.name(), 0.38), 1.0))
+                    for i in range(180):
+                        deg = i * 2
+                        a = math.radians(deg - 90)
+                        r0 = r * (0.955 if deg % 10 == 0 else 0.98)
+                        p.drawLine(QLineF(cx + math.cos(a) * r0, cy + math.sin(a) * r0, cx + math.cos(a) * r, cy + math.sin(a) * r))
+                    if r > 105:
+                        p.setFont(QFont("Consolas", 7))
+                        p.setPen(_alpha(main_col.name(), 0.62))
+                        for deg in range(0, 360, 30):
+                            a = math.radians(deg - 90)
+                            tx, ty = cx + math.cos(a) * r * 1.07, cy + math.sin(a) * r * 1.07
+                            p.drawText(QRectF(tx - 14, ty - 7, 28, 14), Qt.AlignmentFlag.AlignCenter, f"{deg:03d}")
+
+                    # 3. CPU (left) and MEM (right) arcs + Curved JARVIS & MARK LVIII labels
+                    static_arc(r * 0.78, 3.0, 128.0, 104.0, main_col, 0.16)
+                    static_arc(r * 0.78, 3.8, 128.0, 104.0 * (self._cpu / 100.0), main_col, 0.90)
+                    static_arc(r * 0.78, 3.0, 52.0, -104.0, main_col, 0.16)
+                    static_arc(r * 0.78, 3.8, 52.0, -104.0 * (self._mem / 100.0), QColor(M58.AMB if self._mem >= 85 else main_col.name()), 0.90)
+
+                    arc_text("  ".join(self._name), r * 0.80, 270.0, 9, QColor(M58.WHITE), bottom=False)
+                    arc_text("MARK LVIII", r * 0.80, 90.0, 8, _alpha(main_col.name(), 0.72), bottom=True)
+
+                    # CPU / MEM / NET live text readouts
+                    p.setFont(QFont("Consolas", 8))
+                    p.setPen(_alpha(main_col.name(), 0.68))
+                    p.drawText(QRectF(cx - r * 0.72, cy - 22, 48, 14), Qt.AlignmentFlag.AlignCenter, "CPU")
+                    p.drawText(QRectF(cx + r * 0.72 - 48, cy - 22, 48, 14), Qt.AlignmentFlag.AlignCenter, "MEM")
+                    p.setFont(QFont("Consolas", 11, QFont.Weight.Bold))
+                    p.setPen(QColor(M58.WHITE))
+                    p.drawText(QRectF(cx - r * 0.72, cy - 6, 48, 18), Qt.AlignmentFlag.AlignCenter, f"{self._cpu:.0f}%")
+                    p.drawText(QRectF(cx + r * 0.72 - 48, cy - 6, 48, 18), Qt.AlignmentFlag.AlignCenter, f"{self._mem:.0f}%")
+                    p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+                    p.setPen(_alpha(main_col.name(), 0.75))
+                    p.drawText(QRectF(cx - 80, cy + r * 0.56, 160, 16), Qt.AlignmentFlag.AlignCenter, f"NET  {self._net_text}")
+
+                    # Bottom State Brackets [ SPEAKING ]
+                    sy = cy + r * 1.20
+                    p.setFont(QFont("Consolas", 11, QFont.Weight.Bold))
+                    p.setPen(acc_col)
+                    p.drawText(QRectF(0, sy, w, 20), Qt.AlignmentFlag.AlignCenter, st_lbl)
+                    bx = 76.0
+                    p.setPen(QPen(_alpha(acc_col.name(), 0.85), 1.4))
+                    for sg in (-1.0, 1.0):
+                        x0 = cx + sg * bx
+                        p.drawLine(QLineF(x0, sy + 1, x0, sy + 19))
+                        p.drawLine(QLineF(x0, sy + 1, x0 - sg * 6, sy + 1))
+                        p.drawLine(QLineF(x0, sy + 19, x0 - sg * 6, sy + 19))
+                        lg = QLinearGradient(x0 + sg * 8, 0, x0 + sg * 110, 0)
+                        lg.setColorAt(0.0, _alpha(acc_col.name(), 0.55))
+                        lg.setColorAt(1.0, _alpha(acc_col.name(), 0.0))
+                        p.setPen(QPen(QBrush(lg), 1.0))
+                        p.drawLine(QLineF(x0 + sg * 8, sy + 10, x0 + sg * 110, sy + 10))
+                        p.setPen(QPen(_alpha(acc_col.name(), 0.85), 1.4))
+            finally:
+                p.end()
+        self._static_bg = pm
+        self._static_bg_key = key
+        return pm
+
     def paintEvent(self, _event) -> None:
+        iw, ih = max(1, self.width()), max(1, self.height())
+        static_bg = self._ensure_static_bg(iw, ih)
         p = QPainter(self)
         if not p.isActive():
             return
         try:
+            p.drawPixmap(0, 0, static_bg)
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            w, h = float(self.width()), float(self.height())
+            w, h = float(iw), float(ih)
             cx = w * 0.5
             cy = h * 0.41
             r = min(w * 0.36, h * 0.33)
@@ -658,86 +891,30 @@ class Mark58DeckCanvas(QWidget):
 
             t = self._phase
             amp = self._amp
-            st_lbl, acc_col = _state_color(self.state, self.muted, self.speaking)
+            _st_lbl, acc_col = _state_color(self.state, self.muted, self.speaking)
             main_col = QColor(M58.MUTED if self.muted else M58.PRI)
 
-            def arc(rad: float, width: float, start_deg: float, span_deg: float, col: QColor, alpha: float) -> None:
-                pen = QPen(_alpha(col.name(), alpha), width)
-                pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+            def arc(rad: float, start_deg: float, span_deg: float, pen: QPen) -> None:
                 p.setPen(pen)
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawArc(QRectF(cx - rad, cy - rad, rad * 2.0, rad * 2.0), int(start_deg * 16), int(span_deg * 16))
 
-            def arc_text(text: str, rad: float, centre_deg: float, size: int, col: QColor, bottom: bool = False) -> None:
-                p.setFont(QFont("Consolas", size, QFont.Weight.Bold))
-                step = 6.5
-                p.setPen(col)
-                n = len(text)
-                for i, ch in enumerate(text):
-                    off = (i - (n - 1) * 0.5) * step
-                    ang = centre_deg - off if bottom else centre_deg + off
-                    ar = math.radians(ang)
-                    p.save()
-                    p.translate(cx + math.cos(ar) * rad, cy + math.sin(ar) * rad)
-                    p.rotate(ang - 90.0 if bottom else ang + 90.0)
-                    p.drawText(QRectF(-8, -8, 16, 16), Qt.AlignmentFlag.AlignCenter, ch)
-                    p.restore()
-
-            # Soft ambient radial glow
-            bg_glow = QRadialGradient(cx, cy, r * 1.15)
-            bg_glow.setColorAt(0.0, _alpha(acc_col.name() if (self.speaking or self.muted) else main_col.name(), 0.22))
-            bg_glow.setColorAt(0.65, _alpha(main_col.name(), 0.05))
-            bg_glow.setColorAt(1.0, _alpha(main_col.name(), 0.0))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(bg_glow)
-            p.drawEllipse(QPointF(cx, cy), r * 1.15, r * 1.15)
-
-            # 1. Outer 360 degree compass scale (000..330) & 4 reticle brackets
-            p.setPen(QPen(_alpha(main_col.name(), 0.38), 1.0))
-            for i in range(180):
-                deg = i * 2
-                a = math.radians(deg - 90)
-                r0 = r * (0.955 if deg % 10 == 0 else 0.98)
-                p.drawLine(QLineF(cx + math.cos(a) * r0, cy + math.sin(a) * r0, cx + math.cos(a) * r, cy + math.sin(a) * r))
-            if r > 105:
-                p.setFont(QFont("Consolas", 7))
-                p.setPen(_alpha(main_col.name(), 0.62))
-                for deg in range(0, 360, 30):
-                    a = math.radians(deg - 90)
-                    tx, ty = cx + math.cos(a) * r * 1.07, cy + math.sin(a) * r * 1.07
-                    p.drawText(QRectF(tx - 14, ty - 7, 28, 14), Qt.AlignmentFlag.AlignCenter, f"{deg:03d}")
+            pen_reticle = QPen(_alpha(main_col.name(), 0.85), 2.2)
+            pen_reticle.setCapStyle(Qt.PenCapStyle.FlatCap)
             for k in range(4):
-                arc(r * 1.03, 2.2, 45.0 + k * 90.0 + t * 2.5 - 9.0, 18.0, main_col, 0.85)
+                arc(r * 1.03, 45.0 + k * 90.0 + t * 2.5 - 9.0, 18.0, pen_reticle)
 
             # 2. 36-segment running arc ring
+            pen_hi = QPen(_alpha(main_col.name(), 0.88), 4.2)
+            pen_hi.setCapStyle(Qt.PenCapStyle.FlatCap)
+            pen_lo = QPen(_alpha(main_col.name(), 0.25), 2.2)
+            pen_lo.setCapStyle(Qt.PenCapStyle.FlatCap)
             head = (t * 28.0) % 360.0
             for i in range(36):
                 st = i * 10.0 - t * 6.0
                 d = ((head - st) % 360.0)
                 hi = d < 36.0
-                arc(r * 0.90, 4.2 if hi else 2.2, st + 1.5, 7.0, main_col, 0.88 if hi else 0.25)
-
-            # 3. CPU (left) and MEM (right) arcs + Curved JARVIS & MARK LVIII labels
-            arc(r * 0.78, 3.0, 128.0, 104.0, main_col, 0.16)
-            arc(r * 0.78, 3.8, 128.0, 104.0 * (self._cpu / 100.0), main_col, 0.90)
-            arc(r * 0.78, 3.0, 52.0, -104.0, main_col, 0.16)
-            arc(r * 0.78, 3.8, 52.0, -104.0 * (self._mem / 100.0), QColor(M58.AMB if self._mem >= 85 else main_col.name()), 0.90)
-
-            arc_text("  ".join(self._name), r * 0.80, 270.0, 9, QColor(M58.WHITE), bottom=False)
-            arc_text("MARK LVIII", r * 0.80, 90.0, 8, _alpha(main_col.name(), 0.72), bottom=True)
-
-            # CPU / MEM / NET live text readouts
-            p.setFont(QFont("Consolas", 8))
-            p.setPen(_alpha(main_col.name(), 0.68))
-            p.drawText(QRectF(cx - r * 0.72, cy - 22, 48, 14), Qt.AlignmentFlag.AlignCenter, "CPU")
-            p.drawText(QRectF(cx + r * 0.72 - 48, cy - 22, 48, 14), Qt.AlignmentFlag.AlignCenter, "MEM")
-            p.setFont(QFont("Consolas", 11, QFont.Weight.Bold))
-            p.setPen(QColor(M58.WHITE))
-            p.drawText(QRectF(cx - r * 0.72, cy - 6, 48, 18), Qt.AlignmentFlag.AlignCenter, f"{self._cpu:.0f}%")
-            p.drawText(QRectF(cx + r * 0.72 - 48, cy - 6, 48, 18), Qt.AlignmentFlag.AlignCenter, f"{self._mem:.0f}%")
-            p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
-            p.setPen(_alpha(main_col.name(), 0.75))
-            p.drawText(QRectF(cx - 80, cy + r * 0.56, 160, 16), Qt.AlignmentFlag.AlignCenter, f"NET  {self._net_text}")
+                arc(r * 0.90, st + 1.5, 7.0, pen_hi if hi else pen_lo)
 
             # 4. Radar sweep beam & elliptical orbital rings
             sweep_r = r * 0.68
@@ -745,34 +922,41 @@ class Mark58DeckCanvas(QWidget):
             p.translate(cx, cy)
             p.rotate(-t * 36.0)
             p.setPen(Qt.PenStyle.NoPen)
+            sweep_hex = acc_col.name() if self.muted else main_col.name()
             for s_idx in range(6):
-                p.setBrush(_alpha(acc_col.name() if self.muted else main_col.name(), 0.08 * (1.0 - s_idx / 6.0)))
+                p.setBrush(_alpha(sweep_hex, 0.08 * (1.0 - s_idx / 6.0)))
                 p.drawPie(QRectF(-sweep_r, -sweep_r, sweep_r * 2.0, sweep_r * 2.0), int((s_idx * 7) * 16), 7 * 16)
             p.restore()
 
+            orb_pen = QPen(_alpha(main_col.name(), 0.34), 1.1)
+            orb_dot = _alpha(acc_col.name(), 0.85)
             for tilt, spin_dir, rx_f, ry_f in ((28.0, 1.0, 0.62, 0.28), (-28.0, -1.0, 0.62, 0.28)):
                 p.save()
                 p.translate(cx, cy)
                 p.rotate(tilt)
-                p.setPen(QPen(_alpha(main_col.name(), 0.34), 1.1))
+                p.setPen(orb_pen)
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawEllipse(QPointF(0, 0), r * rx_f, r * ry_f)
                 ang = t * 1.4 * spin_dir
                 px, py = math.cos(ang) * r * rx_f, math.sin(ang) * r * ry_f
                 p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(_alpha(acc_col.name(), 0.85))
+                p.setBrush(orb_dot)
                 p.drawEllipse(QPointF(px, py), 3.0, 3.0)
                 p.restore()
 
             # 5. Broken concentric gyro rings
-            for rr, seg_count, span_deg, spd, col in (
-                (0.55, 4, 52.0, 18.0, main_col),
-                (0.47, 3, 74.0, -24.0, main_col),
-                (0.39, 5, 36.0, 30.0, acc_col),
+            pen_gyro_main = QPen(_alpha(main_col.name(), 0.72), 1.8)
+            pen_gyro_main.setCapStyle(Qt.PenCapStyle.FlatCap)
+            pen_gyro_acc = QPen(_alpha(acc_col.name(), 0.72), 1.8)
+            pen_gyro_acc.setCapStyle(Qt.PenCapStyle.FlatCap)
+            for rr, seg_count, span_deg, spd, g_pen in (
+                (0.55, 4, 52.0, 18.0, pen_gyro_main),
+                (0.47, 3, 74.0, -24.0, pen_gyro_main),
+                (0.39, 5, 36.0, 30.0, pen_gyro_acc),
             ):
                 base = (t * spd) % 360.0
                 for s_i in range(seg_count):
-                    arc(r * rr, 1.8, base + s_i * (360.0 / seg_count), span_deg, col, 0.72)
+                    arc(r * rr, base + s_i * (360.0 / seg_count), span_deg, g_pen)
 
             # 6. Rotating Pentagon Wireframe
             p_rad = r * 0.44
@@ -785,21 +969,20 @@ class Mark58DeckCanvas(QWidget):
             p.drawPolygon(poly)
 
             # 7. Voice Starburst Bars + Glowing Center Core
-            n_bars = 56
             ring_in = r * 0.14
-            for i in range(n_bars):
-                ba = math.radians(i * (360.0 / n_bars))
-                wob = 0.5 + 0.5 * math.sin(t * 2.8 + i * 0.45)
+            p.setPen(QPen(_alpha(acc_col.name(), 0.85 if self.speaking else 0.45), 1.8))
+            t28 = t * 2.8
+            for i, (ca, sa) in enumerate(_STARBURST_TRIG_56):
+                wob = 0.5 + 0.5 * math.sin(t28 + i * 0.45)
                 bar_len = (0.04 + 0.18 * amp * wob) * r if not self.muted else 0.025 * r
                 if self.speaking and bar_len < 0.08 * r:
                     bar_len = 0.08 * r + 0.06 * r * wob
-                p.setPen(QPen(_alpha(acc_col.name(), 0.85 if self.speaking else 0.45), 1.8))
                 p.drawLine(
                     QLineF(
-                        cx + math.cos(ba) * ring_in,
-                        cy + math.sin(ba) * ring_in,
-                        cx + math.cos(ba) * (ring_in + bar_len),
-                        cy + math.sin(ba) * (ring_in + bar_len),
+                        cx + ca * ring_in,
+                        cy + sa * ring_in,
+                        cx + ca * (ring_in + bar_len),
+                        cy + sa * (ring_in + bar_len),
                     )
                 )
 
@@ -812,29 +995,12 @@ class Mark58DeckCanvas(QWidget):
             p.setBrush(core_g)
             p.drawEllipse(QPointF(cx, cy), core_r * 1.4, core_r * 1.4)
 
-            # 8. Bottom State Brackets [ SPEAKING ] & Live Oscilloscope Waveform
+            # 8. Live Oscilloscope Waveform
             sy = cy + r * 1.20
-            p.setFont(QFont("Consolas", 11, QFont.Weight.Bold))
-            p.setPen(acc_col)
-            p.drawText(QRectF(0, sy, w, 20), Qt.AlignmentFlag.AlignCenter, st_lbl)
-            bx = 76.0
-            p.setPen(QPen(_alpha(acc_col.name(), 0.85), 1.4))
-            for sg in (-1.0, 1.0):
-                x0 = cx + sg * bx
-                p.drawLine(QLineF(x0, sy + 1, x0, sy + 19))
-                p.drawLine(QLineF(x0, sy + 1, x0 - sg * 6, sy + 1))
-                p.drawLine(QLineF(x0, sy + 19, x0 - sg * 6, sy + 19))
-                lg = QLinearGradient(x0 + sg * 8, 0, x0 + sg * 110, 0)
-                lg.setColorAt(0.0, _alpha(acc_col.name(), 0.55))
-                lg.setColorAt(1.0, _alpha(acc_col.name(), 0.0))
-                p.setPen(QPen(QBrush(lg), 1.0))
-                p.drawLine(QLineF(x0 + sg * 8, sy + 10, x0 + sg * 110, sy + 10))
-                p.setPen(QPen(_alpha(acc_col.name(), 0.85), 1.4))
-
             wy = sy + 38.0
             span = min(w * 0.65, 360.0)
             path = QPainterPath()
-            n_pts = 110
+            n_pts = 72
             for i in range(n_pts + 1):
                 u = i / n_pts
                 env = math.sin(u * math.pi) ** 1.4

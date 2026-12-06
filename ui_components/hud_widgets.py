@@ -413,8 +413,23 @@ class WifiRadarWidget(QFrame):
             QTimer.singleShot(400, self.trigger_scan)
 
     def _tick_anim(self) -> None:
+        if not self.isVisible() or self._stopped:
+            return
         self._sweep_deg = (self._sweep_deg + 4.5) % 360.0
         self._canvas.update()
+
+    def hideEvent(self, event) -> None:
+        self._anim_timer.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if (
+            not self._stopped
+            and os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() != "offscreen"
+            and not self._anim_timer.isActive()
+        ):
+            self._anim_timer.start()
 
     def set_net_rate(self, text: str) -> None:
         self._net_rate_text = str(text or "0 B/s")

@@ -19,7 +19,7 @@ try:
 except ImportError:  # pragma: no cover - psutil is always installed in desktop env
     psutil = None  # type: ignore[assignment]
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, QThread, QTimer
+from PyQt6.QtCore import QPointF, QRect, QRectF, Qt, QThread, QTimer
 from PyQt6.QtGui import (
     QColor,
     QFont,
@@ -28,6 +28,7 @@ from PyQt6.QtGui import (
     QPen,
     QPixmap,
     QRadialGradient,
+    QRegion,
     QShortcut,
     QTextCursor,
 )
@@ -262,21 +263,38 @@ class NativeOrbitalCanvas(QWidget):
         self._pulse_edge: tuple[str, str, float] | None = None
 
         self.setMinimumSize(320, 260)
+        self._stopped = False
         self._timer = QTimer(self)
         self._timer.setInterval(40)  # 25 FPS max, stops cleanly in low-CPU mode
         self._timer.timeout.connect(self._tick)
-        self._timer.start()
+        if os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() != "offscreen":
+            self._timer.start()
 
     def stop_timer(self) -> None:
+        self._stopped = True
         self._timer.stop()
 
     def set_low_cpu(self, enabled: bool) -> None:
         self.low_cpu = bool(enabled)
         if self.low_cpu:
             self._timer.stop()
-        elif not self._timer.isActive():
+        elif not self._stopped and not self._timer.isActive():
             self._timer.start()
         self.update()
+
+    def hideEvent(self, event) -> None:
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if (
+            not self.low_cpu
+            and not self._stopped
+            and os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() != "offscreen"
+            and not self._timer.isActive()
+        ):
+            self._timer.start()
 
     def set_top_view(self, on: bool | None = None) -> bool:
         self.top_view = (not self.top_view) if on is None else bool(on)
@@ -823,6 +841,16 @@ class NativeJarvisHud(QWidget):
         self.m58_dock = Mark58DockBar(on_action=self._handle_dock_action)
         root.addWidget(self.m58_dock)
 
+        self._stopped = False
+        self._bg_phase = 0.0
+        self._bg_cache: QPixmap | None = None
+        self._bg_cache_key: tuple[Any, ...] | None = None
+        self._spark_pixmaps: dict[str, QPixmap] = {}
+        self._spark_rects: list[QRect] = []
+        self._stats_tick = 0
+        self._cached_disk_pct: float | None = None
+        self._cached_pids: int | None = None
+
         self._active_page = "cockpit"
         self.set_active_page("cockpit")
 
@@ -857,7 +885,7 @@ class NativeJarvisHud(QWidget):
         self._audio_flush_timer.timeout.connect(self._flush_audio_level)
 
         self._bg_timer = QTimer(self)
-        self._bg_timer.setInterval(65)
+        self._bg_timer.setInterval(90)
         self._bg_timer.timeout.connect(self._tick_bg)
         if os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() != "offscreen":
             self._bg_timer.start()
@@ -866,13 +894,17 @@ class NativeJarvisHud(QWidget):
         self._prev_net: tuple[float, int] | None = None
         self._stats_timer = QTimer(self)
         self._stats_timer.setInterval(2000)
-        self._stats_timer.timeout.connect(self._poll_live_stats)
+        self._stats_timer.timeout.connect(self._poll_live_stats_if_visible)
         if os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() != "offscreen":
             self._stats_timer.start()
-            QTimer.singleShot(250, self._poll_live_stats)
+            QTimer.singleShot(250, self._poll_live_stats_if_visible)
 
         self.pick("core", open_card=False)
         self._on_section_changed(0)
+
+    def _poll_live_stats_if_visible(self) -> None:
+        if self.isVisible():
+            self._poll_live_stats()
 
     def _poll_live_stats(self) -> None:
         if psutil is None:
@@ -897,16 +929,19 @@ class NativeJarvisHud(QWidget):
                 if platform.system() == "Windows"
                 else platform.system()
             )
-            disk_pct = None
-            with contextlib.suppress(Exception):
-                disk_pct = psutil.disk_usage("/").percent
+            if self._stats_tick % 5 == 0 or self._cached_disk_pct is None:
+                with contextlib.suppress(Exception):
+                    self._cached_disk_pct = psutil.disk_usage("/").percent
+                with contextlib.suppress(Exception):
+                    self._cached_pids = len(psutil.pids())
+            self._stats_tick += 1
             stats: dict[str, Any] = {
                 "cpu": psutil.cpu_percent(interval=None),
                 "ram": psutil.virtual_memory().percent,
-                "disk": disk_pct,
+                "disk": self._cached_disk_pct,
                 "net": net_rate,
                 "uptime": max(0.0, time.time() - psutil.boot_time()),
-                "processes": len(psutil.pids()),
+                "processes": self._cached_pids,
                 "os": os_label,
             }
             self.update_stats(stats)
@@ -1522,6 +1557,13 @@ class NativeJarvisHud(QWidget):
             self.m58_dock.set_active_key(
                 "board" if key == "whiteboard" else ("ide" if key == "lab" else "")
             )
+        if hasattr(self, "_bg_timer"):
+            is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() == "offscreen"
+            if key == "cockpit" and not getattr(self, "_stopped", False) and not is_offscreen and self.isVisible():
+                if not self._bg_timer.isActive():
+                    self._bg_timer.start()
+            else:
+                self._bg_timer.stop()
         self.update()
         return key
 
@@ -1571,80 +1613,151 @@ class NativeJarvisHud(QWidget):
                 return
         super().dropEvent(event)
 
-    def _tick_bg(self) -> None:
-        self._bg_phase = (self._bg_phase + 0.018) % 1.0
-        if self._active_page == "cockpit":
-            self.update()
+    def _conduit_spark_points(self, w: float, h: float, phase: float) -> list[tuple[float, float]]:
+        cx, cy = w * 0.5, h * 0.44
+        left_x = 256.0
+        right_x = max(left_x + 120.0, w - 344.0)
+        anchors = (
+            (left_x, h * 0.16, 0.34),
+            (left_x, h * 0.45, 0.52),
+            (left_x, h * 0.62, 0.46),
+            (right_x, h * 0.16, 0.34),
+            (right_x, h * 0.68, 0.44),
+        )
+        pts: list[tuple[float, float]] = []
+        for idx, (tx, ty, frac) in enumerate(anchors):
+            elbow_x = cx + (tx - cx) * frac
+            t = (phase * 1.15 + idx * 0.18) % 1.0
+            if t < 0.52:
+                u = t / 0.52
+                hx = cx + (elbow_x - cx) * u
+                hy = cy + (ty - cy) * u
+            else:
+                u = (t - 0.52) / 0.48
+                hx = elbow_x + (tx - elbow_x) * u
+                hy = ty
+            pts.append((hx, hy))
+        return pts
 
-    def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        try:
-            w, h = float(self.width()), float(self.height())
-            is_muted = bool(getattr(self, "_muted", False))
-            acc_hex = M58.MUTED if is_muted else M58.PRI
-
-            # Exact Mark-LVIII dark ground + soft center glow + 40px engineering grid
-            painter.fillRect(0, 0, int(w), int(h), QColor(M58.BG))
-            grad = QRadialGradient(w * 0.5, h * 0.44, max(w, h) * 0.55)
-            grad.setColorAt(0.0, QColor(255, 51, 102, 22) if is_muted else QColor(0, 212, 255, 24))
-            grad.setColorAt(0.55, QColor(0, 212, 255, 7))
-            grad.setColorAt(1.0, QColor(M58.BG))
-            painter.fillRect(0, 0, int(w), int(h), grad)
-
-            painter.setPen(QPen(QColor(0, 212, 255, 18), 1.0))
-            for gx in range(0, int(w), 40):
-                painter.drawLine(gx, 0, gx, int(h))
-            for gy in range(0, int(h), 40):
-                painter.drawLine(0, gy, int(w), gy)
-
-            if getattr(self, "_active_page", "cockpit") != "cockpit":
-                return
-
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            phase = getattr(self, "_bg_phase", 0.0)
-
-            # 45°-angled circuit conduit traces linking central reactor to panels 01, 02, 05, 06, 07
-            cx, cy = w * 0.5, h * 0.44
-            left_x = 256.0
-            right_x = max(left_x + 120.0, w - 344.0)
-            anchors = (
-                (left_x, h * 0.16, 0.34),
-                (left_x, h * 0.45, 0.52),
-                (left_x, h * 0.62, 0.46),
-                (right_x, h * 0.16, 0.34),
-                (right_x, h * 0.68, 0.44),
-            )
-            for idx, (tx, ty, frac) in enumerate(anchors):
-                elbow_x = cx + (tx - cx) * frac
-                p0 = QPointF(cx, cy)
-                p1 = QPointF(elbow_x, ty)
-                p2 = QPointF(tx, ty)
-
-                painter.setPen(QPen(QColor(0, 212, 255, 72), 1.2))
-                painter.drawLine(p0, p1)
-                painter.drawLine(p1, p2)
-
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(acc_hex))
-                painter.drawEllipse(p1, 2.5, 2.5)
-                painter.drawEllipse(p2, 2.8, 2.8)
-
-                # Travelling energy spark along conduit
-                t = (phase * 1.15 + idx * 0.18) % 1.0
-                if t < 0.52:
-                    u = t / 0.52
-                    hx = p0.x() + (p1.x() - p0.x()) * u
-                    hy = p0.y() + (p1.y() - p0.y()) * u
-                else:
-                    u = (t - 0.52) / 0.48
-                    hx = p1.x() + (p2.x() - p1.x()) * u
-                    hy = p1.y() + (p2.y() - p1.y()) * u
-                sp_g = QRadialGradient(hx, hy, 8.0)
+    def _get_spark_pixmap(self, acc_hex: str) -> QPixmap:
+        cached = self._spark_pixmaps.get(acc_hex)
+        if cached is not None:
+            return cached
+        pm = QPixmap(18, 18)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        if p.isActive():
+            try:
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                sp_g = QRadialGradient(9.0, 9.0, 8.0)
                 sp_g.setColorAt(0.0, QColor(M58.WHITE))
                 sp_g.setColorAt(0.45, QColor(acc_hex))
                 sp_g.setColorAt(1.0, QColor(0, 0, 0, 0))
-                painter.setBrush(sp_g)
-                painter.drawEllipse(QPointF(hx, hy), 8.0, 8.0)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(sp_g)
+                p.drawEllipse(QPointF(9.0, 9.0), 8.0, 8.0)
+            finally:
+                p.end()
+        self._spark_pixmaps[acc_hex] = pm
+        return pm
+
+    def _ensure_bg_cache(self, iw: int, ih: int, is_muted: bool, active_page: str) -> QPixmap:
+        key = (iw, ih, is_muted, active_page)
+        if self._bg_cache is not None and self._bg_cache_key == key:
+            return self._bg_cache
+        pm = QPixmap(iw, ih)
+        pm.fill(QColor(M58.BG))
+        painter = QPainter(pm)
+        if painter.isActive():
+            try:
+                w, h = float(iw), float(ih)
+                acc_hex = M58.MUTED if is_muted else M58.PRI
+                grad = QRadialGradient(w * 0.5, h * 0.44, max(w, h) * 0.55)
+                grad.setColorAt(0.0, QColor(255, 51, 102, 22) if is_muted else QColor(0, 212, 255, 24))
+                grad.setColorAt(0.55, QColor(0, 212, 255, 7))
+                grad.setColorAt(1.0, QColor(M58.BG))
+                painter.fillRect(0, 0, iw, ih, grad)
+
+                painter.setPen(QPen(QColor(0, 212, 255, 18), 1.0))
+                for gx in range(0, iw, 40):
+                    painter.drawLine(gx, 0, gx, ih)
+                for gy in range(0, ih, 40):
+                    painter.drawLine(0, gy, iw, gy)
+
+                if active_page == "cockpit":
+                    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                    cx, cy = w * 0.5, h * 0.44
+                    left_x = 256.0
+                    right_x = max(left_x + 120.0, w - 344.0)
+                    anchors = (
+                        (left_x, h * 0.16, 0.34),
+                        (left_x, h * 0.45, 0.52),
+                        (left_x, h * 0.62, 0.46),
+                        (right_x, h * 0.16, 0.34),
+                        (right_x, h * 0.68, 0.44),
+                    )
+                    line_pen = QPen(QColor(0, 212, 255, 72), 1.2)
+                    dot_brush = QColor(acc_hex)
+                    for tx, ty, frac in anchors:
+                        elbow_x = cx + (tx - cx) * frac
+                        p0 = QPointF(cx, cy)
+                        p1 = QPointF(elbow_x, ty)
+                        p2 = QPointF(tx, ty)
+                        painter.setPen(line_pen)
+                        painter.drawLine(p0, p1)
+                        painter.drawLine(p1, p2)
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        painter.setBrush(dot_brush)
+                        painter.drawEllipse(p1, 2.5, 2.5)
+                        painter.drawEllipse(p2, 2.8, 2.8)
+            finally:
+                painter.end()
+        self._bg_cache = pm
+        self._bg_cache_key = key
+        return pm
+
+    def _tick_bg(self) -> None:
+        if self._active_page != "cockpit" or not self.isVisible():
+            return
+        self._bg_phase = (self._bg_phase + 0.025) % 1.0
+        w, h = float(self.width()), float(self.height())
+        if w < 10 or h < 10:
+            return
+        region = QRegion()
+        for prev_r in self._spark_rects:
+            region = region.united(prev_r)
+        new_rects: list[QRect] = []
+        for hx, hy in self._conduit_spark_points(w, h, self._bg_phase):
+            r = QRect(int(hx) - 10, int(hy) - 10, 20, 20)
+            new_rects.append(r)
+            region = region.united(r)
+        self._spark_rects = new_rects
+        if region.isEmpty():
+            self.update()
+        else:
+            self.update(region)
+
+    def paintEvent(self, event) -> None:
+        iw, ih = max(1, self.width()), max(1, self.height())
+        is_muted = bool(getattr(self, "_muted", False))
+        active_page = getattr(self, "_active_page", "cockpit")
+        bg_pm = self._ensure_bg_cache(iw, ih, is_muted, active_page)
+        painter = QPainter(self)
+        if not painter.isActive():
+            return
+        try:
+            dirty = event.rect() if event is not None and not event.rect().isNull() else QRect(0, 0, iw, ih)
+            painter.drawPixmap(dirty, bg_pm, dirty)
+            if active_page == "cockpit":
+                acc_hex = M58.MUTED if is_muted else M58.PRI
+                spark_pm = self._get_spark_pixmap(acc_hex)
+                pts = self._conduit_spark_points(float(iw), float(ih), getattr(self, "_bg_phase", 0.0))
+                self._spark_rects = []
+                for hx, hy in pts:
+                    r = QRect(int(hx) - 10, int(hy) - 10, 20, 20)
+                    self._spark_rects.append(r)
+                    if dirty.intersects(r):
+                        painter.drawPixmap(int(hx) - 9, int(hy) - 9, spark_pm)
         finally:
             painter.end()
         super().paintEvent(event)
@@ -1907,9 +2020,12 @@ class NativeJarvisHud(QWidget):
 
     def set_state(self, state: str) -> None:
         text = str(state or "IDLE").upper()
+        prev_muted = bool(getattr(self, "_muted", False))
         self._current_state = text
         self._muted = "MUTE" in text
         self._speaking = "SPEAK" in text
+        if prev_muted != self._muted:
+            self.update()
         self._log_label.setText(f"Stato sistema: {text}")
         if "ERR" in text:
             border, dot_color = "#ff3355", "#ff3355"
@@ -2156,7 +2272,33 @@ class NativeJarvisHud(QWidget):
             return True
         return False
 
+    def hideEvent(self, event) -> None:
+        self._clock_timer.stop()
+        self._audio_flush_timer.stop()
+        self._stats_timer.stop()
+        if hasattr(self, "_bg_timer"):
+            self._bg_timer.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if getattr(self, "_stopped", False) or os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() == "offscreen":
+            return
+        if not self._clock_timer.isActive():
+            self._clock_timer.start()
+        if not self._audio_flush_timer.isActive():
+            self._audio_flush_timer.start()
+        if not self._stats_timer.isActive():
+            self._stats_timer.start()
+        if (
+            hasattr(self, "_bg_timer")
+            and getattr(self, "_active_page", "cockpit") == "cockpit"
+            and not self._bg_timer.isActive()
+        ):
+            self._bg_timer.start()
+
     def stop_timers(self) -> None:
+        self._stopped = True
         self._clock_timer.stop()
         self._tour_timer.stop()
         self._scenario_timer.stop()

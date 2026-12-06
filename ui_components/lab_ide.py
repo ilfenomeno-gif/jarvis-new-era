@@ -107,6 +107,7 @@ class LabArcReactorWidget(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._phase = 0.0
+        self._manually_stopped = False
         self.setFixedSize(58, 58)
         self.setToolTip("Reattore Arc MK-85 // Nucleo J.A.R.V.I.S.")
         self._timer = QTimer(self)
@@ -116,11 +117,27 @@ class LabArcReactorWidget(QWidget):
             self._timer.start()
 
     def _tick(self) -> None:
+        if not self.isVisible():
+            return
         self._phase = (self._phase + 0.03) % 1.0
         self.update()
 
     def stop_timer(self) -> None:
+        self._manually_stopped = True
         self._timer.stop()
+
+    def hideEvent(self, event) -> None:
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if (
+            not self._manually_stopped
+            and os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() != "offscreen"
+            and not self._timer.isActive()
+        ):
+            self._timer.start()
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)

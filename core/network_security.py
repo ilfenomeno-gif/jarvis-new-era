@@ -173,6 +173,29 @@ def _run_netsh(
             _LOG.warning("[SYMBIOSIS][NETWORK] Local network command failed (%s).", type(exc).__name__)
             return ""
         if result.returncode:
+            combined_out = (
+                f"{result.stdout or ''}\n{getattr(result, 'stderr', '') or ''}"
+            ).casefold()
+            if result.returncode == 1 and any(
+                tok in combined_out
+                for tok in (
+                    "privacy-location",
+                    "wlanqueryinterface",
+                    "autorizzazione di posizione",
+                    "servizi di posizione",
+                    "location permission",
+                    "errore 5",
+                    "error 5",
+                    "access is denied",
+                )
+            ):
+                _record_permission_denied(
+                    command,
+                    "[SYMBIOSIS][NETWORK] Comando netsh limitato da permessi/Posizione Windows; "
+                    "disabilitato fino al riavvio.",
+                    level=25,
+                )
+                return ""
             if result.returncode == 1:
                 with _netsh_lock:
                     _netsh_retry_after[command] = time.monotonic() + _NETSH_RETRY_SECONDS
