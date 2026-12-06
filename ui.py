@@ -1156,6 +1156,8 @@ class MainWindow(QMainWindow):
     def __init__(self, face_path: str):
         super().__init__()
         self._face_path = face_path
+        if os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() != "offscreen":
+            self.setWindowOpacity(0.88)
         self._dictation_active = False
         self._gev_ready_evt = threading.Event()
         self._gev_load_started = False
