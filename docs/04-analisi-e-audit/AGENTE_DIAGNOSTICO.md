@@ -23,13 +23,18 @@ Per avviare JARVIS e il monitor con doppio clic, usare
 `avvia_jarvis_con_recap.bat` dalla root del repository. Per impostazione
 predefinita cerca l'eseguibile in `dist\JARVIS.exe` e usa il virtualenv
 `.venv`; se l'EXE si trova altrove, modificare il percorso predefinito nel
-launcher o impostare `JARVIS_EXE` nell'ambiente prima di avviarlo.
+launcher o impostare `JARVIS_EXE`. Se `dist\JARVIS.exe` non esiste, il launcher
+usa `Desktop\J.A.R.V.I.S.lnk` e, in sua assenza, chiede il percorso. Il
+collegamento non deve puntare al launcher stesso (l'agente rifiuta target
+`.bat`/`.cmd` per evitare cicli). Se inserisci un collegamento
+`.lnk`, l'agente ne risolve destinazione, argomenti e directory di lavoro, così
+può avviare anche installazioni Python lanciate da un collegamento.
 
 Il launcher scrive i recap in `%USERPROFILE%\Desktop\jarvis recap`, segue
-`logs\jarvis.session.jsonl` accanto all'EXE e usa l'endpoint Gemini per le
-probe. È possibile personalizzare questi valori con `RECAP_DIR`, `JARVIS_LOG`
-e `JARVIS_ENDPOINT`. Impostare `JARVIS_NO_PAUSE=1` evita la pausa finale per
-gli avvii automatizzati.
+`logs\jarvis.session.jsonl` nella directory di lavoro dell'app e usa l'endpoint
+Gemini per le probe. È possibile personalizzare questi valori con `RECAP_DIR`,
+`JARVIS_LOG` e `JARVIS_ENDPOINT`. Impostare `JARVIS_NO_PAUSE=1` evita la pausa
+finale per gli avvii automatizzati.
 
 Opzioni comuni:
 

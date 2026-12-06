@@ -79,6 +79,72 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _split_windows_arguments(raw_arguments: str) -> list[str]:
+    if not raw_arguments.strip():
+        return []
+    if os.name != "nt":
+        raise ValueError("Windows shortcut arguments are supported only on Windows.")
+
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    command_line_to_argv = shell32.CommandLineToArgvW
+    command_line_to_argv.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int)]
+    command_line_to_argv.restype = ctypes.POINTER(ctypes.c_wchar_p)
+    argc = ctypes.c_int()
+    argv = command_line_to_argv(f"jarvis {raw_arguments}", ctypes.byref(argc))
+    if not argv:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    local_free = kernel32.LocalFree
+    local_free.argtypes = [ctypes.c_void_p]
+    local_free.restype = ctypes.c_void_p
+    try:
+        return [argv[index] for index in range(1, argc.value)]
+    finally:
+        local_free(ctypes.cast(argv, ctypes.c_void_p))
+
+
+def _resolve_windows_shortcut(shortcut: Path) -> tuple[Path, list[str], Path | None]:
+    if os.name != "nt":
+        raise ValueError("Windows shortcut files are supported only on Windows.")
+
+    script = (
+        "$ErrorActionPreference = 'Stop'; "
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+        "$shell = New-Object -ComObject WScript.Shell; "
+        "$link = $shell.CreateShortcut($env:JARVIS_SHORTCUT_PATH); "
+        "[pscustomobject]@{target=$link.TargetPath; arguments=$link.Arguments; "
+        "working_directory=$link.WorkingDirectory} | ConvertTo-Json -Compress"
+    )
+    environment = os.environ.copy()
+    environment["JARVIS_SHORTCUT_PATH"] = str(shortcut)
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=10,
+        check=False,
+        env=environment,
+    )
+    if result.returncode != 0:
+        detail = _redact(result.stderr.strip()) or f"PowerShell exited with {result.returncode}."
+        raise ValueError(f"Could not resolve Windows shortcut: {detail}")
+
+    details = json.loads(result.stdout)
+    target = details.get("target")
+    raw_arguments = details.get("arguments", "")
+    working_directory = details.get("working_directory", "")
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError("Windows shortcut does not specify a target executable.")
+    if not isinstance(raw_arguments, str) or not isinstance(working_directory, str):
+        raise ValueError("Windows shortcut contains invalid launch settings.")
+
+    shortcut_cwd = Path(working_directory) if working_directory.strip() else None
+    return Path(target), _split_windows_arguments(raw_arguments), shortcut_cwd
+
+
 def _redact(value: str) -> str:
     text = _BEARER_RE.sub("Bearer [REDACTED]", value)
     text = _SECRET_RE.sub(r"\1[REDACTED]", text)
@@ -961,7 +1027,8 @@ def _read_stdout(
                 break
             _record_log_line(recorder, line, "stdout")
     except (OSError, ValueError):
-        _LOG.exception("Errore nella lettura stdout del processo monitorato")
+        if not stream.closed:
+            _LOG.exception("Errore nella lettura stdout del processo monitorato")
     finally:
         done.set()
         stream.close()
@@ -1323,6 +1390,18 @@ def monitor_executable(
     ram_threshold: float = 90.0,
 ) -> tuple[Path, Path]:
     executable = executable.expanduser().resolve(strict=True)
+    if executable.suffix.casefold() == ".lnk":
+        shortcut = executable
+        target, shortcut_arguments, shortcut_cwd = _resolve_windows_shortcut(shortcut)
+        if target.suffix.casefold() in {".bat", ".cmd"}:
+            raise ValueError(
+                "Il collegamento punta a uno script batch: usare un collegamento che avvii "
+                "direttamente JARVIS per evitare un ciclo di avvio."
+            )
+        executable = target.expanduser().resolve(strict=True)
+        arguments = [*shortcut_arguments, *(arguments or [])]
+        if cwd is None:
+            cwd = shortcut_cwd or shortcut.parent
     if not executable.is_file():
         raise ValueError(f"Executable is not a file: {executable}")
     if sample_interval < 0.25 or network_interval < 1:
@@ -1422,9 +1501,9 @@ def monitor_executable(
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Avvia un EXE e genera recap diagnostici locali in Markdown e JSON."
+        description="Avvia un EXE o un collegamento Windows e genera recap diagnostici locali."
     )
-    parser.add_argument("executable", type=Path, help="Percorso dell'EXE da monitorare.")
+    parser.add_argument("executable", type=Path, help="Percorso dell'EXE o collegamento .lnk da monitorare.")
     parser.add_argument("--cwd", type=Path, help="Working directory (default: cartella dell'EXE).")
     parser.add_argument("--output-dir", type=Path, default=default_output_dir())
     parser.add_argument("--watch-log", type=Path, help="JSONL opzionale da seguire.")

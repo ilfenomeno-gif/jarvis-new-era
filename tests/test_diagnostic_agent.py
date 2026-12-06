@@ -1,11 +1,16 @@
 import json
 import logging
+import subprocess
 import sys
+import threading
 from pathlib import Path
+
+import pytest
 
 from core.diagnostic_agent import (
     EventRecorder,
     _correlations,
+    _read_stdout,
     build_report,
     classify_log_line,
     default_output_dir,
@@ -109,6 +114,80 @@ def test_monitor_executable_writes_markdown_and_json_recaps(tmp_path):
     assert any(event["kind"] == "mcp_timeout" for event in report["timeline"])
     assert any(event["kind"] == "process_exit_error" for event in report["timeline"])
     assert "Top 5 problemi" in markdown_path.read_text(encoding="utf-8")
+
+
+def test_stdout_reader_suppresses_error_when_pipe_is_closed(caplog):
+    class ClosedStream:
+        closed = True
+
+        def readline(self, _limit):
+            raise ValueError("I/O operation on closed file")
+
+        def close(self):
+            pass
+
+    done = threading.Event()
+    _read_stdout(ClosedStream(), EventRecorder("stdout-1"), done)
+    assert done.is_set()
+    assert "Errore nella lettura stdout" not in caplog.text
+
+
+def test_shortcut_to_batch_script_is_rejected(tmp_path, monkeypatch):
+    shortcut = tmp_path / "loop.lnk"
+    shortcut.write_bytes(b"")
+    monkeypatch.setattr(
+        "core.diagnostic_agent._resolve_windows_shortcut",
+        lambda _path: (tmp_path / "launcher.bat", [], None),
+    )
+    with pytest.raises(ValueError, match="ciclo"):
+        monitor_executable(shortcut, output_dir=tmp_path / "recaps")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows shortcut support")
+def test_monitor_executable_preserves_shortcut_arguments_and_working_directory(
+    tmp_path, monkeypatch
+):
+    shortcut = tmp_path / "jarvis.lnk"
+    marker = tmp_path / "shortcut-cwd.txt"
+    script = (
+        "import os,pathlib; "
+        "pathlib.Path(os.environ['JARVIS_SHORTCUT_TEST_MARKER']).write_text("
+        "os.getcwd(), encoding='utf-8')"
+    )
+    monkeypatch.setenv("JARVIS_SHORTCUT_TEST_MARKER", str(marker))
+    monkeypatch.setenv("JARVIS_SHORTCUT_TEST_TARGET", sys.executable)
+    monkeypatch.setenv("JARVIS_SHORTCUT_TEST_ARGUMENTS", f'-c "{script}"')
+    monkeypatch.setenv("JARVIS_SHORTCUT_TEST_CWD", str(tmp_path))
+    powershell = (
+        "$shell = New-Object -ComObject WScript.Shell; "
+        "$link = $shell.CreateShortcut($env:JARVIS_SHORTCUT_TEST_PATH); "
+        "$link.TargetPath = $env:JARVIS_SHORTCUT_TEST_TARGET; "
+        "$link.Arguments = $env:JARVIS_SHORTCUT_TEST_ARGUMENTS; "
+        "$link.WorkingDirectory = $env:JARVIS_SHORTCUT_TEST_CWD; "
+        "$link.Save()"
+    )
+    monkeypatch.setenv("JARVIS_SHORTCUT_TEST_PATH", str(shortcut))
+    subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", powershell],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+
+    markdown_path, json_path = monitor_executable(
+        shortcut,
+        output_dir=tmp_path / "recaps",
+        sample_interval=0.25,
+        network_interval=1,
+        endpoints=[],
+        max_duration=5,
+    )
+
+    report = json.loads(json_path.read_text(encoding="utf-8"))
+    assert marker.read_text(encoding="utf-8") == str(tmp_path)
+    assert report["exit_code"] == 0
+    assert markdown_path.exists()
 
 
 def test_health_score_and_report_have_zero_filled_categories(tmp_path):
