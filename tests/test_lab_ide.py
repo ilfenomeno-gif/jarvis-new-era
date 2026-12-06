@@ -125,3 +125,36 @@ def test_radar_hover_tooltip_shows_network_name_and_host_ip(monkeypatch):
     finally:
         radar.stop_timers()
         radar.close()
+
+
+def test_lab_single_chat_and_whiteboard_topic_request(monkeypatch):
+    """Verify lab page hides bottom duplicate chat, mirrors replies, and builds topic maps."""
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    sent: list[str] = []
+    hud = NativeJarvisHud(on_send_text=sent.append)
+    try:
+        assert hud._chat_panel.isHidden() is False
+        assert hud.set_active_page("lab") == "lab"
+        assert hud._chat_panel.isHidden() is True
+
+        hud.append_chat("assistant", "Risposta nel lab IDE")
+        assert "Risposta nel lab IDE" in hud.lab_ide._chat_view.toPlainText()
+
+        hud.clear_chat()
+        assert hud.lab_ide._chat_view.toPlainText().strip() == ""
+
+        assert hud.set_active_page("whiteboard") == "whiteboard"
+        assert hud.whiteboard_page.request_topic_map("mind_map", "Filosofia") is True
+        assert "Filosofia" in hud.whiteboard_page._current_svg
+        assert hud.whiteboard_page._current_map_type == "mind_map"
+        assert any("Filosofia" in msg and "mind_map" in msg for msg in sent)
+
+        assert hud.set_active_page("cockpit") == "cockpit"
+        assert hud._chat_panel.isHidden() is False
+    finally:
+        hud.stop_timers()
+        hud.close()
+

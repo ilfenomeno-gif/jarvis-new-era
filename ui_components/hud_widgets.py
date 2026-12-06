@@ -400,7 +400,7 @@ class WifiRadarWidget(QFrame):
         self._scan_ready_sig.connect(self._apply_scan_result)
 
         self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(45)
+        self._anim_timer.setInterval(70)
         self._anim_timer.timeout.connect(self._tick_anim)
 
         self._scan_timer = QTimer(self)

@@ -683,6 +683,7 @@ class NativeJarvisHud(QWidget):
         self._page_stack.setStyleSheet("QStackedWidget { background: transparent; border: 0; }")
         self.whiteboard_page = NativeStudyWhiteboard(
             on_close=lambda: self.set_active_page("cockpit"),
+            on_request_map=self._handle_whiteboard_request,
         )
         self.lab_ide = JarvisLabIdeWidget(on_send_text=self._handle_lab_send)
         self._page_stack.addWidget(self._cockpit_page)
@@ -723,7 +724,7 @@ class NativeJarvisHud(QWidget):
         self._audio_flush_timer.timeout.connect(self._flush_audio_level)
 
         self._bg_timer = QTimer(self)
-        self._bg_timer.setInterval(35)
+        self._bg_timer.setInterval(65)
         self._bg_timer.timeout.connect(self._tick_bg)
         if os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() != "offscreen":
             self._bg_timer.start()
@@ -1026,6 +1027,8 @@ class NativeJarvisHud(QWidget):
     def clear_chat(self) -> None:
         """Clear visible messages inside the chat capsule."""
         self._chat_view.clear()
+        if hasattr(self, "lab_ide"):
+            self.lab_ide.clear_chat()
 
     def _build_right_panel(self) -> QFrame:
         frame = QFrame()
@@ -1347,6 +1350,8 @@ class NativeJarvisHud(QWidget):
         if key == "whiteboard":
             self.whiteboard_page.ensure_default_page()
         self._page_stack.setCurrentWidget(mapping[key])
+        if hasattr(self, "_chat_panel"):
+            self._chat_panel.setVisible(key != "lab")
         for pkey, btn in self._page_nav_buttons.items():
             if pkey == key:
                 btn.setStyleSheet(
@@ -1366,12 +1371,24 @@ class NativeJarvisHud(QWidget):
         self.update()
         return key
 
+    def _handle_whiteboard_request(self, map_type: str, topic: str) -> None:
+        prompt = (
+            f"Crea e mostra subito sulla lavagna studio una '{map_type}' dettagliata "
+            f"sull'argomento '{topic}' usando lo strumento study_whiteboard."
+        )
+        self.append_chat("user", f"[Lavagna Studio: {map_type} · {topic}]")
+        if callable(self._on_send_text):
+            self._on_send_text(prompt)
+
     def _handle_lab_send(self, prompt: str) -> None:
         files = self.lab_ide.imported_paths() if hasattr(self, "lab_ide") else []
-        preview = ", ".join(p.name for p in files[:3])
-        if len(files) > 3:
-            preview += f" +{len(files) - 3}"
-        self.append_chat("user", f"[Laboratorio IDE: {preview or 'file'}]")
+        if files:
+            preview = ", ".join(p.name for p in files[:3])
+            if len(files) > 3:
+                preview += f" +{len(files) - 3}"
+            self.append_chat("user", f"[Laboratorio IDE: {preview}]")
+        else:
+            self.append_chat("user", str(prompt or "").strip()[:220])
         if callable(self._on_send_text):
             self._on_send_text(prompt)
 
@@ -1413,60 +1430,89 @@ class NativeJarvisHud(QWidget):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             phase = getattr(self, "_bg_phase", 0.0)
 
-            # Subtle drifting cyan particles across the robotic HUD background
+            # Vivid electric-blue & bright-cyan ambient particles across cockpit background
             painter.setPen(Qt.PenStyle.NoPen)
             for idx, (fx, fy, speed, rad, alpha) in enumerate(getattr(self, "_bg_particles", ())):
                 px = ((fx + phase * speed * (1 if idx % 2 == 0 else -1)) % 1.0) * w
-                py = ((fy + math.sin(phase * math.pi * 2.0 + idx) * 0.012) % 1.0) * h
-                painter.setBrush(QColor(0, 229, 255, alpha))
-                painter.drawEllipse(QPointF(px, py), rad, rad)
+                py = ((fy + math.sin(phase * math.pi * 2.0 + idx) * 0.014) % 1.0) * h
+                boost = min(220, alpha + 55)
+                if idx % 3 == 0:
+                    painter.setBrush(QColor(0, 128, 255, boost))
+                else:
+                    painter.setBrush(QColor(0, 229, 255, boost))
+                painter.drawEllipse(QPointF(px, py), rad * 1.15, rad * 1.15)
 
-            # Circuit lines linking the central hub to left & right cockpit functions with electric pulses
+            # Interconnected electric-blue / bright-cyan robotic circuit bus & cross-links
             cx, cy = w * 0.5, h * 0.46
-            left_x = 238.0
-            right_x = max(left_x + 80.0, w - 246.0)
+            left_x = 236.0
+            right_x = max(left_x + 80.0, w - 244.0)
             anchors = (
-                (left_x, h * 0.20, 0.45),
-                (left_x, h * 0.38, 0.52),
-                (left_x, h * 0.58, 0.60),
-                (left_x, h * 0.76, 0.48),
-                (right_x, h * 0.20, 0.45),
-                (right_x, h * 0.38, 0.52),
-                (right_x, h * 0.58, 0.60),
-                (right_x, h * 0.76, 0.48),
+                (left_x, h * 0.17, 0.42),
+                (left_x, h * 0.34, 0.50),
+                (left_x, h * 0.54, 0.58),
+                (left_x, h * 0.74, 0.46),
+                (right_x, h * 0.17, 0.42),
+                (right_x, h * 0.34, 0.50),
+                (right_x, h * 0.54, 0.58),
+                (right_x, h * 0.74, 0.46),
             )
-            for idx, (tx, ty, elbow_frac) in enumerate(anchors):
-                elbow_x = cx + (tx - cx) * elbow_frac
-                p0 = QPointF(cx, cy)
-                p1 = QPointF(elbow_x, ty)
-                p2 = QPointF(tx, ty)
+            elbows = [QPointF(cx + (tx - cx) * elbow_frac, ty) for tx, ty, elbow_frac in anchors]
+            wires: list[tuple[QPointF, QPointF, QPointF]] = [
+                (QPointF(cx, cy), elbows[i], QPointF(tx, ty))
+                for i, (tx, ty, _elbow_frac) in enumerate(anchors)
+            ]
+            # Vertical bus rails & diagonal cross-bridges linking elbows to each other
+            for side_base in (0, 4):
+                for j in range(3):
+                    a = elbows[side_base + j]
+                    b = elbows[side_base + j + 1]
+                    mid = QPointF((a.x() + b.x()) * 0.5, (a.y() + b.y()) * 0.5)
+                    wires.append((a, mid, b))
+            # Top and bottom cross-bridges linking left & right circuit networks
+            wires.append((elbows[0], QPointF(cx, h * 0.11), elbows[4]))
+            wires.append((elbows[3], QPointF(cx, h * 0.80), elbows[7]))
 
-                painter.setPen(QPen(QColor(0, 212, 255, 34), 1.0))
+            for idx, (p0, p1, p2) in enumerate(wires):
+                # Outer vivid electric-blue glow + bright-cyan core conductor
+                painter.setPen(QPen(QColor(0, 119, 255, 68), 3.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.drawLine(p0, p1)
+                painter.drawLine(p1, p2)
+                painter.setPen(QPen(QColor(0, 229, 255, 118), 1.25, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
                 painter.drawLine(p0, p1)
                 painter.drawLine(p1, p2)
 
-                # Moving electric pulse along p0 -> p1 -> p2
-                t = (phase * 1.4 + idx * 0.13) % 1.0
-                if t < 0.55:
-                    u = t / 0.55
+                # Glowing circuit junction nodes
+                painter.setPen(Qt.PenStyle.NoPen)
+                for node in (p1, p2):
+                    painter.setBrush(QColor(0, 119, 255, 95))
+                    painter.drawEllipse(node, 4.2, 4.2)
+                    painter.setBrush(QColor(0, 229, 255, 225))
+                    painter.drawEllipse(node, 1.9, 1.9)
+
+                # Traveling electric pulse along p0 -> p1 -> p2
+                t = (phase * 1.45 + idx * 0.095) % 1.0
+                if t < 0.52:
+                    u = t / 0.52
                     hx = p0.x() + (p1.x() - p0.x()) * u
                     hy = p0.y() + (p1.y() - p0.y()) * u
-                    tail_u = max(0.0, u - 0.14)
+                    tail_u = max(0.0, u - 0.20)
                     tx0 = p0.x() + (p1.x() - p0.x()) * tail_u
                     ty0 = p0.y() + (p1.y() - p0.y()) * tail_u
                 else:
-                    u = (t - 0.55) / 0.45
+                    u = (t - 0.52) / 0.48
                     hx = p1.x() + (p2.x() - p1.x()) * u
                     hy = p1.y() + (p2.y() - p1.y()) * u
-                    tail_u = max(0.0, u - 0.18)
+                    tail_u = max(0.0, u - 0.24)
                     tx0 = p1.x() + (p2.x() - p1.x()) * tail_u
                     ty0 = p1.y() + (p2.y() - p1.y()) * tail_u
 
-                painter.setPen(QPen(QColor(0, 229, 255, 165), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.setPen(QPen(QColor(0, 128, 255, 145), 4.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
                 painter.drawLine(QPointF(tx0, ty0), QPointF(hx, hy))
-                painter.setBrush(QColor("#e8f8ff"))
+                painter.setPen(QPen(QColor(0, 240, 255, 235), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.drawLine(QPointF(tx0, ty0), QPointF(hx, hy))
+                painter.setBrush(QColor("#e8faff"))
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.drawEllipse(QPointF(hx, hy), 2.2, 2.2)
+                painter.drawEllipse(QPointF(hx, hy), 2.5, 2.5)
         finally:
             painter.end()
         super().paintEvent(event)
@@ -1660,6 +1706,8 @@ class NativeJarvisHud(QWidget):
         self._chat_view.append(block)
         self._chat_view.moveCursor(QTextCursor.MoveOperation.End)
         self._chat_view.ensureCursorVisible()
+        if hasattr(self, "lab_ide"):
+            self.lab_ide.append_chat(role, clean)
 
     def set_task_progress(self, progress: int | float, status: str) -> None:
         pct = max(0, min(100, int(round(progress))))

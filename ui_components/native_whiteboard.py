@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 from PyQt6.QtCore import QByteArray, QRectF, Qt
@@ -10,10 +11,12 @@ from PyQt6.QtGui import QColor, QFont, QImage, QPainter
 from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtSvgWidgets import QGraphicsSvgItem
 from PyQt6.QtWidgets import (
+    QComboBox,
     QGraphicsScene,
     QGraphicsView,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QTabBar,
     QVBoxLayout,
@@ -65,9 +68,16 @@ class _ZoomableGraphicsView(QGraphicsView):
 class NativeStudyWhiteboard(QWidget):
     """Pure PyQt6 interactive whiteboard widget rendering study_maps SVG output."""
 
-    def __init__(self, *, on_close=None, parent=None) -> None:
+    def __init__(
+        self,
+        *,
+        on_close=None,
+        on_request_map: Callable[[str, str], None] | None = None,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self._on_close = on_close
+        self._on_request_map = on_request_map
         self._current_title = "Mappa di Studio"
         self._current_map_type = "mind_map"
         self._current_svg = ""
@@ -156,6 +166,58 @@ class NativeStudyWhiteboard(QWidget):
             tbtn.clicked.connect(lambda _c=False, mt=mtype: self.generate_quick_map(mt))
             pages_bar.addWidget(tbtn)
         root.addLayout(pages_bar)
+
+        # Free-topic map request bar (concept_map, mind_map, timeline, flowchart, ecc.)
+        topic_bar = QHBoxLayout()
+        topic_bar.setContentsMargins(10, 4, 10, 4)
+        topic_bar.setSpacing(6)
+        topic_lbl = QLabel("CREA SU TEMA")
+        topic_lbl.setStyleSheet(
+            "color: #7bb4d4; font-family: 'Consolas', monospace; font-size: 9px; font-weight: bold;"
+        )
+        topic_bar.addWidget(topic_lbl)
+
+        self._type_combo = QComboBox()
+        for kind, label in (
+            ("concept_map", "Mappa Concettuale"),
+            ("mind_map", "Mappa Mentale"),
+            ("timeline", "Timeline"),
+            ("flowchart", "Flowchart"),
+            ("comparison_matrix", "Matrice Comparativa"),
+            ("ishikawa", "Ishikawa"),
+            ("tree_pyramid", "Albero / Piramide"),
+            ("bullet_map", "Schema a Punti"),
+        ):
+            self._type_combo.addItem(label, kind)
+        self._type_combo.setStyleSheet(
+            "QComboBox { background: #03101c; color: #bfefff; border: 1px solid rgba(0, 212, 255, 70); "
+            "border-radius: 2px; padding: 3px 8px; font-family: 'Segoe UI', sans-serif; font-size: 10px; } "
+            "QComboBox QAbstractItemView { background: #03101c; color: #d8f6ff; selection-background-color: #093450; }"
+        )
+        topic_bar.addWidget(self._type_combo)
+
+        self._topic_input = QLineEdit()
+        self._topic_input.setPlaceholderText(
+            "Chiedi qualsiasi argomento (es. filosofia, rivoluzione francese, algoritmo di Dijkstra)…"
+        )
+        self._topic_input.setStyleSheet(
+            "QLineEdit { background: #020810; color: #e2f8ff; border: 1px solid rgba(0, 212, 255, 75); "
+            "border-radius: 2px; padding: 4px 8px; font-family: 'Segoe UI', sans-serif; font-size: 11px; }"
+        )
+        self._topic_input.returnPressed.connect(lambda: self.request_topic_map())
+        topic_bar.addWidget(self._topic_input, stretch=1)
+
+        self._create_topic_btn = QPushButton("Crea Mappa")
+        self._create_topic_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._create_topic_btn.setStyleSheet(
+            "QPushButton { background: #05263d; color: #00e5ff; border: 1px solid #00d4ff; "
+            "border-radius: 2px; padding: 4px 12px; font-family: 'Consolas', monospace; "
+            "font-size: 10px; font-weight: bold; } "
+            "QPushButton:hover { background: #093b5e; color: #ffffff; }"
+        )
+        self._create_topic_btn.clicked.connect(lambda: self.request_topic_map())
+        topic_bar.addWidget(self._create_topic_btn)
+        root.addLayout(topic_bar)
 
         self._scene = QGraphicsScene(self)
         self._view = _ZoomableGraphicsView(self._scene, self)
@@ -339,6 +401,64 @@ class NativeStudyWhiteboard(QWidget):
             label=res["label"],
             svg_xml=res["svg"],
         )
+
+    def request_topic_map(self, map_type: str | None = None, topic: str | None = None) -> bool:
+        """Create a topic-anchored starter map immediately and trigger rich JARVIS generation."""
+        mtype = str(map_type or self._type_combo.currentData() or "concept_map").strip().casefold()
+        clean_topic = str(topic if topic is not None else self._topic_input.text()).strip()
+        if not clean_topic:
+            return self.generate_quick_map(mtype)
+
+        starter_data: dict[str, dict] = {
+            "concept_map": {
+                "nodes": [
+                    {"id": "1", "label": clean_topic[:36]},
+                    {"id": "2", "label": "Concetti Chiave"},
+                    {"id": "3", "label": "Origini & Contesto"},
+                    {"id": "4", "label": "Applicazioni & Sintesi"},
+                ],
+                "edges": [
+                    {"from": "1", "to": "2", "label": "struttura"},
+                    {"from": "1", "to": "3", "label": "contesto"},
+                    {"from": "2", "to": "4", "label": "collega"},
+                ],
+            },
+            "mind_map": {
+                "branches": [
+                    {"title": "Nucleo", "items": [clean_topic[:32], "Definizioni"]},
+                    {"title": "Temi Principali", "items": ["Concetti chiave", "Autori / Modelli"]},
+                    {"title": "Relazioni", "items": ["Cause & Effetti", "Confronti"]},
+                    {"title": "Sintesi", "items": ["Punti essenziali", "Esempi pratici"]},
+                ],
+            },
+            "timeline": {
+                "events": [
+                    {"date": "Fase 1", "title": f"Origini: {clean_topic[:24]}", "detail": "Premesse iniziali"},
+                    {"date": "Fase 2", "title": "Sviluppo", "detail": "Snodi principali"},
+                    {"date": "Fase 3", "title": "Evoluzione", "detail": "Impatto e sintesi"},
+                ],
+            },
+            "flowchart": {
+                "steps": [
+                    f"Input: {clean_topic[:28]}",
+                    "Analisi & Scomposizione",
+                    "Nodi & Relazioni",
+                    "Sintesi Finale",
+                ],
+            },
+        }
+        res = generate_study_map(mtype, clean_topic, data=starter_data.get(mtype))
+        ok = self.load_svg(
+            title=res["title"],
+            map_type=res["map_type"],
+            label=res["label"],
+            svg_xml=res["svg"],
+        )
+        if topic is None:
+            self._topic_input.clear()
+        if callable(self._on_request_map):
+            self._on_request_map(mtype, clean_topic)
+        return ok
 
     def ensure_default_page(self) -> bool:
         """Populate an initial starter map if the whiteboard is currently empty."""

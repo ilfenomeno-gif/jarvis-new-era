@@ -629,7 +629,8 @@ async def play_audio(live):
             samplerate=main.RECEIVE_SAMPLE_RATE,
             channels=main.CHANNELS,
             dtype="int16",
-            blocksize=main.CHUNK_SIZE,
+            blocksize=0,
+            latency="high",
             device=dev,
             extra_settings=main.audio_devices.output_extra_settings(dev),
         )
@@ -667,6 +668,7 @@ async def play_audio(live):
             _report_audio_error(exc)
             raise
 
+    speaking_active = False
     try:
         while True:
             try:
@@ -681,6 +683,7 @@ async def play_audio(live):
                         live._echo_guard.reset()
                     live.set_speaking(False)
                     live._turn_done_event.clear()
+                speaking_active = False
                 continue
 
             ambient = getattr(live, "_ambient", None)
@@ -688,7 +691,20 @@ async def play_audio(live):
                 continue
 
             batch = bytearray(chunk)
-            while len(batch) < 9600:
+            # Brief burst pre-buffer on speech onset absorbs Gemini / WASAPI jitter
+            if not speaking_active:
+                speaking_active = True
+                turn_done = bool(live._turn_done_event and live._turn_done_event.is_set())
+                if not turn_done:
+                    for _ in range(2):
+                        if len(batch) >= 9600:
+                            break
+                        try:
+                            nxt = await asyncio.wait_for(live.audio_in_queue.get(), timeout=0.025)
+                            batch.extend(nxt)
+                        except TimeoutError:
+                            break
+            while len(batch) < 19200:
                 try:
                     batch.extend(live.audio_in_queue.get_nowait())
                 except asyncio.QueueEmpty:

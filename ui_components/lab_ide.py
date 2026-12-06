@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import html
 import os
+import time
 from collections.abc import Callable
 from pathlib import Path
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QFont
+from PyQt6.QtGui import QFont, QTextCursor
 from PyQt6.QtWidgets import (
     QFileDialog,
     QFrame,
@@ -239,14 +241,26 @@ class JarvisLabIdeWidget(QWidget):
         )
         right_lay.addWidget(slash_hint)
 
+        self._chat_view = QTextBrowser()
+        self._chat_view.setOpenExternalLinks(True)
+        self._chat_view.setReadOnly(True)
+        self._chat_view.setPlaceholderText("Chat IDE attiva — le risposte di J.A.R.V.I.S. compaiono qui…")
+        self._chat_view.setStyleSheet(
+            "QTextBrowser { background: #020810; color: #d8f2ff; "
+            "border: 1px solid rgba(0, 212, 255, 65); border-radius: 2px; "
+            "padding: 6px; font-family: 'Segoe UI', sans-serif; font-size: 11px; }"
+        )
+        right_lay.addWidget(self._chat_view, stretch=1)
+
         self._prompt_input = QPlainTextEdit()
-        self._prompt_input.setPlaceholderText("Scrivi una richiesta o un comando / (es. /convert md)…")
+        self._prompt_input.setFixedHeight(74)
+        self._prompt_input.setPlaceholderText("Scrivi a J.A.R.V.I.S. o un comando / (es. /analizza, /convert md)…")
         self._prompt_input.setStyleSheet(
             "QPlainTextEdit { background: #030910; color: #e2f8ff; "
             "border: 1px solid rgba(0, 212, 255, 65); border-radius: 2px; "
             "padding: 6px; font-family: 'Segoe UI', sans-serif; font-size: 11px; }"
         )
-        right_lay.addWidget(self._prompt_input, stretch=1)
+        right_lay.addWidget(self._prompt_input)
 
         self._send_btn = QPushButton("▶ INVIA A JARVIS")
         self._send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -602,6 +616,50 @@ class JarvisLabIdeWidget(QWidget):
             + "\n\n".join(sections)
         )
 
+    def append_chat(self, role: str, text: str) -> None:
+        """Append a formatted chat bubble directly inside the IDE Assistant view."""
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        ts = time.strftime("%H:%M")
+        body = html.escape(clean).replace("\n", "<br>")
+        if role == "user":
+            block = (
+                "<div style='margin:3px 0;padding:6px 8px;background:#171108;"
+                "border-right:3px solid #f5b041;border-top:1px solid #3a2a12;"
+                "border-left:1px solid #3a2a12;border-bottom:1px solid #3a2a12;'>"
+                f"<span style='color:#f5b041;font-family:Consolas,monospace;font-size:10.5px;'><b>[Tu]</b></span> "
+                f"<span style='color:#fff3d6;font-size:11.5px;'>{body}</span> "
+                f"<span style='color:#9c7a44;font-family:Consolas,monospace;font-size:9.5px;'>· {ts}</span>"
+                "</div>"
+            )
+        elif role == "system":
+            block = (
+                "<div style='margin:3px 0;padding:5px 8px;background:#1a1008;"
+                "border-left:3px solid #ff8c2b;border-top:1px solid #ff8c2b;'>"
+                f"<span style='color:#ff8c2b;font-family:Consolas,monospace;font-size:10.5px;'><b>[Sistema]</b></span> "
+                f"<span style='color:#ffdce3;font-size:11px;'>{body}</span> "
+                f"<span style='color:#ff8c2b;font-family:Consolas,monospace;font-size:9.5px;'>· {ts}</span>"
+                "</div>"
+            )
+        else:
+            block = (
+                "<div style='margin:3px 0;padding:6px 8px;background:#061829;"
+                "border-left:3px solid #00d4ff;border-top:1px solid #164466;"
+                "border-right:1px solid #164466;border-bottom:1px solid #164466;'>"
+                f"<span style='color:#00d4ff;font-family:Consolas,monospace;font-size:10.5px;'><b>[JARVIS]</b></span> "
+                f"<span style='color:#d8f2ff;font-size:11.5px;'>{body}</span> "
+                f"<span style='color:#6a96b5;font-family:Consolas,monospace;font-size:9.5px;'>· {ts}</span>"
+                "</div>"
+            )
+        self._chat_view.append(block)
+        self._chat_view.moveCursor(QTextCursor.MoveOperation.End)
+        self._chat_view.ensureCursorVisible()
+
+    def clear_chat(self) -> None:
+        """Clear messages inside the IDE chat view."""
+        self._chat_view.clear()
+
     def send_to_jarvis(self, instruction: str) -> str | None:
         raw = str(instruction or "").strip()
         low = raw.casefold()
@@ -611,14 +669,18 @@ class JarvisLabIdeWidget(QWidget):
             parts = low.split()
             fmt = parts[1] if len(parts) > 1 else "md"
             out = self.convert_active_file(fmt)
+            if out is not None:
+                self.append_chat("assistant", f"File convertito: {out}")
             return str(out) if out is not None else None
         if low in {"/albero", "/tree"}:
             summary = self.build_tree_summary()
             self._status_lbl.setText(f"Albero pronto ({len(self._files)} file)")
+            self.append_chat("assistant", summary)
             return summary
         if low == "/mcp":
             info = self._inspect_mcp_summary()
             self._status_lbl.setText(info)
+            self.append_chat("assistant", info)
             return info
         if low in {"/agenti", "/agents"}:
             info = (
@@ -626,6 +688,7 @@ class JarvisLabIdeWidget(QWidget):
                 "Pipeline coding: supervisor_agent, research_agent, coder_agent, debugger_agent"
             )
             self._status_lbl.setText(info)
+            self.append_chat("assistant", info)
             return info
 
         # AI-assisted slash command expansion
@@ -642,11 +705,13 @@ class JarvisLabIdeWidget(QWidget):
             if rest.strip():
                 effective_instr = f"{effective_instr} Dettaglio utente: {rest.strip()}"
 
-        if not self._files:
+        is_slash_cmd = cmd_tok.casefold() in expanded_map
+        if not self._files and is_slash_cmd:
             self._status_lbl.setText("Importa prima almeno un file (drag & drop, + File o + Cartella).")
+            self.append_chat("system", "Importa prima almeno un file per eseguire questo comando sul codice.")
             return None
 
-        prompt = self.build_jarvis_prompt(effective_instr)
+        prompt = self.build_jarvis_prompt(effective_instr) if self._files else effective_instr
         if callable(self._on_send_text):
             self._on_send_text(prompt)
         return prompt
