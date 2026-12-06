@@ -1,8 +1,9 @@
-"""Antigravity-style 3-pane Laboratory IDE page for importing and analyzing multi-files with JARVIS."""
+"""Antigravity-style 3-pane Laboratory IDE: Folder Tree Explorer, Decoded/Highlighted Tabs & JARVIS Slash Assistant."""
 
 from __future__ import annotations
 
 import contextlib
+import os
 from collections.abc import Callable
 from pathlib import Path
 
@@ -13,57 +14,37 @@ from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QListWidget,
-    QListWidgetItem,
     QPlainTextEdit,
     QPushButton,
     QSplitter,
     QTabWidget,
+    QTextBrowser,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-_MAX_EDITOR_BYTES = 120 * 1024
+from core.file_decoder import convert_file, decode_file, format_size, highlight_code_html
+
 _MAX_PROMPT_CHARS = 16_000
-
-
-def _format_size(num_bytes: int) -> str:
-    if num_bytes < 1024:
-        return f"{num_bytes} B"
-    if num_bytes < 1024 * 1024:
-        return f"{num_bytes / 1024:.1f} KB"
-    return f"{num_bytes / (1024 * 1024):.1f} MB"
-
-
-def _read_preview_text(path: Path, max_bytes: int = _MAX_EDITOR_BYTES) -> tuple[str, bool]:
-    """Safely read text (or render hex metadata for binaries) without freezing the UI."""
-    try:
-        raw = path.read_bytes()
-    except OSError as exc:
-        return f"[Errore lettura file: {exc}]", False
-
-    total = len(raw)
-    snippet = raw[:max_bytes]
-    if b"\x00" in snippet:
-        hex_head = " ".join(f"{b:02x}" for b in snippet[:64])
-        return (
-            f"[File binario · {path.name} · {_format_size(total)}]\n\n"
-            f"Intestazione esadecimale (primi 64 byte):\n{hex_head}",
-            True,
-        )
-
-    try:
-        text = snippet.decode("utf-8")
-    except UnicodeDecodeError:
-        text = snippet.decode("latin-1", errors="replace")
-
-    if total > max_bytes:
-        text += f"\n\n... [Troncato per anteprima: mostrati {_format_size(max_bytes)} di {_format_size(total)}]"
-    return text, False
+_MAX_IMPORT_FILES = 200
+_IGNORED_DIRS = frozenset({
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".ruff_cache",
+    ".pytest_cache",
+    ".mypy_cache",
+    "dist",
+    "build",
+})
 
 
 class JarvisLabIdeWidget(QWidget):
-    """3-pane IDE page: Explorer (left) | Multi-Tab Viewer (center) | JARVIS Assistant (right)."""
+    """3-pane IDE page: Folder/File Explorer (left) | Decoded & Highlighted Editor (center) | JARVIS Assistant (right)."""
 
     def __init__(
         self,
@@ -74,6 +55,8 @@ class JarvisLabIdeWidget(QWidget):
         super().__init__(parent)
         self._on_send_text = on_send_text
         self._files: list[Path] = []
+        self._roots: list[Path] = []
+        self._decoded_by_path: dict[str, dict] = {}
         self._tab_by_path: dict[str, QWidget] = {}
 
         self.setObjectName("JarvisLabIdeWidget")
@@ -90,7 +73,14 @@ class JarvisLabIdeWidget(QWidget):
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
         splitter.setHandleWidth(2)
 
-        # ── Left Pane: Explorer ─────────────────────────────────────────────
+        btn_qss = (
+            "QPushButton { background: #000000; color: #00e5ff; "
+            "border: 1px solid rgba(0, 212, 255, 80); border-radius: 2px; "
+            "padding: 2px 7px; font-family: 'Consolas', monospace; font-size: 9.5px; font-weight: bold; } "
+            "QPushButton:hover { background: #072235; color: #ffffff; border-color: #00e5ff; }"
+        )
+
+        # ── Left Pane: Folder/Subfolder Explorer ────────────────────────────
         left_frame = QFrame()
         left_frame.setStyleSheet(
             "QFrame { background: #000000; border: 1px solid rgba(0, 212, 255, 58); border-radius: 2px; }"
@@ -100,7 +90,8 @@ class JarvisLabIdeWidget(QWidget):
         left_lay.setSpacing(6)
 
         exp_hdr = QHBoxLayout()
-        exp_title = QLabel("EXPLORER · FILE IMPORTATI")
+        exp_hdr.setSpacing(4)
+        exp_title = QLabel("EXPLORER")
         exp_title.setStyleSheet(
             "color: #79c4f2; font-family: 'Consolas', monospace; font-size: 9.5px; "
             "font-weight: bold; letter-spacing: 0.09em; border: 0; background: transparent;"
@@ -108,17 +99,17 @@ class JarvisLabIdeWidget(QWidget):
         exp_hdr.addWidget(exp_title)
         exp_hdr.addStretch(1)
 
-        btn_qss = (
-            "QPushButton { background: #000000; color: #00e5ff; "
-            "border: 1px solid rgba(0, 212, 255, 80); border-radius: 2px; "
-            "padding: 2px 8px; font-family: 'Consolas', monospace; font-size: 9.5px; font-weight: bold; } "
-            "QPushButton:hover { background: #072235; color: #ffffff; border-color: #00e5ff; }"
-        )
-        self._import_btn = QPushButton("+ Importa")
+        self._import_btn = QPushButton("+ File")
         self._import_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._import_btn.setStyleSheet(btn_qss)
         self._import_btn.clicked.connect(self._browse_files)
         exp_hdr.addWidget(self._import_btn)
+
+        self._folder_btn = QPushButton("+ Cartella")
+        self._folder_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._folder_btn.setStyleSheet(btn_qss)
+        self._folder_btn.clicked.connect(self._browse_folder)
+        exp_hdr.addWidget(self._folder_btn)
 
         self._clear_btn = QPushButton("Pulisci")
         self._clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -127,35 +118,62 @@ class JarvisLabIdeWidget(QWidget):
         exp_hdr.addWidget(self._clear_btn)
         left_lay.addLayout(exp_hdr)
 
-        self._drop_banner = QLabel("Trascina qui uno o più file\noppure clicca + Importa")
+        self._drop_banner = QLabel("Trascina qui file o intere cartelle\n(supporto binari, codice & documenti)")
         self._drop_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._drop_banner.setWordWrap(True)
         self._drop_banner.setStyleSheet(
             "color: #6ea8c2; background: #030910; "
             "border: 1px dashed rgba(0, 212, 255, 85); border-radius: 2px; "
-            "padding: 8px; font-family: 'Consolas', monospace; font-size: 9.5px;"
+            "padding: 7px; font-family: 'Consolas', monospace; font-size: 9px;"
         )
         left_lay.addWidget(self._drop_banner)
 
-        self._file_list = QListWidget()
-        self._file_list.setStyleSheet(
-            "QListWidget { background: #000000; color: #d8f6ff; border: 0; "
-            "font-family: 'Consolas', monospace; font-size: 10.5px; } "
-            "QListWidget::item { padding: 4px 6px; border-bottom: 1px solid rgba(0, 212, 255, 22); } "
-            "QListWidget::item:selected { background: #082338; color: #00e5ff; }"
+        self._file_tree = QTreeWidget()
+        self._file_tree.setHeaderHidden(True)
+        self._file_tree.setStyleSheet(
+            "QTreeWidget { background: #000000; color: #d8f6ff; border: 0; "
+            "font-family: 'Consolas', monospace; font-size: 10px; } "
+            "QTreeWidget::item { padding: 3px 4px; } "
+            "QTreeWidget::item:selected { background: #082338; color: #00e5ff; }"
         )
-        self._file_list.itemClicked.connect(self._on_file_item_clicked)
-        left_lay.addWidget(self._file_list, stretch=1)
+        self._file_tree.itemClicked.connect(self._on_tree_item_clicked)
+        left_lay.addWidget(self._file_tree, stretch=1)
         splitter.addWidget(left_frame)
 
-        # ── Center Pane: Multi-Tab Code/Text Viewer ─────────────────────────
+        # ── Center Pane: Toolbar + Multi-Tab Decoded/Highlighted Editor ─────
         center_frame = QFrame()
         center_frame.setStyleSheet(
             "QFrame { background: #000000; border: 1px solid rgba(0, 212, 255, 58); border-radius: 2px; }"
         )
         center_lay = QVBoxLayout(center_frame)
-        center_lay.setContentsMargins(4, 4, 4, 4)
+        center_lay.setContentsMargins(6, 4, 6, 4)
         center_lay.setSpacing(4)
+
+        conv_bar = QHBoxLayout()
+        conv_bar.setContentsMargins(2, 0, 2, 0)
+        conv_bar.setSpacing(5)
+        self._lang_badge = QLabel("PRONTO")
+        self._lang_badge.setStyleSheet(
+            "color: #00e5ff; font-family: 'Consolas', monospace; font-size: 9px; "
+            "font-weight: bold; border: 1px solid rgba(0, 212, 255, 65); "
+            "border-radius: 2px; padding: 2px 6px; background: #030910;"
+        )
+        conv_bar.addWidget(self._lang_badge)
+        conv_bar.addStretch(1)
+
+        conv_lbl = QLabel("CONVERTI:")
+        conv_lbl.setStyleSheet(
+            "color: #528aa8; font-family: 'Consolas', monospace; font-size: 8.5px; "
+            "letter-spacing: 0.08em; border: 0; background: transparent;"
+        )
+        conv_bar.addWidget(conv_lbl)
+        for fmt in ("md", "txt", "json", "html"):
+            cbtn = QPushButton(f"→ .{fmt}")
+            cbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+            cbtn.setStyleSheet(btn_qss)
+            cbtn.clicked.connect(lambda _c=False, f=fmt: self.convert_active_file(f))
+            conv_bar.addWidget(cbtn)
+        center_lay.addLayout(conv_bar)
 
         self._editor_tabs = QTabWidget()
         self._editor_tabs.setTabsClosable(True)
@@ -166,12 +184,13 @@ class JarvisLabIdeWidget(QWidget):
             "padding: 5px 10px; font-family: 'Consolas', monospace; font-size: 10px; margin-right: 2px; } "
             "QTabBar::tab:selected { background: #071e30; color: #00e5ff; border-color: #00e5ff; font-weight: bold; }"
         )
+        self._editor_tabs.currentChanged.connect(self._on_tab_changed)
         self._editor_tabs.tabCloseRequested.connect(self._close_editor_tab)
         center_lay.addWidget(self._editor_tabs, stretch=1)
         self._add_welcome_tab()
         splitter.addWidget(center_frame)
 
-        # ── Right Pane: JARVIS File Assistant ───────────────────────────────
+        # ── Right Pane: JARVIS File Assistant & Slash Commands ──────────────
         right_frame = QFrame()
         right_frame.setStyleSheet(
             "QFrame { background: #000000; border: 1px solid rgba(0, 212, 255, 58); border-radius: 2px; }"
@@ -180,53 +199,52 @@ class JarvisLabIdeWidget(QWidget):
         right_lay.setContentsMargins(10, 8, 10, 8)
         right_lay.setSpacing(6)
 
-        ai_hdr = QLabel("ASSISTENTE JARVIS · ANALISI FILE")
+        ai_hdr = QLabel("ASSISTENTE JARVIS · ANALISI & CONVERSIONE")
         ai_hdr.setStyleSheet(
             "color: #79c4f2; font-family: 'Consolas', monospace; font-size: 9.5px; "
-            "font-weight: bold; letter-spacing: 0.09em; border: 0; background: transparent;"
+            "font-weight: bold; letter-spacing: 0.08em; border: 0; background: transparent;"
         )
         right_lay.addWidget(ai_hdr)
 
         self._status_lbl = QLabel("0 file pronti per JARVIS · 0 B")
+        self._status_lbl.setWordWrap(True)
         self._status_lbl.setStyleSheet(
-            "color: #00e5ff; font-family: 'Consolas', monospace; font-size: 10px; "
+            "color: #00e5ff; font-family: 'Consolas', monospace; font-size: 9.5px; "
             "border: 0; background: transparent;"
         )
         right_lay.addWidget(self._status_lbl)
 
-        quick_hdr = QLabel("AZIONI RAPIDE")
-        quick_hdr.setStyleSheet(
-            "color: #528aa8; font-family: 'Consolas', monospace; font-size: 8.5px; "
-            "letter-spacing: 0.08em; border: 0; background: transparent;"
-        )
-        right_lay.addWidget(quick_hdr)
-
         self._analyze_btn = QPushButton("⚡ Analizza file")
         self._summarize_btn = QPushButton("☰ Riassumi")
         self._bugs_btn = QPushButton("⌖ Spiega / Trova bug")
-        for btn, instruction in (
-            (self._analyze_btn, "Analizza nel dettaglio i file importati: struttura, funzionamento, punti chiave ed eventuali criticità."),
-            (self._summarize_btn, "Riassumi in modo chiaro e schematico il contenuto dei file importati."),
-            (self._bugs_btn, "Spiega il codice o il documento importato e segnala eventuali bug, errori o miglioramenti."),
+        for btn, cmd in (
+            (self._analyze_btn, "/analizza"),
+            (self._summarize_btn, "/riassumi"),
+            (self._bugs_btn, "/bug"),
         ):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setStyleSheet(btn_qss)
-            btn.clicked.connect(lambda _checked=False, instr=instruction: self.send_to_jarvis(instr))
+            btn.clicked.connect(lambda _c=False, c=cmd: self.send_to_jarvis(c))
             right_lay.addWidget(btn)
 
-        prompt_hdr = QLabel("ISTRUZIONE PERSONALIZZATA")
-        prompt_hdr.setStyleSheet(
-            "color: #528aa8; font-family: 'Consolas', monospace; font-size: 8.5px; "
-            "letter-spacing: 0.08em; border: 0; background: transparent; margin-top: 4px;"
+        slash_hint = QLabel(
+            "Comandi /:\n"
+            "/plan · /analizza · /riassumi · /bug\n"
+            "/convert md|txt|json|html\n"
+            "/albero · /mcp · /agenti"
         )
-        right_lay.addWidget(prompt_hdr)
+        slash_hint.setStyleSheet(
+            "color: #528aa8; font-family: 'Consolas', monospace; font-size: 8.5px; "
+            "border: 0; background: transparent; margin-top: 2px;"
+        )
+        right_lay.addWidget(slash_hint)
 
         self._prompt_input = QPlainTextEdit()
-        self._prompt_input.setPlaceholderText("Chiedi a JARVIS cosa fare con i file importati…")
+        self._prompt_input.setPlaceholderText("Scrivi una richiesta o un comando / (es. /convert md)…")
         self._prompt_input.setStyleSheet(
             "QPlainTextEdit { background: #030910; color: #e2f8ff; "
             "border: 1px solid rgba(0, 212, 255, 65); border-radius: 2px; "
-            "padding: 6px; font-family: 'Segoe UI', sans-serif; font-size: 11.5px; }"
+            "padding: 6px; font-family: 'Segoe UI', sans-serif; font-size: 11px; }"
         )
         right_lay.addWidget(self._prompt_input, stretch=1)
 
@@ -242,7 +260,7 @@ class JarvisLabIdeWidget(QWidget):
         right_lay.addWidget(self._send_btn)
 
         splitter.addWidget(right_frame)
-        splitter.setSizes([230, 560, 290])
+        splitter.setSizes([240, 550, 290])
         root.addWidget(splitter, stretch=1)
 
     def _add_welcome_tab(self) -> None:
@@ -255,10 +273,12 @@ class JarvisLabIdeWidget(QWidget):
         self._welcome_widget.setPlainText(
             "LABORATORIO IDE // J.A.R.V.I.S.\n"
             "================================\n\n"
-            "• Trascina qui (o in qualsiasi punto dell'HUD) uno o più file.\n"
-            "• Ogni file viene aperto in una scheda separata nell'editor.\n"
-            "• Usa i pulsanti a destra ('Analizza file', 'Riassumi', 'Spiega / Trova bug')\n"
-            "  oppure scrivi una richiesta personalizzata e clicca INVIA A JARVIS.\n"
+            "• Trascina file singoli, multipli o intere cartelle con sottocartelle.\n"
+            "• I file binari (PDF, DOCX, XLSX, PPTX, ZIP, SQLite, Immagini, EXE/BIN)\n"
+            "  vengono decodificati automaticamente.\n"
+            "• I sorgenti hanno evidenziazione della sintassi automatica.\n"
+            "• Converti qualsiasi file in .md, .txt, .json o .html dalla barra sopra\n"
+            "  oppure usa comandi / come /convert md, /albero, /plan, /mcp, /agenti.\n"
         )
         self._editor_tabs.addTab(self._welcome_widget, "Benvenuto")
 
@@ -274,24 +294,47 @@ class JarvisLabIdeWidget(QWidget):
         if mime is None or not mime.hasUrls():
             event.ignore()
             return
-        paths = [Path(u.toLocalFile()) for u in mime.urls() if u.isLocalFile() and u.toLocalFile()]
+        paths = [
+            Path(u.toLocalFile())
+            for u in mime.urls()
+            if u.isLocalFile() and u.toLocalFile() and Path(u.toLocalFile()).exists()
+        ]
         if paths:
             self.import_files(paths)
             event.acceptProposedAction()
             return
         event.ignore()
 
-    def import_files(self, paths: list[str | Path]) -> list[Path]:
-        """Import one or more files into Explorer and open editor tabs for each."""
-        added: list[Path] = []
-        first_widget: QWidget | None = None
-        existing_keys = {str(p.resolve()) for p in self._files}
-
-        for raw in paths:
+    def _collect_paths(self, entries: list[str | Path]) -> list[Path]:
+        collected: list[Path] = []
+        for raw in entries:
             try:
                 p = Path(raw).expanduser().resolve()
             except OSError:
                 continue
+            if p.is_file():
+                collected.append(p)
+            elif p.is_dir():
+                if p not in self._roots:
+                    self._roots.append(p)
+                for root_dir, dirnames, filenames in os.walk(p):
+                    dirnames[:] = sorted(
+                        d for d in dirnames if d.casefold() not in _IGNORED_DIRS
+                    )
+                    for fname in sorted(filenames):
+                        collected.append((Path(root_dir) / fname).resolve())
+                        if len(collected) >= _MAX_IMPORT_FILES:
+                            return collected
+        return collected
+
+    def import_files(self, paths: list[str | Path]) -> list[Path]:
+        """Import files and/or folders recursively into the IDE tree and open editor tabs."""
+        expanded = self._collect_paths(paths)
+        added: list[Path] = []
+        first_widget: QWidget | None = None
+        existing_keys = {str(p.resolve()) for p in self._files}
+
+        for p in expanded:
             if not p.is_file():
                 continue
             key = str(p)
@@ -304,13 +347,6 @@ class JarvisLabIdeWidget(QWidget):
             existing_keys.add(key)
             self._files.append(p)
             added.append(p)
-
-            size_txt = _format_size(p.stat().st_size)
-            item = QListWidgetItem(f"📄 {p.name} ({size_txt})")
-            item.setData(Qt.ItemDataRole.UserRole, key)
-            item.setToolTip(key)
-            self._file_list.addItem(item)
-
             w = self._create_file_tab(p)
             if first_widget is None:
                 first_widget = w
@@ -322,10 +358,52 @@ class JarvisLabIdeWidget(QWidget):
                 self._welcome_widget.deleteLater()
                 self._welcome_widget = None
 
+        self._rebuild_tree()
         if first_widget is not None:
             self._editor_tabs.setCurrentWidget(first_widget)
         self._refresh_status()
+        self._update_active_badge()
         return added
+
+    def _rebuild_tree(self) -> None:
+        self._file_tree.clear()
+        folder_nodes: dict[Path, QTreeWidgetItem] = {}
+
+        def ensure_dir_node(dir_path: Path, root_anchor: Path | None) -> QTreeWidgetItem | None:
+            if root_anchor is None:
+                return None
+            if dir_path in folder_nodes:
+                return folder_nodes[dir_path]
+            if dir_path == root_anchor:
+                item = QTreeWidgetItem([f"📁 {dir_path.name}"])
+                item.setToolTip(0, str(dir_path))
+                self._file_tree.addTopLevelItem(item)
+                item.setExpanded(True)
+                folder_nodes[dir_path] = item
+                return item
+            parent_node = ensure_dir_node(dir_path.parent, root_anchor)
+            item = QTreeWidgetItem([f"📁 {dir_path.name}"])
+            item.setToolTip(0, str(dir_path))
+            if parent_node is not None:
+                parent_node.addChild(item)
+                parent_node.setExpanded(True)
+            else:
+                self._file_tree.addTopLevelItem(item)
+            folder_nodes[dir_path] = item
+            return item
+
+        for p in self._files:
+            anchor = next((r for r in self._roots if p.is_relative_to(r)), None)
+            size_txt = format_size(self._decoded_by_path.get(str(p), {}).get("size_bytes", 0))
+            node = QTreeWidgetItem([f"📄 {p.name} ({size_txt})"])
+            node.setData(0, Qt.ItemDataRole.UserRole, str(p))
+            node.setToolTip(0, str(p))
+            if anchor is not None:
+                parent_dir = ensure_dir_node(p.parent, anchor)
+                if parent_dir is not None:
+                    parent_dir.addChild(node)
+                    continue
+            self._file_tree.addTopLevelItem(node)
 
     def _create_file_tab(self, path: Path) -> QWidget:
         key = str(path.resolve())
@@ -333,24 +411,37 @@ class JarvisLabIdeWidget(QWidget):
         if existing is not None:
             return existing
 
-        view = QPlainTextEdit()
-        view.setReadOnly(True)
-        view.setProperty("jarvis_file_path", key)
-        view.setFont(QFont("Consolas", 10))
-        view.setStyleSheet(
-            "QPlainTextEdit { background: #000000; color: #d8f6ff; border: 0; padding: 8px; } "
-            "QScrollBar:vertical { background: transparent; width: 5px; } "
-            "QScrollBar::handle:vertical { background: #1d4e78; border-radius: 2px; }"
-        )
-        preview, _is_bin = _read_preview_text(path)
-        view.setPlainText(preview)
+        decoded = decode_file(path)
+        self._decoded_by_path[key] = decoded
 
+        if not decoded["is_binary"] and decoded["language"] != "Text":
+            view: QWidget = QTextBrowser()
+            view.setOpenExternalLinks(False)
+            view.setStyleSheet(
+                "QTextBrowser { background: #000000; color: #d8f6ff; border: 0; } "
+                "QScrollBar:vertical { background: transparent; width: 5px; } "
+                "QScrollBar::handle:vertical { background: #1d4e78; border-radius: 2px; }"
+            )
+            view.setHtml(highlight_code_html(decoded["text"], decoded["language"]))
+        else:
+            plain = QPlainTextEdit()
+            plain.setReadOnly(True)
+            plain.setFont(QFont("Consolas", 10))
+            plain.setStyleSheet(
+                "QPlainTextEdit { background: #000000; color: #d8f6ff; border: 0; padding: 8px; } "
+                "QScrollBar:vertical { background: transparent; width: 5px; } "
+                "QScrollBar::handle:vertical { background: #1d4e78; border-radius: 2px; }"
+            )
+            plain.setPlainText(decoded["text"])
+            view = plain
+
+        view.setProperty("jarvis_file_path", key)
         self._tab_by_path[key] = view
         self._editor_tabs.addTab(view, path.name)
         return view
 
-    def _on_file_item_clicked(self, item: QListWidgetItem) -> None:
-        key = str(item.data(Qt.ItemDataRole.UserRole) or "")
+    def _on_tree_item_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
+        key = str(item.data(0, Qt.ItemDataRole.UserRole) or "")
         if not key:
             return
         w = self._tab_by_path.get(key)
@@ -360,6 +451,24 @@ class JarvisLabIdeWidget(QWidget):
                 w = self._create_file_tab(p)
         if w is not None:
             self._editor_tabs.setCurrentWidget(w)
+
+    def _on_tab_changed(self, _index: int) -> None:
+        self._update_active_badge()
+
+    def _update_active_badge(self) -> None:
+        key = self._active_file_key()
+        info = self._decoded_by_path.get(key or "")
+        if info is None:
+            self._lang_badge.setText("PRONTO")
+            return
+        self._lang_badge.setText(f"{info['kind']} · {info['language']}")
+
+    def _active_file_key(self) -> str | None:
+        current = self._editor_tabs.currentWidget()
+        if current is None:
+            return None
+        val = str(current.property("jarvis_file_path") or "")
+        return val or None
 
     def _close_editor_tab(self, index: int) -> None:
         w = self._editor_tabs.widget(index)
@@ -372,6 +481,7 @@ class JarvisLabIdeWidget(QWidget):
         w.deleteLater()
         if self._editor_tabs.count() == 0:
             self._add_welcome_tab()
+        self._update_active_badge()
 
     def _browse_files(self) -> None:
         chosen, _ = QFileDialog.getOpenFileNames(
@@ -383,21 +493,32 @@ class JarvisLabIdeWidget(QWidget):
         if chosen:
             self.import_files(chosen)
 
+    def _browse_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Importa cartella nel Laboratorio IDE",
+            str(Path.home()),
+        )
+        if folder:
+            self.import_files([folder])
+
     def _refresh_status(self) -> None:
         total_bytes = 0
         for p in self._files:
             with contextlib.suppress(OSError):
                 total_bytes += p.stat().st_size
         n = len(self._files)
-        self._status_lbl.setText(f"{n} file pront{'o' if n == 1 else 'i'} per JARVIS · {_format_size(total_bytes)}")
+        self._status_lbl.setText(f"{n} file pront{'o' if n == 1 else 'i'} per JARVIS · {format_size(total_bytes)}")
 
     def imported_paths(self) -> list[Path]:
         return list(self._files)
 
     def clear_files(self) -> None:
         self._files.clear()
+        self._roots.clear()
+        self._decoded_by_path.clear()
         self._tab_by_path.clear()
-        self._file_list.clear()
+        self._file_tree.clear()
         while self._editor_tabs.count() > 0:
             w = self._editor_tabs.widget(0)
             self._editor_tabs.removeTab(0)
@@ -406,14 +527,52 @@ class JarvisLabIdeWidget(QWidget):
         self._welcome_widget = None
         self._add_welcome_tab()
         self._refresh_status()
+        self._update_active_badge()
+
+    def convert_active_file(self, target_format: str = "md", output_dir: Path | None = None) -> Path | None:
+        """Convert the currently active (or first imported) file into `.md`, `.txt`, `.json`, or `.html`."""
+        key = self._active_file_key() or (str(self._files[0]) if self._files else None)
+        if not key:
+            self._status_lbl.setText("Importa prima almeno un file da convertire.")
+            return None
+        out_path = convert_file(Path(key), target_format, output_dir=output_dir)
+        self.import_files([out_path])
+        self._status_lbl.setText(f"Convertito in .{target_format.lstrip('.')}: {out_path.name}")
+        return out_path
+
+    def build_tree_summary(self) -> str:
+        """Return an indented ASCII/Markdown tree of all imported files and folders."""
+        if not self._files:
+            return "Nessun file o cartella importata nel Laboratorio IDE."
+        lines = [f"Albero Laboratorio IDE ({len(self._files)} file):"]
+        for p in self._files:
+            anchor = next((r for r in self._roots if p.is_relative_to(r)), None)
+            rel = f"{anchor.name}/{p.relative_to(anchor).as_posix()}" if anchor is not None else p.name
+            info = self._decoded_by_path.get(str(p), {})
+            lines.append(f"- `{rel}` [{info.get('kind', 'File')} · {format_size(info.get('size_bytes', 0))}]")
+        return "\n".join(lines)
+
+    def _inspect_mcp_summary(self) -> str:
+        plugins_dir = Path(__file__).resolve().parent.parent / "plugins"
+        mcp_files = sorted(p.name for p in plugins_dir.glob("*mcp*.py")) if plugins_dir.exists() else []
+        gev_ready = False
+        try:
+            from plugins import gev_plugin
+
+            gev_ready = gev_plugin.is_starting_or_ready()
+        except Exception:
+            pass
+        return (
+            f"MCP attivi: transport core/mcp_transport.py · client: {', '.join(mcp_files) or 'nessuno'} · "
+            f"GEV server attivo: {'sì' if gev_ready else 'standby'}"
+        )
 
     def build_jarvis_prompt(self, instruction: str) -> str:
         clean_instr = str(instruction or "").strip() or "Analizza i file importati e descrivili in italiano."
         if not self._files:
             return clean_instr
 
-        current = self._editor_tabs.currentWidget()
-        active_key = str(current.property("jarvis_file_path") or "") if current is not None else ""
+        active_key = self._active_file_key() or ""
         ordered = sorted(
             self._files,
             key=lambda p: (0 if str(p.resolve()) == active_key else 1),
@@ -422,37 +581,78 @@ class JarvisLabIdeWidget(QWidget):
         sections: list[str] = []
         budget = _MAX_PROMPT_CHARS
         for p in ordered:
-            preview, _ = _read_preview_text(p, max_bytes=12_000)
-            header = f"=== FILE: {p.name} ({p}) ===\n"
+            decoded = self._decoded_by_path.get(str(p.resolve())) or decode_file(p)
+            body_full = str(decoded.get("text") or "")
+            header = (
+                f"=== FILE: {p.name} ({p}) [{decoded.get('kind')} · {decoded.get('language')}] ===\n"
+            )
             if budget <= len(header) + 64:
-                sections.append(f"=== FILE: {p.name} ({p}) ===\n[Contenuto omesso per limite lunghezza prompt]")
+                sections.append(header + "[Contenuto omesso per limite lunghezza prompt]")
                 continue
-            take = min(len(preview), budget - len(header))
-            body = preview[:take]
-            if take < len(preview):
+            take = min(len(body_full), budget - len(header))
+            body = body_full[:take]
+            if take < len(body_full):
                 body += "\n...[troncato]"
             sections.append(header + body)
             budget -= len(header) + len(body) + 2
 
         return (
             f"{clean_instr}\n\n"
-            f"Contesto dal Laboratorio IDE ({len(self._files)} file importati):\n\n"
+            f"Contesto decodificato dal Laboratorio IDE ({len(self._files)} file):\n\n"
             + "\n\n".join(sections)
         )
 
     def send_to_jarvis(self, instruction: str) -> str | None:
+        raw = str(instruction or "").strip()
+        low = raw.casefold()
+
+        # Local instant slash commands (conversion, tree, MCP/sub-agent inspection)
+        if low.startswith("/convert"):
+            parts = low.split()
+            fmt = parts[1] if len(parts) > 1 else "md"
+            out = self.convert_active_file(fmt)
+            return str(out) if out is not None else None
+        if low in {"/albero", "/tree"}:
+            summary = self.build_tree_summary()
+            self._status_lbl.setText(f"Albero pronto ({len(self._files)} file)")
+            return summary
+        if low == "/mcp":
+            info = self._inspect_mcp_summary()
+            self._status_lbl.setText(info)
+            return info
+        if low in {"/agenti", "/agents"}:
+            info = (
+                "Sub-agenti JARVIS: Writer, Browser, Vision, GEV, Watchdog, Symbiosis · "
+                "Pipeline coding: supervisor_agent, research_agent, coder_agent, debugger_agent"
+            )
+            self._status_lbl.setText(info)
+            return info
+
+        # AI-assisted slash command expansion
+        expanded_map = {
+            "/plan": "Crea un piano tecnico dettagliato passo-passo basato sui file importati.",
+            "/analizza": "Analizza nel dettaglio i file importati: struttura, funzionamento, punti chiave ed eventuali criticità.",
+            "/riassumi": "Riassumi in modo chiaro e schematico il contenuto dei file importati.",
+            "/bug": "Spiega il codice o documento importato e segnala eventuali bug, errori o miglioramenti.",
+        }
+        cmd_tok, _, rest = raw.partition(" ")
+        effective_instr = raw
+        if cmd_tok.casefold() in expanded_map:
+            effective_instr = expanded_map[cmd_tok.casefold()]
+            if rest.strip():
+                effective_instr = f"{effective_instr} Dettaglio utente: {rest.strip()}"
+
         if not self._files:
-            self._status_lbl.setText("Importa prima almeno un file (drag & drop o + Importa).")
+            self._status_lbl.setText("Importa prima almeno un file (drag & drop, + File o + Cartella).")
             return None
-        prompt = self.build_jarvis_prompt(instruction)
+
+        prompt = self.build_jarvis_prompt(effective_instr)
         if callable(self._on_send_text):
             self._on_send_text(prompt)
         return prompt
 
     def _send_custom_prompt(self) -> None:
-        text = self._prompt_input.toPlainText().strip()
-        if not text:
-            text = "Analizza i file importati e rispondi alle mie domande."
+        text = self._prompt_input.toPlainText().strip() or "/analizza"
         sent = self.send_to_jarvis(text)
         if sent is not None:
             self._prompt_input.clear()

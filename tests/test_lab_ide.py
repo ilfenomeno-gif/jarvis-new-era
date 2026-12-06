@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import zipfile
+
 from PyQt6.QtWidgets import QApplication
 
 from ui_components.hud_widgets import WifiRadarWidget
@@ -7,39 +9,54 @@ from ui_components.lab_ide import JarvisLabIdeWidget
 from ui_components.native_hud import NativeJarvisHud
 
 
-def test_lab_ide_imports_multiple_files_handles_binary_and_sends_prompt(monkeypatch, tmp_path):
+def test_lab_ide_folder_tree_binary_decode_convert_and_slash_commands(monkeypatch, tmp_path):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setattr("core.file_decoder._DEFAULT_EXPORTS_DIR", tmp_path / "exports")
     app = QApplication.instance() or QApplication([])
     assert app is not None
 
-    f1 = tmp_path / "alpha.py"
+    proj = tmp_path / "my_project"
+    sub = proj / "sub"
+    sub.mkdir(parents=True)
+    f1 = proj / "alpha.py"
     f1.write_text("def greet():\n    return 'ciao'\n", encoding="utf-8")
-    f2 = tmp_path / "notes.md"
-    f2.write_text("# Appunti\nTest multipagina\n", encoding="utf-8")
-    f_bin = tmp_path / "sample.bin"
-    f_bin.write_bytes(b"\x00\x01\x02\x03BIN")
+    f2 = sub / "notes.md"
+    f2.write_text("# Appunti\nTest sottocartella\n", encoding="utf-8")
+    f_zip = tmp_path / "archive.zip"
+    with zipfile.ZipFile(f_zip, "w") as zf:
+        zf.writestr("inner/config.json", '{"ok": true}')
 
     sent: list[str] = []
     ide = JarvisLabIdeWidget(on_send_text=sent.append)
     try:
-        added = ide.import_files([f1, f2, f_bin, f1])  # duplicate f1 ignored
+        # Import entire folder recursively + standalone zip binary
+        added = ide.import_files([proj, f_zip, f1])
         assert len(added) == 3
         assert len(ide.imported_paths()) == 3
-        assert ide._file_list.count() == 3
+        assert ide._file_tree.topLevelItemCount() == 2  # 'my_project' folder + 'archive.zip'
         assert ide._editor_tabs.count() == 3
-        assert "alpha.py" in ide._editor_tabs.tabText(0)
-        assert "3 file pronti" in ide._status_lbl.text()
 
-        # Verify binary tab displays hex preview rather than crashing
-        bin_widget = ide._tab_by_path[str(f_bin.resolve())]
-        assert "File binario" in bin_widget.toPlainText()
+        # Binary zip tab shows decoded archive listing (not raw ZIP bytes)
+        zip_tab = ide._tab_by_path[str(f_zip.resolve())]
+        assert "inner/config.json" in zip_tab.toPlainText()
 
-        prompt = ide.send_to_jarvis("Analizza questi file.")
-        assert prompt is not None
-        assert len(sent) == 1
+        # Slash command /albero, /mcp, /agenti
+        tree_txt = ide.send_to_jarvis("/albero")
+        assert tree_txt and "my_project/sub/notes.md" in tree_txt
+        assert "MCP attivi" in (ide.send_to_jarvis("/mcp") or "")
+        assert "Sub-agenti" in (ide.send_to_jarvis("/agenti") or "")
+
+        # Slash command /convert md creates & opens a new Markdown tab
+        conv_res = ide.send_to_jarvis("/convert md")
+        assert conv_res and conv_res.endswith("_converted.md")
+        assert ide._editor_tabs.count() == 4
+
+        # Slash command /plan expands cleanly and forwards decoded files to JARVIS
+        prompt = ide.send_to_jarvis("/plan focus sicurezza")
+        assert prompt is not None and len(sent) == 1
+        assert "piano tecnico" in sent[0]
         assert "alpha.py" in sent[0]
-        assert "notes.md" in sent[0]
-        assert "def greet" in sent[0]
+        assert "inner/config.json" in sent[0]
 
         ide.clear_files()
         assert ide.imported_paths() == []
@@ -58,17 +75,14 @@ def test_hud_three_page_navigation_and_whiteboard_multipages(monkeypatch):
     try:
         assert hud._active_page == "cockpit"
 
-        # Opening whiteboard guarantees a non-empty initial map
         hud.set_active_page("whiteboard")
         assert hud._active_page == "whiteboard"
         assert hud.whiteboard_page._page_tabs.count() == 1
         assert bool(hud.whiteboard_page._current_svg)
 
-        # Creating another quick map adds a second tab/page cleanly
         assert hud.whiteboard_page.generate_quick_map("timeline") is True
         assert hud.whiteboard_page._page_tabs.count() == 2
 
-        # Importing files in Lab IDE and sending prompt forwards to on_send_text
         hud.set_active_page("lab")
         assert hud._active_page == "lab"
         assert hud.handle_command("reveal", on=True) is True
@@ -96,23 +110,16 @@ def test_radar_hover_tooltip_shows_network_name_and_host_ip(monkeypatch):
             }
         )
         targets = radar._canvas._compute_targets()
-        assert len(targets) == 3  # router + 2 hosts
+        assert len(targets) == 3
 
-        # Hover center router dot
         rx, ry, _, _ = targets[0]
         idx0, tip0 = radar._canvas.tooltip_for_point(rx, ry)
-        assert idx0 == 0
-        assert "FibraCasa_5G" in tip0
-        assert "88%" in tip0
+        assert idx0 == 0 and "FibraCasa_5G" in tip0 and "88%" in tip0
 
-        # Hover LAN host dot
         hx, hy, _, ip = targets[1]
         idx1, tip1 = radar._canvas.tooltip_for_point(hx, hy)
-        assert idx1 == 1
-        assert "FibraCasa_5G" in tip1
-        assert ip in tip1
+        assert idx1 == 1 and "FibraCasa_5G" in tip1 and ip in tip1
 
-        # Far corner returns no target
         idx_none, tip_none = radar._canvas.tooltip_for_point(2.0, 2.0)
         assert idx_none == -1 and tip_none == ""
     finally:

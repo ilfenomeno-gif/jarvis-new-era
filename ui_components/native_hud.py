@@ -1388,7 +1388,7 @@ class NativeJarvisHud(QWidget):
             paths = [
                 Path(u.toLocalFile())
                 for u in mime.urls()
-                if u.isLocalFile() and u.toLocalFile()
+                if u.isLocalFile() and u.toLocalFile() and Path(u.toLocalFile()).exists()
             ]
             if paths and hasattr(self, "lab_ide"):
                 self.lab_ide.import_files(paths)
