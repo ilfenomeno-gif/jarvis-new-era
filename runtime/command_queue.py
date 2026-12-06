@@ -108,6 +108,18 @@ def _make_watchdog(
                 timer_holder[0] = next_timer
                 next_timer.start()
                 return
+            if name == "default" and getattr(live, "_is_speaking", False):
+                state.set_tool("default", _SPEECH_WAIT_SECONDS, _SPEECH_WAIT_SECONDS)
+                watch_generation[0] += 1
+                next_timer = threading.Timer(
+                    _SPEECH_WAIT_SECONDS,
+                    watchdog,
+                    args=(watch_generation[0], _SPEECH_WAIT_SECONDS),
+                )
+                next_timer.daemon = True
+                timer_holder[0] = next_timer
+                next_timer.start()
+                return
             abort.set()
             state.cancel_signal.cancel("watchdog timeout")
             stacks = _capture_worker_stacks()

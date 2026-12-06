@@ -504,6 +504,8 @@ class NativeJarvisHud(QWidget):
         self._scenario_name = ""
         self._pending_audio_level = 0.0
         self._last_flushed_audio_level = -1.0
+        self._chat_channel = "cockpit"
+        self._last_chat_sig: dict[str, tuple[str, str]] = {}
         enable_html = use_hybrid_html_center() if use_html_center is None else bool(use_html_center)
         self.html_center: HybridHtmlCenterView | None = None
 
@@ -1024,11 +1026,19 @@ class NativeJarvisHud(QWidget):
         self._apply_chat_size_mode()
         return self._chat_size_mode
 
-    def clear_chat(self) -> None:
-        """Clear visible messages inside the chat capsule."""
+    def clear_chat(self, channel: str | None = None) -> None:
+        """Clear visible messages inside the selected (or active) HUD chat channel."""
+        target = str(channel or getattr(self, "_chat_channel", "cockpit") or "cockpit").strip().lower()
+        self._last_chat_sig.pop(target, None)
+        if target == "lab":
+            if hasattr(self, "lab_ide"):
+                self.lab_ide.clear_chat()
+            return
+        if target == "whiteboard":
+            if hasattr(self, "whiteboard_page"):
+                self.whiteboard_page.set_status_message("Lavagna pronta.")
+            return
         self._chat_view.clear()
-        if hasattr(self, "lab_ide"):
-            self.lab_ide.clear_chat()
 
     def _build_right_panel(self) -> QFrame:
         frame = QFrame()
@@ -1324,7 +1334,8 @@ class NativeJarvisHud(QWidget):
         if not text:
             return
         self._chat_input.clear()
-        self.append_chat("user", text)
+        self._chat_channel = "cockpit"
+        self.append_chat("user", text, channel="cockpit")
         if callable(self._on_send_text):
             self._on_send_text(text)
 
@@ -1347,6 +1358,7 @@ class NativeJarvisHud(QWidget):
         if key not in mapping:
             key = "cockpit"
         self._active_page = key
+        self._chat_channel = key
         if key == "whiteboard":
             self.whiteboard_page.ensure_default_page()
         self._page_stack.setCurrentWidget(mapping[key])
@@ -1372,23 +1384,26 @@ class NativeJarvisHud(QWidget):
         return key
 
     def _handle_whiteboard_request(self, map_type: str, topic: str) -> None:
+        self._chat_channel = "whiteboard"
         prompt = (
             f"Crea e mostra subito sulla lavagna studio una '{map_type}' dettagliata "
             f"sull'argomento '{topic}' usando lo strumento study_whiteboard."
         )
-        self.append_chat("user", f"[Lavagna Studio: {map_type} · {topic}]")
+        self.append_chat("system", f"Generazione {map_type} · {topic} in corso…", channel="whiteboard")
         if callable(self._on_send_text):
             self._on_send_text(prompt)
 
     def _handle_lab_send(self, prompt: str) -> None:
+        self._chat_channel = "lab"
         files = self.lab_ide.imported_paths() if hasattr(self, "lab_ide") else []
-        if files:
+        raw_head = str(prompt or "").strip().splitlines()[0][:200] if str(prompt or "").strip() else ""
+        if files and "Contesto decodificato dal Laboratorio IDE" in str(prompt or ""):
             preview = ", ".join(p.name for p in files[:3])
             if len(files) > 3:
                 preview += f" +{len(files) - 3}"
-            self.append_chat("user", f"[Laboratorio IDE: {preview}]")
+            self.append_chat("user", f"{raw_head}\n[{preview}]", channel="lab")
         else:
-            self.append_chat("user", str(prompt or "").strip()[:220])
+            self.append_chat("user", str(prompt or "").strip()[:240], channel="lab")
         if callable(self._on_send_text):
             self._on_send_text(prompt)
 
@@ -1649,10 +1664,28 @@ class NativeJarvisHud(QWidget):
 
     # ── Runtime / Bridge API ─────────────────────────────────────────────────
 
-    def append_chat(self, role: str, text: str) -> None:
+    def append_chat(self, role: str, text: str, *, channel: str | None = None) -> None:
         clean = str(text or "").strip()
         if not clean:
             return
+        target = str(channel or getattr(self, "_chat_channel", "cockpit") or "cockpit").strip().lower()
+        sig = (role, clean)
+        if self._last_chat_sig.get(target) == sig:
+            return
+        self._last_chat_sig[target] = sig
+
+        if target == "lab":
+            if hasattr(self, "lab_ide"):
+                self.lab_ide.append_chat(role, clean)
+                if role == "system":
+                    self.lab_ide.append_console_log(clean)
+            return
+
+        if target == "whiteboard":
+            if hasattr(self, "whiteboard_page"):
+                self.whiteboard_page.set_status_message(clean)
+            return
+
         ts = time.strftime("%H:%M")
         body = _format_chat_html_text(clean)
         if role == "user":
@@ -1706,8 +1739,6 @@ class NativeJarvisHud(QWidget):
         self._chat_view.append(block)
         self._chat_view.moveCursor(QTextCursor.MoveOperation.End)
         self._chat_view.ensureCursorVisible()
-        if hasattr(self, "lab_ide"):
-            self.lab_ide.append_chat(role, clean)
 
     def set_task_progress(self, progress: int | float, status: str) -> None:
         pct = max(0, min(100, int(round(progress))))
@@ -1740,9 +1771,14 @@ class NativeJarvisHud(QWidget):
             self._apply_audio_level(val)
 
     def append_system_log(self, text: str) -> None:
-        """Append an event entry into the bottom-left live system log panel."""
+        """Append an event entry into the live log panel and IDE console when active."""
         if hasattr(self, "live_log"):
             self.live_log.append_entry(text)
+        if hasattr(self, "lab_ide") and (
+            getattr(self, "_chat_channel", "cockpit") == "lab"
+            or str(text or "").lstrip().startswith(("ERR:", "SYS:"))
+        ):
+            self.lab_ide.append_console_log(text)
 
     def set_dictation_active(self, active: bool) -> None:
         """Update the chat capsule dictation button visual state."""
@@ -1990,6 +2026,8 @@ class NativeJarvisHud(QWidget):
             self.wifi_radar.stop_timers()
         if hasattr(self, "weather_widget"):
             self.weather_widget.stop_timers()
+        if hasattr(self, "lab_ide"):
+            self.lab_ide.stop_timers()
         self.orbital.stop_timer()
         if self.html_center is not None:
             self.html_center.shutdown()

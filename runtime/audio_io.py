@@ -355,6 +355,9 @@ async def _enqueue_model_audio(live, audio_data: bytes, output_started: bool, re
     slice_bytes = 2400
     for idx in range(0, len(audio_data), slice_bytes):
         live.audio_in_queue.put_nowait(audio_data[idx : idx + slice_bytes])
+    touch = getattr(live, "_touch_active_queue_command", None)
+    if callable(touch):
+        touch()
     return output_started
 
 
@@ -541,6 +544,9 @@ async def receive_audio(live):
 
                 if sc:
                     if sc.output_transcription and sc.output_transcription.text:
+                        touch = getattr(live, "_touch_active_queue_command", None)
+                        if callable(touch):
+                            touch()
                         main._append_transcript(out_buf, main._clean_transcript(sc.output_transcription.text))
                     if sc.turn_complete:
                         output_started = False
@@ -561,6 +567,9 @@ async def receive_audio(live):
                             return
 
                 if response.tool_call and live._brain_router.backend != "local":
+                    touch = getattr(live, "_touch_active_queue_command", None)
+                    if callable(touch):
+                        touch()
                     fn_responses = []
                     for fc in response.tool_call.function_calls:
                         main._live_log(f"[JARVIS] 📞 {fc.name}")
@@ -570,6 +579,8 @@ async def receive_audio(live):
                             if response_task_id is not None
                             else await live._execute_voice_tool_or_error(fc)
                         )
+                        if callable(touch):
+                            touch()
                         fn_responses.append(fr)
                     if not await main.JarvisLive._send_live(
                         live, "send_tool_response", session=session, function_responses=fn_responses,

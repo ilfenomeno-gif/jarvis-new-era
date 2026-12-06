@@ -1,16 +1,17 @@
-"""Antigravity-style 3-pane Laboratory IDE: Folder Tree Explorer, Decoded/Highlighted Tabs & JARVIS Slash Assistant."""
+"""Hybrid FUI + 3D Photorealistic Laboratory IDE: PCB Explorer, Curved Monitor Tabs & Amber Arc Assistant."""
 
 from __future__ import annotations
 
 import contextlib
 import html
+import math
 import os
 import time
 from collections.abc import Callable
 from pathlib import Path
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QFont, QTextCursor
+from PyQt6.QtCore import QPointF, Qt, QTimer
+from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QRadialGradient, QTextCursor
 from PyQt6.QtWidgets import (
     QFileDialog,
     QFrame,
@@ -43,10 +44,134 @@ _IGNORED_DIRS = frozenset({
     "dist",
     "build",
 })
+_WORKBENCH_ASSET = Path(__file__).resolve().parent / "assets" / "lab_ide_workbench_3d.png"
+
+
+class _SubmitPlainTextEdit(QPlainTextEdit):
+    """Prompt box where Enter submits immediately and Shift+Enter inserts a newline."""
+
+    def __init__(self, on_submit: Callable[[], None], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._on_submit = on_submit
+
+    def keyPressEvent(self, event) -> None:
+        if (
+            event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+            and not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        ):
+            event.accept()
+            if callable(self._on_submit):
+                self._on_submit()
+            return
+        super().keyPressEvent(event)
+
+
+class _PcbExplorerFrame(QFrame):
+    """Left Explorer frame overlaid with subtle printed-circuit board (PCB) traces."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("PcbExplorerFrame")
+        self.setStyleSheet(
+            "QFrame#PcbExplorerFrame { background: rgba(10, 17, 26, 224); "
+            "border: 1px solid rgba(56, 189, 248, 85); border-radius: 6px; }"
+        )
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            w, h = self.width(), self.height()
+            painter.setPen(QPen(QColor(56, 189, 248, 30), 1.1))
+            traces = (
+                ((12, 42), (48, 42), (66, 60), (w - 18, 60)),
+                ((w - 14, 108), (w - 58, 108), (w - 78, 128), (18, 128)),
+                ((16, int(h * 0.56)), (62, int(h * 0.56)), (82, int(h * 0.62)), (w - 22, int(h * 0.62))),
+                ((w - 16, max(160, h - 78)), (int(w * 0.52), max(160, h - 78)), (int(w * 0.42), max(140, h - 54)), (18, max(140, h - 54))),
+            )
+            for pts in traces:
+                for i in range(len(pts) - 1):
+                    painter.drawLine(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1])
+                painter.setBrush(QColor(56, 189, 248, 52))
+                painter.drawEllipse(QPointF(*pts[-1]), 2.6, 2.6)
+        finally:
+            painter.end()
+
+
+class LabArcReactorWidget(QWidget):
+    """Animated circular Arc Reactor / HUD compass in warm amber (#F59E0B) + cyan core accent."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._phase = 0.0
+        self.setFixedSize(56, 56)
+        self.setToolTip("Nucleo Interazione J.A.R.V.I.S.")
+        self._timer = QTimer(self)
+        self._timer.setInterval(75)
+        self._timer.timeout.connect(self._tick)
+        if os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() != "offscreen":
+            self._timer.start()
+
+    def _tick(self) -> None:
+        self._phase = (self._phase + 0.03) % 1.0
+        self.update()
+
+    def stop_timer(self) -> None:
+        self._timer.stop()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            cx, cy = self.width() * 0.5, self.height() * 0.5
+            r = min(cx, cy) - 4.0
+
+            glow = QRadialGradient(cx, cy, r)
+            glow.setColorAt(0.0, QColor(245, 158, 11, 145))
+            glow.setColorAt(0.55, QColor(217, 119, 6, 55))
+            glow.setColorAt(1.0, QColor(10, 17, 26, 0))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(glow)
+            painter.drawEllipse(QPointF(cx, cy), r, r)
+
+            # Metallic bezel ring
+            painter.setPen(QPen(QColor("#4A5868"), 2.0))
+            painter.setBrush(QColor("#0A111A"))
+            painter.drawEllipse(QPointF(cx, cy), r - 2.0, r - 2.0)
+
+            # Rotating segmented amber Arc rings
+            painter.save()
+            painter.translate(cx, cy)
+            painter.rotate(self._phase * 360.0)
+            painter.setPen(QPen(QColor("#F59E0B"), 2.2))
+            for deg in (0, 90, 180, 270):
+                painter.drawArc(int(-(r - 6)), int(-(r - 6)), int((r - 6) * 2), int((r - 6) * 2), deg * 16, 52 * 16)
+            painter.restore()
+
+            # Compass ticks
+            for i in range(8):
+                ang = (i / 8.0) * math.tau
+                x0 = cx + math.cos(ang) * (r - 11.0)
+                y0 = cy + math.sin(ang) * (r - 11.0)
+                x1 = cx + math.cos(ang) * (r - 8.0)
+                y1 = cy + math.sin(ang) * (r - 8.0)
+                painter.setPen(QPen(QColor("#7DD3FC" if i % 2 == 0 else "#F59E0B"), 1.3))
+                painter.drawLine(QPointF(x0, y0), QPointF(x1, y1))
+
+            # Glowing core
+            painter.setPen(QPen(QColor("#FDE68A"), 1.6))
+            painter.setBrush(QColor("#D97706"))
+            painter.drawEllipse(QPointF(cx, cy), 8.5, 8.5)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#FEF3C7"))
+            painter.drawEllipse(QPointF(cx, cy), 3.6, 3.6)
+        finally:
+            painter.end()
 
 
 class JarvisLabIdeWidget(QWidget):
-    """3-pane IDE page: Folder/File Explorer (left) | Decoded & Highlighted Editor (center) | JARVIS Assistant (right)."""
+    """Hybrid FUI + 3D Workbench IDE: Header, Curved Monitor (PCB Tree + Code Tabs) & Glassmorphic Assistant."""
 
     def __init__(
         self,
@@ -60,43 +185,104 @@ class JarvisLabIdeWidget(QWidget):
         self._roots: list[Path] = []
         self._decoded_by_path: dict[str, dict] = {}
         self._tab_by_path: dict[str, QWidget] = {}
+        self._bg_pixmap = QPixmap(str(_WORKBENCH_ASSET)) if _WORKBENCH_ASSET.is_file() else QPixmap()
 
         self.setObjectName("JarvisLabIdeWidget")
         self.setAcceptDrops(True)
         self.setStyleSheet(
-            "QWidget#JarvisLabIdeWidget { background: #000000; color: #d8f6ff; } "
-            "QSplitter::handle { background: rgba(0, 212, 255, 50); width: 2px; }"
+            "QWidget#JarvisLabIdeWidget { background: #0A111A; color: #E2E8F0; } "
+            "QSplitter::handle { background: rgba(56, 189, 248, 70); width: 2px; }"
         )
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(6, 4, 6, 4)
-        root.setSpacing(6)
+        root.setContentsMargins(10, 8, 10, 8)
+        root.setSpacing(8)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal, self)
-        splitter.setHandleWidth(2)
+        # ── Top Technical Header ─────────────────────────────────────────────
+        top_bar = QFrame()
+        top_bar.setStyleSheet(
+            "QFrame { background: rgba(10, 17, 26, 220); "
+            "border: 1px solid rgba(56, 189, 248, 85); border-radius: 6px; }"
+        )
+        top_lay = QHBoxLayout(top_bar)
+        top_lay.setContentsMargins(12, 6, 12, 6)
+        top_lay.setSpacing(12)
+
+        brand_lbl = QLabel("J.A.R.V.I.S. // ARTIFICIAL INTELLIGENCE")
+        brand_lbl.setStyleSheet(
+            "color: #38BDF8; font-family: 'Segoe UI', sans-serif; font-size: 11px; "
+            "font-weight: 700; letter-spacing: 0.14em; border: 0; background: transparent;"
+        )
+        top_lay.addWidget(brand_lbl)
+
+        core_badge = QLabel("LABORATORIO IDE // J.A.R.V.I.S.")
+        core_badge.setStyleSheet(
+            "color: #E2E8F0; background: #121C29; border: 1px solid #4A5868; "
+            "border-radius: 4px; padding: 2px 8px; font-family: 'Consolas', monospace; "
+            "font-size: 10px; font-weight: bold;"
+        )
+        top_lay.addWidget(core_badge)
+        top_lay.addStretch(1)
+
+        self._hdr_metrics_lbl = QLabel("FILE: 000 · DIM: 0 B · FORMATO: PRONTO")
+        self._hdr_metrics_lbl.setStyleSheet(
+            "color: #7DD3FC; font-family: 'Consolas', monospace; font-size: 10.5px; "
+            "font-weight: bold; letter-spacing: 0.06em; border: 0; background: transparent;"
+        )
+        top_lay.addWidget(self._hdr_metrics_lbl)
+        top_lay.addStretch(1)
+
+        self._ide_clock_lbl = QLabel(time.strftime("%H:%M:%S"))
+        self._ide_clock_lbl.setStyleSheet(
+            "color: #F8FAFC; font-family: 'Consolas', monospace; font-size: 14px; "
+            "font-weight: bold; letter-spacing: 0.1em; border: 0; background: transparent;"
+        )
+        top_lay.addWidget(self._ide_clock_lbl)
+        root.addWidget(top_bar)
+
+        self._clock_timer = QTimer(self)
+        self._clock_timer.setInterval(1000)
+        self._clock_timer.timeout.connect(self._update_clock)
+        if os.environ.get("QT_QPA_PLATFORM", "").strip().casefold() != "offscreen":
+            self._clock_timer.start()
 
         btn_qss = (
-            "QPushButton { background: #000000; color: #00e5ff; "
-            "border: 1px solid rgba(0, 212, 255, 80); border-radius: 2px; "
-            "padding: 2px 7px; font-family: 'Consolas', monospace; font-size: 9.5px; font-weight: bold; } "
-            "QPushButton:hover { background: #072235; color: #ffffff; border-color: #00e5ff; }"
+            "QPushButton { background: rgba(18, 28, 41, 225); color: #7DD3FC; "
+            "border: 1px solid rgba(56, 189, 248, 90); border-radius: 3px; "
+            "padding: 3px 8px; font-family: 'Consolas', monospace; font-size: 9.5px; font-weight: bold; } "
+            "QPushButton:hover { background: #1E3A5F; color: #F8FAFC; border-color: #38BDF8; }"
         )
 
-        # ── Left Pane: Folder/Subfolder Explorer ────────────────────────────
-        left_frame = QFrame()
-        left_frame.setStyleSheet(
-            "QFrame { background: #000000; border: 1px solid rgba(0, 212, 255, 58); border-radius: 2px; }"
+        # ── Main Horizontal Split: Curved Monitor (left+center) | Glassmorphic Sidebar (right) ──
+        main_split = QSplitter(Qt.Orientation.Horizontal, self)
+        main_split.setHandleWidth(3)
+
+        # Curved Ultrawide Monitor Bezel Container
+        monitor_bezel = QFrame()
+        monitor_bezel.setObjectName("CurvedMonitorBezel")
+        monitor_bezel.setStyleSheet(
+            "QFrame#CurvedMonitorBezel { background: rgba(10, 17, 26, 222); "
+            "border: 2px solid #4A5868; border-radius: 12px; }"
         )
+        monitor_lay = QHBoxLayout(monitor_bezel)
+        monitor_lay.setContentsMargins(8, 8, 8, 8)
+        monitor_lay.setSpacing(6)
+
+        mon_split = QSplitter(Qt.Orientation.Horizontal, monitor_bezel)
+        mon_split.setHandleWidth(2)
+
+        # Left PCB-Textured Explorer
+        left_frame = _PcbExplorerFrame()
         left_lay = QVBoxLayout(left_frame)
         left_lay.setContentsMargins(8, 8, 8, 8)
         left_lay.setSpacing(6)
 
         exp_hdr = QHBoxLayout()
         exp_hdr.setSpacing(4)
-        exp_title = QLabel("EXPLORER")
+        exp_title = QLabel("EXPLORER // PCB")
         exp_title.setStyleSheet(
-            "color: #79c4f2; font-family: 'Consolas', monospace; font-size: 9.5px; "
-            "font-weight: bold; letter-spacing: 0.09em; border: 0; background: transparent;"
+            "color: #38BDF8; font-family: 'Consolas', monospace; font-size: 9.5px; "
+            "font-weight: bold; letter-spacing: 0.1em; border: 0; background: transparent;"
         )
         exp_hdr.addWidget(exp_title)
         exp_hdr.addStretch(1)
@@ -120,52 +306,53 @@ class JarvisLabIdeWidget(QWidget):
         exp_hdr.addWidget(self._clear_btn)
         left_lay.addLayout(exp_hdr)
 
-        self._drop_banner = QLabel("Trascina qui file o intere cartelle\n(supporto binari, codice & documenti)")
+        self._drop_banner = QLabel("Trascina qui file o cartelle\n(binari, sorgenti & documenti)")
         self._drop_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._drop_banner.setWordWrap(True)
         self._drop_banner.setStyleSheet(
-            "color: #6ea8c2; background: #030910; "
-            "border: 1px dashed rgba(0, 212, 255, 85); border-radius: 2px; "
-            "padding: 7px; font-family: 'Consolas', monospace; font-size: 9px;"
+            "color: #7DD3FC; background: rgba(18, 28, 41, 185); "
+            "border: 1px dashed rgba(56, 189, 248, 105); border-radius: 4px; "
+            "padding: 6px; font-family: 'Consolas', monospace; font-size: 9px;"
         )
         left_lay.addWidget(self._drop_banner)
 
         self._file_tree = QTreeWidget()
         self._file_tree.setHeaderHidden(True)
         self._file_tree.setStyleSheet(
-            "QTreeWidget { background: #000000; color: #d8f6ff; border: 0; "
+            "QTreeWidget { background: transparent; color: #E2E8F0; border: 0; "
             "font-family: 'Consolas', monospace; font-size: 10px; } "
             "QTreeWidget::item { padding: 3px 4px; } "
-            "QTreeWidget::item:selected { background: #082338; color: #00e5ff; }"
+            "QTreeWidget::item:selected { background: rgba(56, 189, 248, 45); color: #F8FAFC; }"
         )
         self._file_tree.itemClicked.connect(self._on_tree_item_clicked)
         left_lay.addWidget(self._file_tree, stretch=1)
-        splitter.addWidget(left_frame)
+        mon_split.addWidget(left_frame)
 
-        # ── Center Pane: Toolbar + Multi-Tab Decoded/Highlighted Editor ─────
+        # Center Curved Editor Canvas
         center_frame = QFrame()
         center_frame.setStyleSheet(
-            "QFrame { background: #000000; border: 1px solid rgba(0, 212, 255, 58); border-radius: 2px; }"
+            "QFrame { background: rgba(18, 28, 41, 214); "
+            "border: 1px solid rgba(56, 189, 248, 85); border-radius: 6px; }"
         )
         center_lay = QVBoxLayout(center_frame)
-        center_lay.setContentsMargins(6, 4, 6, 4)
-        center_lay.setSpacing(4)
+        center_lay.setContentsMargins(8, 6, 8, 6)
+        center_lay.setSpacing(6)
 
         conv_bar = QHBoxLayout()
         conv_bar.setContentsMargins(2, 0, 2, 0)
         conv_bar.setSpacing(5)
         self._lang_badge = QLabel("PRONTO")
         self._lang_badge.setStyleSheet(
-            "color: #00e5ff; font-family: 'Consolas', monospace; font-size: 9px; "
-            "font-weight: bold; border: 1px solid rgba(0, 212, 255, 65); "
-            "border-radius: 2px; padding: 2px 6px; background: #030910;"
+            "color: #38BDF8; font-family: 'Consolas', monospace; font-size: 9px; "
+            "font-weight: bold; border: 1px solid rgba(56, 189, 248, 95); "
+            "border-radius: 3px; padding: 2px 7px; background: #0A111A;"
         )
         conv_bar.addWidget(self._lang_badge)
         conv_bar.addStretch(1)
 
         conv_lbl = QLabel("CONVERTI:")
         conv_lbl.setStyleSheet(
-            "color: #528aa8; font-family: 'Consolas', monospace; font-size: 8.5px; "
+            "color: #94A3B8; font-family: 'Consolas', monospace; font-size: 8.5px; "
             "letter-spacing: 0.08em; border: 0; background: transparent;"
         )
         conv_bar.addWidget(conv_lbl)
@@ -180,45 +367,65 @@ class JarvisLabIdeWidget(QWidget):
         self._editor_tabs = QTabWidget()
         self._editor_tabs.setTabsClosable(True)
         self._editor_tabs.setStyleSheet(
-            "QTabWidget::pane { border: 0; background: #000000; } "
-            "QTabBar::tab { background: #030910; color: #6ea8c2; "
-            "border: 1px solid rgba(0, 212, 255, 45); border-bottom: 0; "
+            "QTabWidget::pane { border: 0; background: #0A111A; } "
+            "QTabBar::tab { background: #121C29; color: #94A3B8; "
+            "border: 1px solid #2C3744; border-bottom: 0; "
             "padding: 5px 10px; font-family: 'Consolas', monospace; font-size: 10px; margin-right: 2px; } "
-            "QTabBar::tab:selected { background: #071e30; color: #00e5ff; border-color: #00e5ff; font-weight: bold; }"
+            "QTabBar::tab:selected { background: #0A111A; color: #38BDF8; border-color: #38BDF8; font-weight: bold; }"
         )
         self._editor_tabs.currentChanged.connect(self._on_tab_changed)
         self._editor_tabs.tabCloseRequested.connect(self._close_editor_tab)
         center_lay.addWidget(self._editor_tabs, stretch=1)
         self._add_welcome_tab()
-        splitter.addWidget(center_frame)
+        mon_split.addWidget(center_frame)
+        mon_split.setSizes([240, 560])
+        monitor_lay.addWidget(mon_split)
+        main_split.addWidget(monitor_bezel)
 
-        # ── Right Pane: JARVIS File Assistant & Slash Commands ──────────────
+        # ── Right Glassmorphic Sidebar Assistant (Top Console+Chat | Bottom Arc+Input) ──
         right_frame = QFrame()
+        right_frame.setObjectName("LabSidebarAssistant")
         right_frame.setStyleSheet(
-            "QFrame { background: #000000; border: 1px solid rgba(0, 212, 255, 58); border-radius: 2px; }"
+            "QFrame#LabSidebarAssistant { background: rgba(10, 17, 26, 204); "
+            "border: 1px solid rgba(56, 189, 248, 105); border-radius: 8px; }"
         )
         right_lay = QVBoxLayout(right_frame)
         right_lay.setContentsMargins(10, 8, 10, 8)
         right_lay.setSpacing(6)
 
-        ai_hdr = QLabel("ASSISTENTE JARVIS · ANALISI & CONVERSIONE")
+        ai_hdr = QLabel("SIDEBAR ASSISTANT // LOG & CHAT IDE")
         ai_hdr.setStyleSheet(
-            "color: #79c4f2; font-family: 'Consolas', monospace; font-size: 9.5px; "
-            "font-weight: bold; letter-spacing: 0.08em; border: 0; background: transparent;"
+            "color: #38BDF8; font-family: 'Segoe UI', sans-serif; font-size: 10px; "
+            "font-weight: 700; letter-spacing: 0.1em; border: 0; background: transparent;"
         )
         right_lay.addWidget(ai_hdr)
 
-        self._status_lbl = QLabel("0 file pronti per JARVIS · 0 B")
+        self._status_lbl = QLabel("0 file pronti per J.A.R.V.I.S. · 0 B")
         self._status_lbl.setWordWrap(True)
         self._status_lbl.setStyleSheet(
-            "color: #00e5ff; font-family: 'Consolas', monospace; font-size: 9.5px; "
+            "color: #F59E0B; font-family: 'Consolas', monospace; font-size: 9.5px; "
             "border: 0; background: transparent;"
         )
         right_lay.addWidget(self._status_lbl)
 
-        self._analyze_btn = QPushButton("⚡ Analizza file")
+        # Top Section 1: Compact Diagnostic Console (Amber/Coral highlights)
+        self._console_view = QTextBrowser()
+        self._console_view.setReadOnly(True)
+        self._console_view.setFixedHeight(74)
+        self._console_view.setStyleSheet(
+            "QTextBrowser { background: rgba(10, 17, 26, 225); color: #F59E0B; "
+            "border: 1px solid rgba(245, 158, 11, 80); border-radius: 4px; "
+            "padding: 4px 6px; font-family: 'Consolas', monospace; font-size: 9.5px; }"
+        )
+        self.append_console_log("SYS: Laboratorio IDE online · In attesa di input.")
+        right_lay.addWidget(self._console_view)
+
+        # Compact Quick-Action Toolbar
+        qa_row = QHBoxLayout()
+        qa_row.setSpacing(4)
+        self._analyze_btn = QPushButton("⚡ Analizza")
         self._summarize_btn = QPushButton("☰ Riassumi")
-        self._bugs_btn = QPushButton("⌖ Spiega / Trova bug")
+        self._bugs_btn = QPushButton("⌖ Bug")
         for btn, cmd in (
             (self._analyze_btn, "/analizza"),
             (self._summarize_btn, "/riassumi"),
@@ -227,62 +434,104 @@ class JarvisLabIdeWidget(QWidget):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setStyleSheet(btn_qss)
             btn.clicked.connect(lambda _c=False, c=cmd: self.send_to_jarvis(c))
-            right_lay.addWidget(btn)
+            qa_row.addWidget(btn)
+        right_lay.addLayout(qa_row)
 
-        slash_hint = QLabel(
-            "Comandi /:\n"
-            "/plan · /analizza · /riassumi · /bug\n"
-            "/convert md|txt|json|html\n"
-            "/albero · /mcp · /agenti"
-        )
-        slash_hint.setStyleSheet(
-            "color: #528aa8; font-family: 'Consolas', monospace; font-size: 8.5px; "
-            "border: 0; background: transparent; margin-top: 2px;"
-        )
-        right_lay.addWidget(slash_hint)
-
+        # Top Section 2: Dedicated IDE Chat History (Isolated from Cockpit)
         self._chat_view = QTextBrowser()
         self._chat_view.setOpenExternalLinks(True)
         self._chat_view.setReadOnly(True)
-        self._chat_view.setPlaceholderText("Chat IDE attiva — le risposte di J.A.R.V.I.S. compaiono qui…")
+        self._chat_view.setPlaceholderText("Chat dedicata al Laboratorio IDE…")
         self._chat_view.setStyleSheet(
-            "QTextBrowser { background: #020810; color: #d8f2ff; "
-            "border: 1px solid rgba(0, 212, 255, 65); border-radius: 2px; "
+            "QTextBrowser { background: rgba(18, 28, 41, 210); color: #E2E8F0; "
+            "border: 1px solid rgba(56, 189, 248, 85); border-radius: 4px; "
             "padding: 6px; font-family: 'Segoe UI', sans-serif; font-size: 11px; }"
         )
         right_lay.addWidget(self._chat_view, stretch=1)
 
-        self._prompt_input = QPlainTextEdit()
-        self._prompt_input.setFixedHeight(74)
-        self._prompt_input.setPlaceholderText("Scrivi a J.A.R.V.I.S. o un comando / (es. /analizza, /convert md)…")
+        # Bottom Section: Amber Arc Reactor + Instant Enter Input Box
+        bottom_row = QHBoxLayout()
+        bottom_row.setSpacing(8)
+        self.arc_reactor = LabArcReactorWidget(self)
+        bottom_row.addWidget(self.arc_reactor, alignment=Qt.AlignmentFlag.AlignBottom)
+
+        input_col = QVBoxLayout()
+        input_col.setSpacing(3)
+        slash_hint = QLabel("Invio = spedisci · Shift+Invio = a capo · Comandi: /convert md /albero /mcp /agenti")
+        slash_hint.setWordWrap(True)
+        slash_hint.setStyleSheet(
+            "color: #94A3B8; font-family: 'Consolas', monospace; font-size: 8px; "
+            "border: 0; background: transparent;"
+        )
+        input_col.addWidget(slash_hint)
+
+        composer_row = QHBoxLayout()
+        composer_row.setSpacing(4)
+        self._prompt_input = _SubmitPlainTextEdit(self._send_custom_prompt)
+        self._prompt_input.setFixedHeight(58)
+        self._prompt_input.setPlaceholderText("Scrivi a J.A.R.V.I.S. (premi Invio)…")
         self._prompt_input.setStyleSheet(
-            "QPlainTextEdit { background: #030910; color: #e2f8ff; "
-            "border: 1px solid rgba(0, 212, 255, 65); border-radius: 2px; "
+            "QPlainTextEdit { background: #0A111A; color: #F8FAFC; "
+            "border: 1px solid rgba(245, 158, 11, 110); border-radius: 4px; "
             "padding: 6px; font-family: 'Segoe UI', sans-serif; font-size: 11px; }"
         )
-        right_lay.addWidget(self._prompt_input)
+        composer_row.addWidget(self._prompt_input, stretch=1)
 
-        self._send_btn = QPushButton("▶ INVIA A JARVIS")
+        self._send_btn = QPushButton("▶")
+        self._send_btn.setToolTip("Invia a J.A.R.V.I.S. (o premi Invio)")
+        self._send_btn.setFixedSize(34, 58)
         self._send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._send_btn.setStyleSheet(
-            "QPushButton { background: #000000; color: #00e5ff; "
-            "border: 1px solid #00e5ff; border-radius: 2px; padding: 7px 10px; "
-            "font-family: 'Consolas', monospace; font-size: 10.5px; font-weight: bold; letter-spacing: 0.08em; } "
-            "QPushButton:hover { background: #00e5ff; color: #000000; }"
+            "QPushButton { background: #121C29; color: #F59E0B; "
+            "border: 1px solid #F59E0B; border-radius: 4px; "
+            "font-family: 'Consolas', monospace; font-size: 13px; font-weight: bold; } "
+            "QPushButton:hover { background: #F59E0B; color: #0A111A; }"
         )
         self._send_btn.clicked.connect(self._send_custom_prompt)
-        right_lay.addWidget(self._send_btn)
+        composer_row.addWidget(self._send_btn)
+        input_col.addLayout(composer_row)
+        bottom_row.addLayout(input_col, stretch=1)
+        right_lay.addLayout(bottom_row)
 
-        splitter.addWidget(right_frame)
-        splitter.setSizes([240, 550, 290])
-        root.addWidget(splitter, stretch=1)
+        main_split.addWidget(right_frame)
+        main_split.setSizes([760, 340])
+        root.addWidget(main_split, stretch=1)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        try:
+            w, h = self.width(), self.height()
+            painter.fillRect(0, 0, w, h, QColor("#0A111A"))
+            if not self._bg_pixmap.isNull() and w > 0 and h > 0:
+                scaled = self._bg_pixmap.scaled(
+                    w,
+                    h,
+                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                sx = max(0, (scaled.width() - w) // 2)
+                sy = max(0, (scaled.height() - h) // 2)
+                painter.drawPixmap(0, 0, scaled, sx, sy, w, h)
+                # Subtle translucent dark glaze keeping the 3D desk props visible while protecting contrast
+                painter.fillRect(0, 0, w, h, QColor(10, 17, 26, 118))
+        finally:
+            painter.end()
+        super().paintEvent(event)
+
+    def _update_clock(self) -> None:
+        self._ide_clock_lbl.setText(time.strftime("%H:%M:%S"))
+
+    def stop_timers(self) -> None:
+        self._clock_timer.stop()
+        if hasattr(self, "arc_reactor"):
+            self.arc_reactor.stop_timer()
 
     def _add_welcome_tab(self) -> None:
         self._welcome_widget = QPlainTextEdit()
         self._welcome_widget.setReadOnly(True)
         self._welcome_widget.setFont(QFont("Consolas", 10))
         self._welcome_widget.setStyleSheet(
-            "QPlainTextEdit { background: #000000; color: #7dc8e8; border: 0; padding: 12px; }"
+            "QPlainTextEdit { background: #0A111A; color: #E2E8F0; border: 0; padding: 12px; }"
         )
         self._welcome_widget.setPlainText(
             "LABORATORIO IDE // J.A.R.V.I.S.\n"
@@ -291,8 +540,8 @@ class JarvisLabIdeWidget(QWidget):
             "• I file binari (PDF, DOCX, XLSX, PPTX, ZIP, SQLite, Immagini, EXE/BIN)\n"
             "  vengono decodificati automaticamente.\n"
             "• I sorgenti hanno evidenziazione della sintassi automatica.\n"
-            "• Converti qualsiasi file in .md, .txt, .json o .html dalla barra sopra\n"
-            "  oppure usa comandi / come /convert md, /albero, /plan, /mcp, /agenti.\n"
+            "• Premi INVIO nella casella a destra per parlare subito con J.A.R.V.I.S.\n"
+            "  (Shift+Invio per andare a capo) oppure usa /convert md, /albero, /mcp, /agenti.\n"
         )
         self._editor_tabs.addTab(self._welcome_widget, "Benvenuto")
 
@@ -377,6 +626,8 @@ class JarvisLabIdeWidget(QWidget):
             self._editor_tabs.setCurrentWidget(first_widget)
         self._refresh_status()
         self._update_active_badge()
+        if added:
+            self.append_console_log(f"SYS: Importati {len(added)} file nel Laboratorio IDE.")
         return added
 
     def _rebuild_tree(self) -> None:
@@ -432,9 +683,9 @@ class JarvisLabIdeWidget(QWidget):
             view: QWidget = QTextBrowser()
             view.setOpenExternalLinks(False)
             view.setStyleSheet(
-                "QTextBrowser { background: #000000; color: #d8f6ff; border: 0; } "
+                "QTextBrowser { background: #0A111A; color: #E2E8F0; border: 0; } "
                 "QScrollBar:vertical { background: transparent; width: 5px; } "
-                "QScrollBar::handle:vertical { background: #1d4e78; border-radius: 2px; }"
+                "QScrollBar::handle:vertical { background: #2C3744; border-radius: 2px; }"
             )
             view.setHtml(highlight_code_html(decoded["text"], decoded["language"]))
         else:
@@ -442,9 +693,9 @@ class JarvisLabIdeWidget(QWidget):
             plain.setReadOnly(True)
             plain.setFont(QFont("Consolas", 10))
             plain.setStyleSheet(
-                "QPlainTextEdit { background: #000000; color: #d8f6ff; border: 0; padding: 8px; } "
+                "QPlainTextEdit { background: #0A111A; color: #E2E8F0; border: 0; padding: 8px; } "
                 "QScrollBar:vertical { background: transparent; width: 5px; } "
-                "QScrollBar::handle:vertical { background: #1d4e78; border-radius: 2px; }"
+                "QScrollBar::handle:vertical { background: #2C3744; border-radius: 2px; }"
             )
             plain.setPlainText(decoded["text"])
             view = plain
@@ -522,7 +773,12 @@ class JarvisLabIdeWidget(QWidget):
             with contextlib.suppress(OSError):
                 total_bytes += p.stat().st_size
         n = len(self._files)
-        self._status_lbl.setText(f"{n} file pront{'o' if n == 1 else 'i'} per JARVIS · {format_size(total_bytes)}")
+        sz = format_size(total_bytes)
+        self._status_lbl.setText(f"{n} file pront{'o' if n == 1 else 'i'} per J.A.R.V.I.S. · {sz}")
+        key = self._active_file_key()
+        info = self._decoded_by_path.get(key or "")
+        fmt = info.get("language", "PRONTO") if info else "PRONTO"
+        self._hdr_metrics_lbl.setText(f"FILE: {n:03d} · DIM: {sz} · FORMATO: {fmt.upper()}")
 
     def imported_paths(self) -> list[Path]:
         return list(self._files)
@@ -552,6 +808,7 @@ class JarvisLabIdeWidget(QWidget):
         out_path = convert_file(Path(key), target_format, output_dir=output_dir)
         self.import_files([out_path])
         self._status_lbl.setText(f"Convertito in .{target_format.lstrip('.')}: {out_path.name}")
+        self.append_console_log(f"SYS: Convertito -> {out_path.name}")
         return out_path
 
     def build_tree_summary(self) -> str:
@@ -616,8 +873,23 @@ class JarvisLabIdeWidget(QWidget):
             + "\n\n".join(sections)
         )
 
+    def append_console_log(self, text: str) -> None:
+        """Append diagnostic/status entry into the IDE top-right console with amber/coral styling."""
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        ts = time.strftime("%H:%M:%S")
+        upper = clean.upper()
+        col = "#FB7185" if ("ERR" in upper or "BLOCCAT" in upper or "WARN" in upper) else "#F59E0B"
+        esc = html.escape(clean)
+        self._console_view.append(
+            f"<span style='color:#64748B;'>[{ts}]</span> "
+            f"<span style='color:{col};'>{esc}</span>"
+        )
+        self._console_view.moveCursor(QTextCursor.MoveOperation.End)
+
     def append_chat(self, role: str, text: str) -> None:
-        """Append a formatted chat bubble directly inside the IDE Assistant view."""
+        """Append a formatted chat bubble exclusively inside the IDE Assistant view."""
         clean = str(text or "").strip()
         if not clean:
             return
@@ -625,31 +897,33 @@ class JarvisLabIdeWidget(QWidget):
         body = html.escape(clean).replace("\n", "<br>")
         if role == "user":
             block = (
-                "<div style='margin:3px 0;padding:6px 8px;background:#171108;"
-                "border-right:3px solid #f5b041;border-top:1px solid #3a2a12;"
-                "border-left:1px solid #3a2a12;border-bottom:1px solid #3a2a12;'>"
-                f"<span style='color:#f5b041;font-family:Consolas,monospace;font-size:10.5px;'><b>[Tu]</b></span> "
-                f"<span style='color:#fff3d6;font-size:11.5px;'>{body}</span> "
-                f"<span style='color:#9c7a44;font-family:Consolas,monospace;font-size:9.5px;'>· {ts}</span>"
+                "<div style='margin:3px 0;padding:6px 8px;background:#1A140A;"
+                "border-right:3px solid #F59E0B;border-top:1px solid #451A03;"
+                "border-left:1px solid #451A03;border-bottom:1px solid #451A03;'>"
+                f"<span style='color:#F59E0B;font-family:Consolas,monospace;font-size:10.5px;'><b>[Tu]</b></span> "
+                f"<span style='color:#F8FAFC;font-size:11.5px;'>{body}</span> "
+                f"<span style='color:#D97706;font-family:Consolas,monospace;font-size:9.5px;'>· {ts}</span>"
                 "</div>"
             )
         elif role == "system":
+            is_err = "ERR" in clean.upper()
+            col = "#FB7185" if is_err else "#F59E0B"
             block = (
-                "<div style='margin:3px 0;padding:5px 8px;background:#1a1008;"
-                "border-left:3px solid #ff8c2b;border-top:1px solid #ff8c2b;'>"
-                f"<span style='color:#ff8c2b;font-family:Consolas,monospace;font-size:10.5px;'><b>[Sistema]</b></span> "
-                f"<span style='color:#ffdce3;font-size:11px;'>{body}</span> "
-                f"<span style='color:#ff8c2b;font-family:Consolas,monospace;font-size:9.5px;'>· {ts}</span>"
+                "<div style='margin:3px 0;padding:5px 8px;background:#1A1008;"
+                f"border-left:3px solid {col};border-top:1px solid {col};'>"
+                f"<span style='color:{col};font-family:Consolas,monospace;font-size:10.5px;'><b>[Console]</b></span> "
+                f"<span style='color:#F8FAFC;font-size:11px;'>{body}</span> "
+                f"<span style='color:{col};font-family:Consolas,monospace;font-size:9.5px;'>· {ts}</span>"
                 "</div>"
             )
         else:
             block = (
-                "<div style='margin:3px 0;padding:6px 8px;background:#061829;"
-                "border-left:3px solid #00d4ff;border-top:1px solid #164466;"
-                "border-right:1px solid #164466;border-bottom:1px solid #164466;'>"
-                f"<span style='color:#00d4ff;font-family:Consolas,monospace;font-size:10.5px;'><b>[JARVIS]</b></span> "
-                f"<span style='color:#d8f2ff;font-size:11.5px;'>{body}</span> "
-                f"<span style='color:#6a96b5;font-family:Consolas,monospace;font-size:9.5px;'>· {ts}</span>"
+                "<div style='margin:3px 0;padding:6px 8px;background:#0A1826;"
+                "border-left:3px solid #38BDF8;border-top:1px solid #1E3A5F;"
+                "border-right:1px solid #1E3A5F;border-bottom:1px solid #1E3A5F;'>"
+                f"<span style='color:#7DD3FC;font-family:Consolas,monospace;font-size:10.5px;'><b>[J.A.R.V.I.S.]</b></span> "
+                f"<span style='color:#E2E8F0;font-size:11.5px;'>{body}</span> "
+                f"<span style='color:#38BDF8;font-family:Consolas,monospace;font-size:9.5px;'>· {ts}</span>"
                 "</div>"
             )
         self._chat_view.append(block)
@@ -717,7 +991,8 @@ class JarvisLabIdeWidget(QWidget):
         return prompt
 
     def _send_custom_prompt(self) -> None:
-        text = self._prompt_input.toPlainText().strip() or "/analizza"
-        sent = self.send_to_jarvis(text)
-        if sent is not None:
-            self._prompt_input.clear()
+        text = self._prompt_input.toPlainText().strip()
+        if not text:
+            return
+        self._prompt_input.clear()
+        self.send_to_jarvis(text)

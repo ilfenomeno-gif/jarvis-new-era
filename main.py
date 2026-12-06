@@ -2325,9 +2325,16 @@ class JarvisLive:
     def _command_timeout_for(text: str) -> float:
         if classify_gev_command(text) == "screen_analysis":
             return _VISION_COMMAND_TIMEOUT_SECONDS
-        return _COMMAND_TIMEOUTS.get(
-            text.strip().casefold(), _COMMAND_IDLE_TIMEOUT_SECONDS
-        )
+        low = str(text or "").strip().casefold()
+        if low in _COMMAND_TIMEOUTS:
+            return _COMMAND_TIMEOUTS[low]
+        if len(low) > 280 or "[laboratorio ide" in low:
+            return 75.0
+        if len(low) > 80 or any(
+            kw in low for kw in ("mappa", "lavagna", "timeline", "flowchart", "diagramma", "schema")
+        ):
+            return 60.0
+        return _COMMAND_IDLE_TIMEOUT_SECONDS
 
     @staticmethod
     def _command_timeout_for_tool(tool_name: str) -> float:
@@ -2358,6 +2365,12 @@ class JarvisLive:
     def _active_queue_task_id(self) -> str | None:
         state = getattr(self, "_active_queue_command", None)
         return state.task_id if state is not None else None
+
+    def _touch_active_queue_command(self) -> None:
+        """Reset the active queue watchdog timer when live text, audio, or tools progress."""
+        active = getattr(self, "_active_queue_command", None)
+        if active is not None:
+            active.touch()
 
     def _current_queue_task_id(self) -> str | None:
         context = getattr(self, "_queue_task_context", None)

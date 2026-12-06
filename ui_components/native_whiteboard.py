@@ -258,6 +258,12 @@ class NativeStudyWhiteboard(QWidget):
         )
         return True
 
+    def set_status_message(self, message: str) -> None:
+        """Update the whiteboard status indicator without touching other HUD chats."""
+        clean = str(message or "").strip()
+        if clean:
+            self._status_label.setText(clean[:200])
+
     def load_svg(self, *, title: str, map_type: str, label: str, svg_xml: str) -> bool:
         clean_title = str(title or "Mappa di Studio").strip()
         clean_type = str(map_type or "mind_map").strip()

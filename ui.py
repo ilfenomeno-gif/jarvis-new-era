@@ -2004,6 +2004,7 @@ class MainWindow(QMainWindow):
         clean = str(txt or "").strip()
         if not clean:
             return
+        self._last_native_sent = clean
         self._log.append_log(f"You: {clean}")
         if self.on_text_command:
             threading.Thread(
@@ -4665,7 +4666,11 @@ class MainWindow(QMainWindow):
             asst_prefix = f"{str(getattr(self, '_assistant_name', 'IRIS')).casefold()}:"
             lowered = raw.casefold()
             if lowered.startswith(("you:", "tu:", "user:")):
-                native.append_chat("user", raw.split(":", 1)[1].strip())
+                user_msg = raw.split(":", 1)[1].strip()
+                if user_msg and user_msg == getattr(self, "_last_native_sent", None):
+                    self._last_native_sent = None
+                else:
+                    native.append_chat("user", user_msg)
             elif lowered.startswith(("jarvis:", "iris:", "assistant:", asst_prefix)):
                 native.append_chat("assistant", raw.split(":", 1)[1].strip())
             elif lowered.startswith(("err:", "term:", "gev:")):

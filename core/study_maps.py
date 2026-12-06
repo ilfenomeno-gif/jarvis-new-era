@@ -180,8 +180,15 @@ def _build_mind_map(title: str, data: dict[str, Any], pal: dict[str, str]) -> st
         if isinstance(br, str):
             br_label, children = br, []
         else:
-            br_label = br.get("label") or br.get("name") or f"Ramo {idx + 1}"
-            children = br.get("children") or br.get("items") or []
+            br_label = (
+                br.get("label")
+                or br.get("title")
+                or br.get("name")
+                or br.get("topic")
+                or br.get("text")
+                or f"Ramo {idx + 1}"
+            )
+            children = br.get("children") or br.get("items") or br.get("subnodes") or br.get("details") or []
         col = _BRANCH_COLORS[idx % len(_BRANCH_COLORS)]
         ang = (2 * math.pi * idx / total) - math.pi / 2
         bx = cx + math.cos(ang) * 215
@@ -193,7 +200,13 @@ def _build_mind_map(title: str, data: dict[str, Any], pal: dict[str, str]) -> st
             f'fill="none" stroke="{col}" stroke-width="3"/>'
         )
         for c_idx, child in enumerate(children[:5]):
-            c_text = child.get("label") if isinstance(child, dict) else child
+            c_text = (
+                child.get("label")
+                or child.get("title")
+                or child.get("name")
+                or child.get("text")
+                or ""
+            ) if isinstance(child, dict) else child
             spread = (c_idx - (min(len(children), 5) - 1) / 2) * 0.34
             c_ang = ang + spread
             lx = bx + math.cos(c_ang) * 140
@@ -216,22 +229,64 @@ def _build_mind_map(title: str, data: dict[str, Any], pal: dict[str, str]) -> st
 
 def _build_concept_map(title: str, data: dict[str, Any], pal: dict[str, str]) -> str:
     w, h = 1100, 720
-    nodes = data.get("nodes") or [
-        {"id": "n1", "label": title, "level": 0},
-        {"id": "n2", "label": "Concetto A", "level": 1},
-        {"id": "n3", "label": "Concetto B", "level": 1},
-        {"id": "n4", "label": "Applicazione", "level": 2},
-    ]
-    edges = data.get("edges") or [
-        {"from": "n1", "to": "n2", "label": "comprende"},
-        {"from": "n1", "to": "n3", "label": "richiede"},
-        {"from": "n2", "to": "n4", "label": "genera"},
-    ]
+    raw_nodes = data.get("nodes") or data.get("concepts") or data.get("items") or data.get("branches") or []
+    raw_edges = data.get("edges") or data.get("links") or data.get("relations") or []
+
+    nodes: list[dict[str, Any]] = []
+    expanded_edges: list[dict[str, str]] = []
+    for i, item in enumerate(raw_nodes[:18]):
+        if isinstance(item, str):
+            nid = f"n{i + 1}"
+            nodes.append({"id": nid, "label": item, "level": 0 if i == 0 else (1 if i <= 3 else 2)})
+            continue
+        if not isinstance(item, dict):
+            continue
+        nid = str(item.get("id") or f"n{i + 1}")
+        lbl = (
+            item.get("label")
+            or item.get("title")
+            or item.get("name")
+            or item.get("concept")
+            or item.get("text")
+            or nid
+        )
+        lvl = int(item.get("level", 0 if i == 0 else (1 if i <= 3 else 2)))
+        nodes.append({"id": nid, "label": str(lbl), "level": lvl})
+        sub_items = item.get("children") or item.get("subnodes") or item.get("items") or []
+        for c_idx, sub in enumerate(sub_items[:4]):
+            cid = f"{nid}_c{c_idx}"
+            clbl = (
+                sub.get("label") or sub.get("title") or sub.get("name") or sub.get("text")
+                if isinstance(sub, dict)
+                else str(sub)
+            )
+            if clbl:
+                nodes.append({"id": cid, "label": str(clbl), "level": lvl + 1})
+                expanded_edges.append({"from": nid, "to": cid, "label": "include"})
+
+    if len(nodes) < 2:
+        root_lbl = str(nodes[0]["label"]) if nodes else title
+        nodes = [
+            {"id": "n1", "label": root_lbl, "level": 0},
+            {"id": "n2", "label": "Contesto e Origini", "level": 1},
+            {"id": "n3", "label": "Caratteristiche Chiave", "level": 1},
+            {"id": "n4", "label": "Fasi / Protagonisti", "level": 2},
+            {"id": "n5", "label": "Impatto ed Eredità", "level": 2},
+        ]
+        raw_edges = [
+            {"from": "n1", "to": "n2", "label": "nasce da"},
+            {"from": "n1", "to": "n3", "label": "si caratterizza"},
+            {"from": "n2", "to": "n4", "label": "evolve in"},
+            {"from": "n3", "to": "n5", "label": "genera"},
+        ]
+
     levels: dict[int, list[dict[str, Any]]] = {}
-    for i, node in enumerate(nodes[:18]):
-        lvl = int(node.get("level", i // 3)) if isinstance(node, dict) else i // 3
-        nd = node if isinstance(node, dict) else {"id": f"n{i}", "label": str(node), "level": lvl}
+    label_to_id: dict[str, str] = {}
+    for nd in nodes[:18]:
+        lvl = int(nd.get("level", 0))
         levels.setdefault(lvl, []).append(nd)
+        label_to_id[str(nd["id"]).casefold()] = str(nd["id"])
+        label_to_id[str(nd["label"]).strip().casefold()] = str(nd["id"])
 
     coords: dict[str, tuple[float, float]] = {}
     sorted_lvls = sorted(levels)
@@ -242,20 +297,33 @@ def _build_concept_map(title: str, data: dict[str, Any], pal: dict[str, str]) ->
         cy = 105 + r_idx * y_step
         for c_idx, nd in enumerate(row):
             cx = 60 + (c_idx + 1) * x_step
-            coords[str(nd.get("id") or nd.get("label"))] = (cx, cy)
+            coords[str(nd["id"])] = (cx, cy)
+
+    normalized_edges: list[tuple[str, str, str]] = []
+    for edge in [*raw_edges[:24], *expanded_edges]:
+        if not isinstance(edge, dict):
+            continue
+        raw_src = str(edge.get("from") or edge.get("source") or edge.get("src") or edge.get("start") or "").strip()
+        raw_dst = str(edge.get("to") or edge.get("target") or edge.get("dst") or edge.get("end") or "").strip()
+        src = raw_src if raw_src in coords else label_to_id.get(raw_src.casefold(), "")
+        dst = raw_dst if raw_dst in coords else label_to_id.get(raw_dst.casefold(), "")
+        if src in coords and dst in coords and src != dst:
+            lbl = str(edge.get("label") or edge.get("relation") or edge.get("text") or "").strip()
+            normalized_edges.append((src, dst, lbl))
+
+    if not normalized_edges and len(nodes) >= 2:
+        root_id = str(nodes[0]["id"])
+        for other in nodes[1:8]:
+            normalized_edges.append((root_id, str(other["id"]), "collega"))
 
     out = [_svg_open(w, h, pal, f"Mappa Concettuale · {title}")]
-    for edge in edges[:24]:
-        src, dst = str(edge.get("from", "")), str(edge.get("to", ""))
-        if src not in coords or dst not in coords:
-            continue
+    for src, dst, lbl in normalized_edges[:28]:
         x1, y1 = coords[src]
         x2, y2 = coords[dst]
         out.append(
             f'<line x1="{x1:.1f}" y1="{y1 + 24:.1f}" x2="{x2:.1f}" y2="{y2 - 26:.1f}" '
             f'stroke="{pal["accent"]}" stroke-width="2" marker-end="url(#arrowHead)"/>'
         )
-        lbl = str(edge.get("label", "")).strip()
         if lbl:
             mx, my = (x1 + x2) / 2, (y1 + y2) / 2
             out.append(
@@ -268,7 +336,7 @@ def _build_concept_map(title: str, data: dict[str, Any], pal: dict[str, str]) ->
     for r_idx, lvl in enumerate(sorted_lvls):
         col = _BRANCH_COLORS[r_idx % len(_BRANCH_COLORS)]
         for nd in levels[lvl]:
-            nid = str(nd.get("id") or nd.get("label"))
+            nid = str(nd["id"])
             cx, cy = coords[nid]
             out.append(_node_box(cx - 90, cy - 24, 180, 48, str(nd.get("label", nid)), pal, stroke=col))
     out.append("</svg>")
@@ -438,7 +506,7 @@ def _build_geo_map(map_type: str, title: str, data: dict[str, Any], pal: dict[st
 
 def _build_timeline(title: str, data: dict[str, Any], pal: dict[str, str]) -> str:
     w, h = 1140, 560
-    events = data.get("events") or data.get("items") or [
+    events = data.get("events") or data.get("items") or data.get("timeline") or data.get("phases") or [
         {"date": "Fase 1", "label": "Origine", "detail": "Contesto iniziale"},
         {"date": "Fase 2", "label": "Sviluppo", "detail": "Svolta principale"},
         {"date": "Fase 3", "label": "Risultato", "detail": "Impatto storico"},
@@ -452,6 +520,9 @@ def _build_timeline(title: str, data: dict[str, Any], pal: dict[str, str]) -> st
     step = (w - 180) / max(1, count - 1) if count > 1 else 0
     for idx, ev in enumerate(events[:8]):
         item = ev if isinstance(ev, dict) else {"date": f"T{idx + 1}", "label": str(ev), "detail": ""}
+        ev_date = item.get("date") or item.get("period") or item.get("year") or ""
+        ev_label = item.get("label") or item.get("title") or item.get("name") or item.get("event") or ""
+        ev_detail = item.get("detail") or item.get("description") or item.get("summary") or ""
         cx = 90 + idx * step if count > 1 else w / 2
         col = _BRANCH_COLORS[idx % len(_BRANCH_COLORS)]
         above = idx % 2 == 0
@@ -467,10 +538,10 @@ def _build_timeline(title: str, data: dict[str, Any], pal: dict[str, str]) -> st
                 box_y,
                 184,
                 90,
-                f"{item.get('date', '')}: {item.get('label', '')}",
+                f"{ev_date}: {ev_label}" if ev_date else str(ev_label),
                 pal,
                 stroke=col,
-                sublabel=str(item.get("detail", "")),
+                sublabel=str(ev_detail),
             )
         )
     out.append("</svg>")
@@ -539,7 +610,7 @@ def _build_comparison_matrix(title: str, data: dict[str, Any], pal: dict[str, st
 
 
 def _build_flowchart(title: str, data: dict[str, Any], pal: dict[str, str]) -> str:
-    steps = data.get("steps") or data.get("nodes") or [
+    steps = data.get("steps") or data.get("nodes") or data.get("stages") or data.get("items") or [
         {"label": "Inizio", "kind": "start"},
         {"label": "Analisi dati", "kind": "process"},
         {"label": "Condizione verificata?", "kind": "decision", "yes": "Procedi", "no": "Rivedi"},
@@ -553,7 +624,9 @@ def _build_flowchart(title: str, data: dict[str, Any], pal: dict[str, str]) -> s
     for idx, step in enumerate(steps[:8]):
         st = step if isinstance(step, dict) else {"label": str(step), "kind": "process"}
         kind = str(st.get("kind", "process")).casefold()
-        label = str(st.get("label", f"Step {idx + 1}"))
+        label = str(
+            st.get("label") or st.get("title") or st.get("name") or st.get("text") or f"Step {idx + 1}"
+        )
         if kind == "decision":
             pts = f"{cx},{y} {cx + 140},{y + 34} {cx},{y + 68} {cx - 140},{y + 34}"
             out.append(

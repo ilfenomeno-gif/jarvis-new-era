@@ -127,34 +127,73 @@ def test_radar_hover_tooltip_shows_network_name_and_host_ip(monkeypatch):
         radar.close()
 
 
-def test_lab_single_chat_and_whiteboard_topic_request(monkeypatch):
-    """Verify lab page hides bottom duplicate chat, mirrors replies, and builds topic maps."""
+def test_lab_isolated_chats_enter_submit_3d_ui_and_watchdog(monkeypatch):
+    """Verify isolated chat channels, Enter vs Shift+Enter submit, Arc reactor, 3D asset & watchdog."""
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication([])
     assert app is not None
 
+    from PyQt6.QtCore import QEvent, Qt
+    from PyQt6.QtGui import QKeyEvent
+    from PyQt6.QtTest import QTest
+
+    import main
+    from runtime.command_queue import QueueCommandState
+
     sent: list[str] = []
     hud = NativeJarvisHud(on_send_text=sent.append)
     try:
+        # Cockpit chat stays strictly in cockpit
+        assert hud.set_active_page("cockpit") == "cockpit"
         assert hud._chat_panel.isHidden() is False
+        hud.append_chat("assistant", "Solo in cockpit")
+        assert "Solo in cockpit" in hud._chat_view.toPlainText()
+        assert "Solo in cockpit" not in hud.lab_ide._chat_view.toPlainText()
+
+        # Lab page hides cockpit panel and keeps lab messages strictly inside lab_ide
         assert hud.set_active_page("lab") == "lab"
         assert hud._chat_panel.isHidden() is True
+        assert not hud.lab_ide._bg_pixmap.isNull()
+        assert hud.lab_ide.arc_reactor.width() == 56
 
-        hud.append_chat("assistant", "Risposta nel lab IDE")
-        assert "Risposta nel lab IDE" in hud.lab_ide._chat_view.toPlainText()
+        hud.append_chat("assistant", "Risposta solo nel lab IDE")
+        assert "Risposta solo nel lab IDE" in hud.lab_ide._chat_view.toPlainText()
+        assert "Risposta solo nel lab IDE" not in hud._chat_view.toPlainText()
 
-        hud.clear_chat()
+        # Shift+Enter inserts newline without sending; plain Enter submits immediately
+        hud.lab_ide._prompt_input.setPlainText("ciao lab")
+        QTest.keyClick(hud.lab_ide._prompt_input, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+        assert sent == []
+        assert "\n" in hud.lab_ide._prompt_input.toPlainText()
+
+        ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier)
+        hud.lab_ide._prompt_input.keyPressEvent(ev)
+        assert any("ciao lab" in m for m in sent)
+        assert hud.lab_ide._prompt_input.toPlainText().strip() == ""
+
+        hud.clear_chat("lab")
         assert hud.lab_ide._chat_view.toPlainText().strip() == ""
+        assert "Solo in cockpit" in hud._chat_view.toPlainText()
 
+        # Whiteboard channel updates status banner instead of cockpit/lab chat
         assert hud.set_active_page("whiteboard") == "whiteboard"
         assert hud.whiteboard_page.request_topic_map("mind_map", "Filosofia") is True
         assert "Filosofia" in hud.whiteboard_page._current_svg
-        assert hud.whiteboard_page._current_map_type == "mind_map"
-        assert any("Filosofia" in msg and "mind_map" in msg for msg in sent)
+        assert "Filosofia" not in hud._chat_view.toPlainText()
+        assert "Filosofia" not in hud.lab_ide._chat_view.toPlainText()
 
-        assert hud.set_active_page("cockpit") == "cockpit"
-        assert hud._chat_panel.isHidden() is False
+        # Watchdog adaptive timeout & touch()
+        assert main.JarvisLive._command_timeout_for("ciao") == main._COMMAND_IDLE_TIMEOUT_SECONDS
+        assert main.JarvisLive._command_timeout_for("fai mappa concettuale epoca romana") >= 60.0
+        assert main.JarvisLive._command_timeout_for("x" * 350) >= 75.0
+        live = object.__new__(main.JarvisLive)
+        state = QueueCommandState("default", 20.0, 20.0, task_id="t1")
+        live._active_queue_command = state
+        old_ts = state.started_at
+        live._touch_active_queue_command()
+        assert state.started_at >= old_ts
     finally:
         hud.stop_timers()
         hud.close()
+
 

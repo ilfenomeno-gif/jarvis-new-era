@@ -191,3 +191,61 @@ def test_create_python_resolves_desktop_alias_and_explains_empty_code(tmp_path, 
     assert "Premi INVIO per chiudere" in (tmp_path / "jarvis.py" / "numeri.py").read_text(encoding="utf-8")
     err = json.loads(ta.terminal_assistant({"action": "create_python", "directory": "Desktop"}))
     assert not err["ok"] and "write the complete Python source" in err["error"]
+
+
+def test_concept_map_enriches_empty_or_title_only_and_accepts_llm_aliases():
+    class _Player:
+        def __init__(self):
+            self.cmds = []
+
+        def hud_command(self, action, **kw):
+            self.cmds.append((action, kw))
+
+    # Empty data on Epoca Romana still yields rich multi-node connected map
+    p1 = _Player()
+    res1 = json.loads(
+        study_whiteboard(
+            {"action": "generate", "map_type": "concept_map", "title": "Epoca Romana", "data": {}},
+            player=p1,
+        )
+    )
+    assert res1["ok"] is True
+    svg1 = p1.cmds[0][1]["svg"]
+    assert "Epoca Romana" in svg1
+    assert svg1.count("marker-end") >= 3
+
+    # Title-only 1-node payload is auto-enriched instead of showing only title
+    p2 = _Player()
+    res2 = json.loads(
+        study_whiteboard(
+            {
+                "action": "generate",
+                "map_type": "concept_map",
+                "title": "Epoca Romana",
+                "data": {"nodes": [{"id": "1", "label": "Epoca Romana"}]},
+            },
+            player=p2,
+        )
+    )
+    assert res2["ok"] is True
+    svg2 = p2.cmds[0][1]["svg"]
+    assert svg2.count("<rect") >= 5
+    assert svg2.count("marker-end") >= 3
+
+    # Direct SVG generator supports LLM key aliases (name, title, source, target, relation)
+    aliased = generate_study_map(
+        "concept_map",
+        "Epoca Romana",
+        {
+            "nodes": [
+                {"id": "a", "name": "Repubblica Romana", "level": 0},
+                {"id": "b", "title": "Impero Romano", "level": 1},
+            ],
+            "edges": [{"source": "a", "target": "b", "relation": "evolve in"}],
+        },
+    )
+    assert "Repubblica Romana" in aliased["svg"]
+    assert "Impero Romano" in aliased["svg"]
+    assert "evolve in" in aliased["svg"]
+    assert "marker-end" in aliased["svg"]
+
