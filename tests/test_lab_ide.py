@@ -250,4 +250,77 @@ def test_mark58_deck_layout_states_gauges_dock_and_drop(monkeypatch):
         hud.close()
 
 
+def test_lab_ide_code_editor_run_test_lint_autocomplete_and_find_replace(monkeypatch, tmp_path):
+    """Verify full IDE coding loop: create, edit, Jedi autocomplete, find/replace, lint, run & pytest."""
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    from ui_components.lab_editor import CodeEditorWidget
+
+    proj = tmp_path / "mini_proj"
+    proj.mkdir()
+    sent: list[str] = []
+    ide = JarvisLabIdeWidget(on_send_text=sent.append)
+    try:
+        mod_code = (
+            '"""Modulo calcolo."""\n\n'
+            "from __future__ import annotations\n\n\n"
+            "def compute_score(x: int) -> int:\n"
+            "    raw_val = x * 2\n"
+            "    return raw_val + 1\n\n\n"
+            'if __name__ == "__main__":\n'
+            '    print(f"OUT={compute_score(5)}")\n'
+        )
+        mod_path = ide.create_new_file("calc_mod.py", directory=proj, content=mod_code)
+        ed = ide.active_editor()
+        assert isinstance(ed, CodeEditorWidget)
+        assert ed.is_dirty() is False
+
+        # Jedi autocomplete finds local function
+        assert "compute_score" in ed.get_completions("comp")
+
+        # Find & replace marks buffer dirty and syncs live to JARVIS prompt
+        assert ed.replace_all("raw_val", "scaled") == 2
+        assert ed.is_dirty() is True
+        idx = ide._editor_tabs.currentIndex()
+        assert ide._editor_tabs.tabText(idx).startswith("● ")
+        prompt = ide.build_jarvis_prompt("Spiega")
+        assert "scaled" in prompt
+
+        # Lint & run directly inside IDE (auto-saves file)
+        assert ide.lint_active_file(wait=True) == 0
+        assert ed.is_dirty() is False
+        assert ide.run_active_file(wait=True) == 0
+        assert "OUT=11" in ide._last_run_output
+
+        # Create test file and run pytest inside IDE
+        test_code = (
+            "from calc_mod import compute_score\n\n\n"
+            "def test_compute_score() -> None:\n"
+            "    assert compute_score(5) == 11\n"
+        )
+        ide.create_new_file("test_calc_mod.py", directory=proj, content=test_code)
+        assert ide.run_tests(wait=True) == 0
+        assert "1 passed" in ide._last_run_output
+
+        # Explorer filter narrows tree items
+        ide._tree_filter.setText("test_calc")
+        assert ide._file_tree.topLevelItemCount() == 1
+        ide._tree_filter.clear()
+        assert ide._file_tree.topLevelItemCount() == 2
+
+        # /applica extracts code block from last assistant reply
+        ide.append_chat(
+            "assistant",
+            "Ecco la versione:\n```python\ndef ping() -> str:\n    return 'pong'\n```",
+        )
+        assert ide.send_to_jarvis("/applica") == "applied"
+        assert "def ping()" in (ide.active_editor().toPlainText() if ide.active_editor() else "")
+        assert mod_path.is_file()
+    finally:
+        ide.stop_timers()
+        ide.close()
+
+
 

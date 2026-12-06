@@ -1,4 +1,4 @@
-"""100% Opaque Stark Industries / Mark-85 Mechanical Robotics Laboratory IDE."""
+"""100% Opaque Stark Industries / Mark-LVIII Mechanical Robotics Laboratory IDE."""
 
 from __future__ import annotations
 
@@ -6,17 +6,32 @@ import contextlib
 import html
 import math
 import os
+import re
+import shlex
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
 
-from PyQt6.QtCore import QPointF, Qt, QTimer
-from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QRadialGradient, QTextCursor
+from PyQt6.QtCore import QCoreApplication, QPointF, QProcess, QRect, Qt, QTimer
+from PyQt6.QtGui import (
+    QColor,
+    QFont,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QPixmap,
+    QRadialGradient,
+    QShortcut,
+    QTextCursor,
+)
 from PyQt6.QtWidgets import (
+    QComboBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPlainTextEdit,
     QPushButton,
     QSplitter,
@@ -28,10 +43,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from core.file_decoder import convert_file, decode_file, format_size, highlight_code_html
+from core.file_decoder import convert_file, decode_file, format_size
+from ui_components.lab_editor import IDE_TEMPLATES, CodeEditorWidget
 
 _MAX_PROMPT_CHARS = 16_000
 _MAX_IMPORT_FILES = 200
+_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9._\-\[\]<>=!~,]+$")
+_CODE_BLOCK_RE = re.compile(r"```([A-Za-z0-9_+\-]*)\s*\n(.*?)```", re.DOTALL)
 _IGNORED_DIRS = frozenset({
     ".git",
     ".venv",
@@ -88,9 +106,17 @@ class _PcbExplorerFrame(QFrame):
             )
             gold_traces = (
                 ((w - 14, 108), (w - 58, 108), (w - 78, 128), (18, 128)),
-                ((w - 16, max(160, h - 78)), (int(w * 0.52), max(160, h - 78)), (int(w * 0.42), max(140, h - 54)), (18, max(140, h - 54))),
+                (
+                    (w - 16, max(160, h - 78)),
+                    (int(w * 0.52), max(160, h - 78)),
+                    (int(w * 0.42), max(140, h - 54)),
+                    (18, max(140, h - 54)),
+                ),
             )
-            for col, group in ((QColor(14, 165, 233, 38), cyan_traces), (QColor(245, 158, 11, 34), gold_traces)):
+            for col, group in (
+                (QColor(14, 165, 233, 38), cyan_traces),
+                (QColor(245, 158, 11, 34), gold_traces),
+            ):
                 painter.setPen(QPen(col, 1.2))
                 for pts in group:
                     for i in range(len(pts) - 1):
@@ -146,21 +172,25 @@ class LabArcReactorWidget(QWidget):
             cx, cy = self.width() * 0.5, self.height() * 0.5
             r = min(cx, cy) - 3.0
 
-            # Outer machined titanium ring + crimson notch
             painter.setPen(QPen(QColor("#475569"), 2.6))
             painter.setBrush(QColor("#0B0F17"))
             painter.drawEllipse(QPointF(cx, cy), r, r)
 
-            # Rotating Mark-85 titanium-gold armor segments
             painter.save()
             painter.translate(cx, cy)
             painter.rotate(self._phase * 360.0)
             painter.setPen(QPen(QColor("#F59E0B"), 2.4))
             for deg in (0, 90, 180, 270):
-                painter.drawArc(int(-(r - 5)), int(-(r - 5)), int((r - 5) * 2), int((r - 5) * 2), deg * 16, 56 * 16)
+                painter.drawArc(
+                    int(-(r - 5)),
+                    int(-(r - 5)),
+                    int((r - 5) * 2),
+                    int((r - 5) * 2),
+                    deg * 16,
+                    56 * 16,
+                )
             painter.restore()
 
-            # Counter-rotating inner cyan energy coils
             painter.save()
             painter.translate(cx, cy)
             painter.rotate(-self._phase * 360.0)
@@ -172,7 +202,6 @@ class LabArcReactorWidget(QWidget):
                 painter.drawLine(QPointF(x0, y0), QPointF(x1, y1))
             painter.restore()
 
-            # Arc Reactor glowing cyan core
             core_glow = QRadialGradient(cx, cy, 12.0)
             core_glow.setColorAt(0.0, QColor("#E0F7FA"))
             core_glow.setColorAt(0.55, QColor("#00E5FF"))
@@ -191,7 +220,7 @@ class LabArcReactorWidget(QWidget):
 
 
 class JarvisLabIdeWidget(QWidget):
-    """100% Opaque Stark Industries Robotics Engineering IDE: PCB Explorer, Armored Code Bay & Assistant."""
+    """100% Opaque Mark-LVIII Programming IDE: live editor, Jedi, Runner, Pytest, Ruff, Pip & AI."""
 
     def __init__(
         self,
@@ -205,12 +234,20 @@ class JarvisLabIdeWidget(QWidget):
         self._roots: list[Path] = []
         self._decoded_by_path: dict[str, dict] = {}
         self._tab_by_path: dict[str, QWidget] = {}
+        self._project_dir: Path | None = None
+        self._proc: QProcess | None = None
+        self._proc_label = ""
+        self._last_run_exit: int | None = None
+        self._last_run_output = ""
+        self._last_assistant_reply = ""
+        self._bg_cache: QPixmap | None = None
+        self._bg_cache_key: tuple[int, int] | None = None
 
         self.setObjectName("JarvisLabIdeWidget")
         self.setAcceptDrops(True)
         self.setStyleSheet(
             "QWidget#JarvisLabIdeWidget { background: #00060a; color: #8ffcff; } "
-            "QSplitter::handle { background: #0d3347; width: 2px; }"
+            "QSplitter::handle { background: #0d3347; width: 2px; height: 2px; }"
         )
 
         root = QVBoxLayout(self)
@@ -221,7 +258,8 @@ class JarvisLabIdeWidget(QWidget):
             "QPushButton { background: #010d14; color: #8ffcff; "
             "border: 1px solid #1a5c7a; border-radius: 2px; "
             "padding: 3px 8px; font-family: 'Consolas', monospace; font-size: 9.5px; font-weight: bold; } "
-            "QPushButton:hover { background: #021d2b; color: #d8f8ff; border-color: #00d4ff; }"
+            "QPushButton:hover { background: #021d2b; color: #d8f8ff; border-color: #00d4ff; } "
+            "QPushButton:disabled { color: #365768; border-color: #0d3347; }"
         )
 
         main_split = QSplitter(Qt.Orientation.Horizontal, self)
@@ -276,6 +314,13 @@ class JarvisLabIdeWidget(QWidget):
         exp_hdr.addWidget(exp_title)
         exp_hdr.addStretch(1)
 
+        self._new_file_btn = QPushButton("+ Nuovo")
+        self._new_file_btn.setToolTip("Crea un nuovo file dal template selezionato (Ctrl+N)")
+        self._new_file_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._new_file_btn.setStyleSheet(btn_qss)
+        self._new_file_btn.clicked.connect(lambda: self.create_new_file(template=self._template_combo.currentText()))
+        exp_hdr.addWidget(self._new_file_btn)
+
         self._import_btn = QPushButton("+ File")
         self._import_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._import_btn.setStyleSheet(btn_qss)
@@ -295,13 +340,35 @@ class JarvisLabIdeWidget(QWidget):
         exp_hdr.addWidget(self._clear_btn)
         left_lay.addLayout(exp_hdr)
 
-        self._drop_banner = QLabel("Trascina qui file o cartelle\n(binari, sorgenti & documenti)")
+        tmpl_row = QHBoxLayout()
+        tmpl_row.setSpacing(4)
+        self._template_combo = QComboBox()
+        self._template_combo.addItems(list(IDE_TEMPLATES.keys()))
+        self._template_combo.setStyleSheet(
+            "QComboBox { background: #00060a; color: #8ffcff; border: 1px solid #0d3347; "
+            "border-radius: 2px; padding: 2px 6px; font-family: Consolas, monospace; font-size: 9px; } "
+            "QComboBox QAbstractItemView { background: #010d14; color: #8ffcff; selection-background-color: #0d3347; }"
+        )
+        tmpl_row.addWidget(self._template_combo, stretch=1)
+        left_lay.addLayout(tmpl_row)
+
+        self._tree_filter = QLineEdit()
+        self._tree_filter.setPlaceholderText("Filtra file...")
+        self._tree_filter.setClearButtonEnabled(True)
+        self._tree_filter.setStyleSheet(
+            "QLineEdit { background: #00060a; color: #d8f8ff; border: 1px solid #0d3347; "
+            "border-radius: 2px; padding: 3px 6px; font-family: Consolas, monospace; font-size: 9.5px; }"
+        )
+        self._tree_filter.textChanged.connect(lambda _t: self._rebuild_tree())
+        left_lay.addWidget(self._tree_filter)
+
+        self._drop_banner = QLabel("Trascina qui file o cartelle\n(sorgenti modificabili, binari & documenti)")
         self._drop_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._drop_banner.setWordWrap(True)
         self._drop_banner.setStyleSheet(
-            "color: #94A3B8; background: #0B0F17; "
-            "border: 1px dashed #475569; border-radius: 3px; "
-            "padding: 6px; font-family: 'Consolas', monospace; font-size: 9px;"
+            "color: #94A3B8; background: #00060a; "
+            "border: 1px dashed #1a5c7a; border-radius: 2px; "
+            "padding: 5px; font-family: 'Consolas', monospace; font-size: 9px;"
         )
         left_lay.addWidget(self._drop_banner)
 
@@ -311,20 +378,20 @@ class JarvisLabIdeWidget(QWidget):
             "QTreeWidget { background: transparent; color: #F1F5F9; border: 0; "
             "font-family: 'Consolas', monospace; font-size: 10px; } "
             "QTreeWidget::item { padding: 3px 4px; } "
-            "QTreeWidget::item:selected { background: #1B2433; color: #F59E0B; }"
+            "QTreeWidget::item:selected { background: #0d3347; color: #ffb547; }"
         )
         self._file_tree.itemClicked.connect(self._on_tree_item_clicked)
         left_lay.addWidget(self._file_tree, stretch=1)
         mon_split.addWidget(left_frame)
 
-        # Center Solid Armored Code & Decoded Bay
+        # Center Solid Armored Code & Execution Bay
         center_frame = QFrame()
         center_frame.setStyleSheet(
             "QFrame { background: #00060a; border: 1px solid #0d3347; border-radius: 2px; }"
         )
         center_lay = QVBoxLayout(center_frame)
         center_lay.setContentsMargins(8, 6, 8, 6)
-        center_lay.setSpacing(6)
+        center_lay.setSpacing(5)
 
         conv_bar = QHBoxLayout()
         conv_bar.setContentsMargins(2, 0, 2, 0)
@@ -333,7 +400,7 @@ class JarvisLabIdeWidget(QWidget):
         self._lang_badge.setStyleSheet(
             "color: #00E5FF; font-family: 'Consolas', monospace; font-size: 9px; "
             "font-weight: bold; border: 1px solid #0EA5E9; "
-            "border-radius: 3px; padding: 2px 7px; background: #111824;"
+            "border-radius: 2px; padding: 2px 7px; background: #010d14;"
         )
         conv_bar.addWidget(self._lang_badge)
         conv_bar.addStretch(1)
@@ -352,6 +419,94 @@ class JarvisLabIdeWidget(QWidget):
             conv_bar.addWidget(cbtn)
         center_lay.addLayout(conv_bar)
 
+        # Engineering Toolbar: Save, Run, Test, Lint, Stop, Find, Pip
+        code_bar = QHBoxLayout()
+        code_bar.setContentsMargins(2, 0, 2, 0)
+        code_bar.setSpacing(4)
+        self._save_btn = QPushButton("💾 Salva")
+        self._save_btn.setToolTip("Salva file attivo (Ctrl+S)")
+        self._save_btn.clicked.connect(lambda: self.save_active_file())
+
+        self._run_btn = QPushButton("▶ Esegui")
+        self._run_btn.setToolTip("Esegui script attivo (F5)")
+        self._run_btn.clicked.connect(lambda: self.run_active_file())
+
+        self._test_btn = QPushButton("✓ Test")
+        self._test_btn.setToolTip("Esegui pytest sul progetto (Ctrl+Shift+T)")
+        self._test_btn.clicked.connect(lambda: self.run_tests())
+
+        self._lint_btn = QPushButton("⚡ Lint")
+        self._lint_btn.setToolTip("Controlla qualità con ruff")
+        self._lint_btn.clicked.connect(lambda: self.lint_active_file())
+
+        self._stop_btn = QPushButton("■ Stop")
+        self._stop_btn.setToolTip("Termina processo in esecuzione")
+        self._stop_btn.setEnabled(False)
+        self._stop_btn.clicked.connect(self.stop_process)
+
+        self._find_btn = QPushButton("🔍 Trova")
+        self._find_btn.setToolTip("Trova e sostituisci (Ctrl+F)")
+        self._find_btn.clicked.connect(self.toggle_find_bar)
+
+        self._pip_btn = QPushButton("📦 Pip")
+        self._pip_btn.setToolTip("Elenca pacchetti installati nel .venv")
+        self._pip_btn.clicked.connect(lambda: self.list_packages())
+
+        for b in (
+            self._save_btn,
+            self._run_btn,
+            self._test_btn,
+            self._lint_btn,
+            self._stop_btn,
+            self._find_btn,
+            self._pip_btn,
+        ):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(btn_qss)
+            code_bar.addWidget(b)
+        code_bar.addStretch(1)
+        center_lay.addLayout(code_bar)
+
+        # Collapsible Find & Replace Bar
+        self._find_bar = QFrame()
+        self._find_bar.setStyleSheet(
+            "QFrame { background: #010d14; border: 1px solid #1a5c7a; border-radius: 2px; }"
+        )
+        find_lay = QHBoxLayout(self._find_bar)
+        find_lay.setContentsMargins(6, 4, 6, 4)
+        find_lay.setSpacing(4)
+        inp_qss = (
+            "QLineEdit { background: #00060a; color: #d8f8ff; border: 1px solid #0d3347; "
+            "border-radius: 2px; padding: 2px 6px; font-family: Consolas, monospace; font-size: 9.5px; }"
+        )
+        self._find_input = QLineEdit()
+        self._find_input.setPlaceholderText("Cerca...")
+        self._find_input.setStyleSheet(inp_qss)
+        self._find_input.returnPressed.connect(lambda: self.find_in_active(forward=True))
+        find_lay.addWidget(self._find_input, stretch=1)
+
+        self._replace_input = QLineEdit()
+        self._replace_input.setPlaceholderText("Sostituisci con...")
+        self._replace_input.setStyleSheet(inp_qss)
+        find_lay.addWidget(self._replace_input, stretch=1)
+
+        for label, cb in (
+            ("↓", lambda: self.find_in_active(forward=True)),
+            ("↑", lambda: self.find_in_active(forward=False)),
+            ("Sost.", self.replace_in_active),
+            ("Tutti", self.replace_all_in_active),
+            ("✕", lambda: self._find_bar.hide()),
+        ):
+            fb = QPushButton(label)
+            fb.setStyleSheet(btn_qss)
+            fb.clicked.connect(cb)
+            find_lay.addWidget(fb)
+        self._find_bar.hide()
+        center_lay.addWidget(self._find_bar)
+
+        code_split = QSplitter(Qt.Orientation.Vertical, center_frame)
+        code_split.setHandleWidth(3)
+
         self._editor_tabs = QTabWidget()
         self._editor_tabs.setTabsClosable(True)
         self._editor_tabs.setStyleSheet(
@@ -363,14 +518,66 @@ class JarvisLabIdeWidget(QWidget):
         )
         self._editor_tabs.currentChanged.connect(self._on_tab_changed)
         self._editor_tabs.tabCloseRequested.connect(self._close_editor_tab)
-        center_lay.addWidget(self._editor_tabs, stretch=1)
+        code_split.addWidget(self._editor_tabs)
         self._add_welcome_tab()
+
+        # Terminal / Runner Output Bay
+        term_frame = QFrame()
+        term_frame.setStyleSheet(
+            "QFrame { background: #010d14; border: 1px solid #0d3347; border-radius: 2px; }"
+        )
+        term_lay = QVBoxLayout(term_frame)
+        term_lay.setContentsMargins(6, 4, 6, 4)
+        term_lay.setSpacing(4)
+        term_hdr = QHBoxLayout()
+        term_hdr.setSpacing(6)
+        term_lbl = QLabel("TERMINALE // OUTPUT")
+        term_lbl.setStyleSheet(
+            "color: #00d4ff; font-family: Consolas, monospace; font-size: 9px; "
+            "font-weight: bold; letter-spacing: 0.08em; border: 0; background: transparent;"
+        )
+        term_hdr.addWidget(term_lbl)
+        term_hdr.addStretch(1)
+        term_clear = QPushButton("Pulisci Output")
+        term_clear.setStyleSheet(btn_qss)
+        term_clear.clicked.connect(lambda: self._terminal_output.clear())
+        term_hdr.addWidget(term_clear)
+        term_lay.addLayout(term_hdr)
+
+        self._terminal_output = QPlainTextEdit()
+        self._terminal_output.setReadOnly(True)
+        self._terminal_output.setFont(QFont("Consolas", 9))
+        self._terminal_output.setPlaceholderText("Output esecuzione script, pytest, ruff e pip...")
+        self._terminal_output.setStyleSheet(
+            "QPlainTextEdit { background: #00060a; color: #8ffcff; border: 1px solid #0d3347; "
+            "padding: 4px 6px; font-family: Consolas, monospace; font-size: 9.5px; }"
+        )
+        term_lay.addWidget(self._terminal_output, stretch=1)
+
+        self._terminal_input = QLineEdit()
+        self._terminal_input.setPlaceholderText(
+            "Comando terminale o /pip install <pacchetto> (premi Invio)..."
+        )
+        self._terminal_input.setStyleSheet(inp_qss)
+        self._terminal_input.returnPressed.connect(self._submit_terminal_input)
+        term_lay.addWidget(self._terminal_input)
+        code_split.addWidget(term_frame)
+        code_split.setSizes([420, 145])
+        center_lay.addWidget(code_split, stretch=1)
+
+        self._editor_status_lbl = QLabel("Ln 1, Col 1 · UTF-8 · PRONTO · Ctrl+Spazio autocomplete")
+        self._editor_status_lbl.setStyleSheet(
+            "color: #4a8fa3; font-family: Consolas, monospace; font-size: 9px; "
+            "border: 0; background: transparent; padding: 1px 2px;"
+        )
+        center_lay.addWidget(self._editor_status_lbl)
+
         mon_split.addWidget(center_frame)
-        mon_split.setSizes([240, 560])
+        mon_split.setSizes([245, 575])
         monitor_outer.addWidget(mon_split, stretch=1)
         main_split.addWidget(monitor_bezel)
 
-        # Right Solid Armored Engineering Assistant Bay (Top Log+Chat | Bottom MK-85 Reactor+Input)
+        # Right Solid Armored Engineering Assistant Bay
         right_frame = QFrame()
         right_frame.setObjectName("LabSidebarAssistant")
         right_frame.setStyleSheet(
@@ -404,7 +611,7 @@ class JarvisLabIdeWidget(QWidget):
             "border: 1px solid #0d3347; border-left: 3px solid #ffb547; border-radius: 2px; "
             "padding: 4px 6px; font-family: 'Consolas', monospace; font-size: 9.5px; }"
         )
-        self.append_console_log("SYS: Stark Engineering Bay online · In attesa di input.")
+        self.append_console_log("SYS: Stark Engineering Bay online · Editor & Runner pronti.")
         right_lay.addWidget(self._console_view)
 
         qa_row = QHBoxLayout()
@@ -441,7 +648,7 @@ class JarvisLabIdeWidget(QWidget):
 
         input_col = QVBoxLayout()
         input_col.setSpacing(3)
-        slash_hint = QLabel("Invio = spedisci · Shift+Invio = a capo · /convert md /albero /mcp /agenti")
+        slash_hint = QLabel("Invio = spedisci · /run /test /lint /save /pip /applica /convert /albero")
         slash_hint.setWordWrap(True)
         slash_hint.setStyleSheet(
             "color: #94A3B8; font-family: 'Consolas', monospace; font-size: 8px; "
@@ -478,29 +685,76 @@ class JarvisLabIdeWidget(QWidget):
         right_lay.addLayout(bottom_row)
 
         main_split.addWidget(right_frame)
-        main_split.setSizes([760, 340])
+        main_split.setSizes([780, 340])
         root.addWidget(main_split, stretch=1)
 
+        # IDE Keyboard Shortcuts scoped to this widget tree
+        self._setup_shortcuts()
+
+    def _setup_shortcuts(self) -> None:
+        ctx = Qt.ShortcutContext.WidgetWithChildrenShortcut
+        bindings: list[tuple[str | Qt.Key, Callable[[], None]]] = [
+            ("Ctrl+S", lambda: self.save_active_file()),
+            (Qt.Key.Key_F5, lambda: self.run_active_file()),
+            ("Ctrl+Shift+T", lambda: self.run_tests()),
+            ("Ctrl+F", self.toggle_find_bar),
+            ("Ctrl+N", lambda: self.create_new_file(template=self._template_combo.currentText())),
+        ]
+        self._shortcuts: list[QShortcut] = []
+        for key, fn in bindings:
+            sc = QShortcut(QKeySequence(key), self)
+            sc.setContext(ctx)
+            sc.activated.connect(fn)
+            self._shortcuts.append(sc)
+
+    def _ensure_bg_cache(self, iw: int, ih: int) -> QPixmap:
+        key = (iw, ih)
+        if self._bg_cache is not None and self._bg_cache_key == key:
+            return self._bg_cache
+        pm = QPixmap(iw, ih)
+        pm.fill(QColor("#00060a"))
+        painter = QPainter(pm)
+        if painter.isActive():
+            try:
+                painter.setPen(QPen(QColor(0, 212, 255, 18), 1.0))
+                for gx in range(0, iw, 40):
+                    painter.drawLine(gx, 0, gx, ih)
+                for gy in range(0, ih, 40):
+                    painter.drawLine(0, gy, iw, gy)
+                blen = 18
+                painter.setPen(QPen(QColor("#00d4ff"), 1.8))
+                for cx_b, cy_b, dx, dy in (
+                    (4, 4, 1, 1),
+                    (iw - 4, 4, -1, 1),
+                    (4, ih - 4, 1, -1),
+                    (iw - 4, ih - 4, -1, -1),
+                ):
+                    painter.drawLine(cx_b, cy_b, cx_b + dx * blen, cy_b)
+                    painter.drawLine(cx_b, cy_b, cx_b, cy_b + dy * blen)
+            finally:
+                painter.end()
+        self._bg_cache = pm
+        self._bg_cache_key = key
+        return pm
+
     def paintEvent(self, event) -> None:
+        iw, ih = max(1, self.width()), max(1, self.height())
+        bg = self._ensure_bg_cache(iw, ih)
         painter = QPainter(self)
-        try:
-            w, h = self.width(), self.height()
-            painter.fillRect(0, 0, w, h, QColor("#00060a"))
-            painter.setPen(QPen(QColor(0, 212, 255, 18), 1.0))
-            for gx in range(0, w, 40):
-                painter.drawLine(gx, 0, gx, h)
-            for gy in range(0, h, 40):
-                painter.drawLine(0, gy, w, gy)
-            blen = 18
-            painter.setPen(QPen(QColor("#00d4ff"), 1.8))
-            for cx_b, cy_b, dx, dy in ((4, 4, 1, 1), (w - 4, 4, -1, 1), (4, h - 4, 1, -1), (w - 4, h - 4, -1, -1)):
-                painter.drawLine(cx_b, cy_b, cx_b + dx * blen, cy_b)
-                painter.drawLine(cx_b, cy_b, cx_b, cy_b + dy * blen)
-        finally:
-            painter.end()
+        if painter.isActive():
+            try:
+                dirty = (
+                    event.rect()
+                    if event is not None and not event.rect().isNull()
+                    else QRect(0, 0, iw, ih)
+                )
+                painter.drawPixmap(dirty, bg, dirty)
+            finally:
+                painter.end()
         super().paintEvent(event)
 
     def stop_timers(self) -> None:
+        self.stop_process()
         if hasattr(self, "arc_reactor"):
             self.arc_reactor.stop_timer()
 
@@ -509,17 +763,17 @@ class JarvisLabIdeWidget(QWidget):
         self._welcome_widget.setReadOnly(True)
         self._welcome_widget.setFont(QFont("Consolas", 10))
         self._welcome_widget.setStyleSheet(
-            "QPlainTextEdit { background: #0B0F17; color: #F1F5F9; border: 0; padding: 12px; }"
+            "QPlainTextEdit { background: #00060a; color: #8ffcff; border: 0; padding: 12px; }"
         )
         self._welcome_widget.setPlainText(
-            "LABORATORIO IDE // STARK ENGINEERING BAY\n"
-            "=========================================\n\n"
+            "LABORATORIO IDE // MARK LVIII ENGINEERING BAY\n"
+            "==============================================\n\n"
+            "• Clicca '+ Nuovo' (Ctrl+N) per creare file Python, Test Pytest, PyQt6, HTML/JS o JSON.\n"
             "• Trascina file singoli, multipli o intere cartelle con sottocartelle.\n"
-            "• I file binari (PDF, DOCX, XLSX, PPTX, ZIP, SQLite, Immagini, EXE/BIN)\n"
-            "  vengono decodificati automaticamente.\n"
-            "• I sorgenti hanno evidenziazione della sintassi automatica.\n"
-            "• Premi INVIO nella casella a destra per parlare subito con J.A.R.V.I.S.\n"
-            "  (Shift+Invio per andare a capo) oppure usa /convert md, /albero, /mcp, /agenti.\n"
+            "• Editor live: numeri di riga, evidenziatore sintattico, indentazione smart, Ctrl+Spazio.\n"
+            "• Toolbar esecuzione: 💾 Salva (Ctrl+S), ▶ Esegui (F5), ✓ Test (Ctrl+Shift+T), ⚡ Lint, 📦 Pip.\n"
+            "• I file binari (PDF, DOCX, XLSX, PPTX, ZIP, SQLite, Immagini, EXE/BIN) restano decodificati.\n"
+            "• Comandi rapidi in chat: /run, /test, /lint, /save, /pip list, /applica, /convert md, /albero.\n"
         )
         self._editor_tabs.addTab(self._welcome_widget, "Benvenuto")
 
@@ -558,6 +812,8 @@ class JarvisLabIdeWidget(QWidget):
             elif p.is_dir():
                 if p not in self._roots:
                     self._roots.append(p)
+                if self._project_dir is None:
+                    self._project_dir = p
                 for root_dir, dirnames, filenames in os.walk(p):
                     dirnames[:] = sorted(
                         d for d in dirnames if d.casefold() not in _IGNORED_DIRS
@@ -567,6 +823,89 @@ class JarvisLabIdeWidget(QWidget):
                         if len(collected) >= _MAX_IMPORT_FILES:
                             return collected
         return collected
+
+    def _default_project_dir(self) -> Path:
+        if self._roots:
+            return self._roots[0]
+        if self._project_dir is not None and self._project_dir.exists():
+            return self._project_dir
+        key = self._active_file_key()
+        if key:
+            return Path(key).parent
+        if self._files:
+            return self._files[0].parent
+        fallback = Path(__file__).resolve().parent.parent / "memory" / "lab_projects"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+    def create_new_file(
+        self,
+        name: str | None = None,
+        template: str = "Python Script",
+        *,
+        directory: Path | None = None,
+        content: str | None = None,
+    ) -> Path:
+        """Create a new source file on disk from template/content and open it in the editor."""
+        base_name, tmpl_body = IDE_TEMPLATES.get(template, IDE_TEMPLATES["File Vuoto"])
+        target_name = str(name or base_name).strip() or base_name
+        target_dir = (directory or self._default_project_dir()).expanduser().resolve()
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        dest = target_dir / target_name
+        if name is None and dest.exists():
+            stem, suffix = dest.stem, dest.suffix
+            idx = 1
+            while (target_dir / f"{stem}_{idx}{suffix}").exists():
+                idx += 1
+            dest = target_dir / f"{stem}_{idx}{suffix}"
+
+        body = tmpl_body if content is None else str(content)
+        dest.write_text(body, encoding="utf-8")
+        self._project_dir = target_dir
+        self.import_files([dest])
+        widget = self._tab_by_path.get(str(dest.resolve()))
+        if widget is not None:
+            self._editor_tabs.setCurrentWidget(widget)
+            if isinstance(widget, CodeEditorWidget):
+                widget.setFocus()
+        self.append_console_log(f"SYS: Creato file {dest.name}.")
+        return dest
+
+    def save_active_file(self) -> Path | None:
+        """Persist active CodeEditorWidget buffer to disk and clear its dirty marker."""
+        key = self._active_file_key()
+        if not key:
+            self._status_lbl.setText("Nessun file aperto da salvare.")
+            return None
+        widget = self._tab_by_path.get(key)
+        if not isinstance(widget, CodeEditorWidget):
+            self._status_lbl.setText("Il tab attivo è in sola lettura (file binario).")
+            return None
+        path = Path(key)
+        path.write_text(widget.toPlainText(), encoding="utf-8")
+        widget.mark_saved()
+        self._decoded_by_path[key] = decode_file(path)
+        self._refresh_tab_title(widget, dirty=False)
+        self._refresh_status()
+        self._update_editor_status()
+        self.append_console_log(f"SYS: Salvato {path.name}.")
+        return path
+
+    def _save_all_dirty_editors(self) -> int:
+        saved = 0
+        for key, widget in list(self._tab_by_path.items()):
+            if isinstance(widget, CodeEditorWidget) and widget.is_dirty():
+                p = Path(key)
+                p.write_text(widget.toPlainText(), encoding="utf-8")
+                widget.mark_saved()
+                self._decoded_by_path[key] = decode_file(p)
+                self._refresh_tab_title(widget, dirty=False)
+                saved += 1
+        if saved:
+            self._refresh_status()
+            self._update_editor_status()
+        return saved
 
     def import_files(self, paths: list[str | Path]) -> list[Path]:
         """Import files and/or folders recursively into the IDE tree and open editor tabs."""
@@ -604,6 +943,7 @@ class JarvisLabIdeWidget(QWidget):
             self._editor_tabs.setCurrentWidget(first_widget)
         self._refresh_status()
         self._update_active_badge()
+        self._update_editor_status()
         if added:
             self.append_console_log(f"SYS: Importati {len(added)} file nel Laboratorio IDE.")
         return added
@@ -611,6 +951,7 @@ class JarvisLabIdeWidget(QWidget):
     def _rebuild_tree(self) -> None:
         self._file_tree.clear()
         folder_nodes: dict[Path, QTreeWidgetItem] = {}
+        query = self._tree_filter.text().strip().casefold() if hasattr(self, "_tree_filter") else ""
 
         def ensure_dir_node(dir_path: Path, root_anchor: Path | None) -> QTreeWidgetItem | None:
             if root_anchor is None:
@@ -636,6 +977,8 @@ class JarvisLabIdeWidget(QWidget):
             return item
 
         for p in self._files:
+            if query and query not in p.name.casefold() and query not in str(p).casefold():
+                continue
             anchor = next((r for r in self._roots if p.is_relative_to(r)), None)
             size_txt = format_size(self._decoded_by_path.get(str(p), {}).get("size_bytes", 0))
             node = QTreeWidgetItem([f"📄 {p.name} ({size_txt})"])
@@ -657,23 +1000,20 @@ class JarvisLabIdeWidget(QWidget):
         decoded = decode_file(path)
         self._decoded_by_path[key] = decoded
 
-        if not decoded["is_binary"] and decoded["language"] != "Text":
-            view: QWidget = QTextBrowser()
-            view.setOpenExternalLinks(False)
-            view.setStyleSheet(
-                "QTextBrowser { background: #0B0F17; color: #F1F5F9; border: 0; } "
-                "QScrollBar:vertical { background: #0B0F17; width: 5px; } "
-                "QScrollBar::handle:vertical { background: #475569; border-radius: 2px; }"
-            )
-            view.setHtml(highlight_code_html(decoded["text"], decoded["language"]))
+        if not decoded["is_binary"]:
+            editor = CodeEditorWidget(language=decoded["language"], file_path=path)
+            editor.set_text_initial(decoded["text"])
+            editor.cursor_position_changed.connect(lambda _ln, _col, w=editor: self._on_editor_cursor(w))
+            editor.dirty_changed.connect(lambda dirty, w=editor: self._refresh_tab_title(w, dirty=dirty))
+            view: QWidget = editor
         else:
             plain = QPlainTextEdit()
             plain.setReadOnly(True)
             plain.setFont(QFont("Consolas", 10))
             plain.setStyleSheet(
-                "QPlainTextEdit { background: #0B0F17; color: #F1F5F9; border: 0; padding: 8px; } "
-                "QScrollBar:vertical { background: #0B0F17; width: 5px; } "
-                "QScrollBar::handle:vertical { background: #475569; border-radius: 2px; }"
+                "QPlainTextEdit { background: #00060a; color: #F1F5F9; border: 0; padding: 8px; } "
+                "QScrollBar:vertical { background: #010d14; width: 5px; } "
+                "QScrollBar::handle:vertical { background: #1a5c7a; border-radius: 2px; }"
             )
             plain.setPlainText(decoded["text"])
             view = plain
@@ -682,6 +1022,37 @@ class JarvisLabIdeWidget(QWidget):
         self._tab_by_path[key] = view
         self._editor_tabs.addTab(view, path.name)
         return view
+
+    def _refresh_tab_title(self, widget: QWidget, *, dirty: bool) -> None:
+        idx = self._editor_tabs.indexOf(widget)
+        if idx == -1:
+            return
+        key = str(widget.property("jarvis_file_path") or "")
+        base = Path(key).name if key else self._editor_tabs.tabText(idx).lstrip("● ")
+        self._editor_tabs.setTabText(idx, f"● {base}" if dirty else base)
+        if self._editor_tabs.currentWidget() is widget:
+            self._update_editor_status()
+
+    def _on_editor_cursor(self, widget: CodeEditorWidget) -> None:
+        if self._editor_tabs.currentWidget() is widget:
+            self._update_editor_status()
+
+    def _update_editor_status(self) -> None:
+        if not hasattr(self, "_editor_status_lbl"):
+            return
+        current = self._editor_tabs.currentWidget()
+        key = self._active_file_key()
+        info = self._decoded_by_path.get(key or "")
+        lang = info.get("language", "PRONTO") if info else "PRONTO"
+        if isinstance(current, CodeEditorWidget):
+            cur = current.textCursor()
+            ln, col = cur.blockNumber() + 1, cur.columnNumber() + 1
+            state = "Modificato" if current.is_dirty() else "Salvato"
+            self._editor_status_lbl.setText(
+                f"Ln {ln}, Col {col} · UTF-8 · {lang} · {state} · Ctrl+Spazio autocomplete"
+            )
+        else:
+            self._editor_status_lbl.setText(f"Ln 1, Col 1 · Solo lettura · {lang}")
 
     def _on_tree_item_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
         key = str(item.data(0, Qt.ItemDataRole.UserRole) or "")
@@ -697,8 +1068,12 @@ class JarvisLabIdeWidget(QWidget):
 
     def _on_tab_changed(self, _index: int) -> None:
         self._update_active_badge()
+        self._update_editor_status()
+        self._refresh_status()
 
     def _update_active_badge(self) -> None:
+        if not hasattr(self, "_lang_badge"):
+            return
         key = self._active_file_key()
         info = self._decoded_by_path.get(key or "")
         if info is None:
@@ -713,6 +1088,11 @@ class JarvisLabIdeWidget(QWidget):
         val = str(current.property("jarvis_file_path") or "")
         return val or None
 
+    def active_editor(self) -> CodeEditorWidget | None:
+        """Return the active CodeEditorWidget if a text/source buffer is focused."""
+        current = self._editor_tabs.currentWidget()
+        return current if isinstance(current, CodeEditorWidget) else None
+
     def _close_editor_tab(self, index: int) -> None:
         w = self._editor_tabs.widget(index)
         if w is None or w is self._welcome_widget:
@@ -725,6 +1105,7 @@ class JarvisLabIdeWidget(QWidget):
         if self._editor_tabs.count() == 0:
             self._add_welcome_tab()
         self._update_active_badge()
+        self._update_editor_status()
 
     def _browse_files(self) -> None:
         chosen, _ = QFileDialog.getOpenFileNames(
@@ -746,6 +1127,8 @@ class JarvisLabIdeWidget(QWidget):
             self.import_files([folder])
 
     def _refresh_status(self) -> None:
+        if not hasattr(self, "_status_lbl") or not hasattr(self, "_hdr_metrics_lbl"):
+            return
         total_bytes = 0
         for p in self._files:
             with contextlib.suppress(OSError):
@@ -776,6 +1159,255 @@ class JarvisLabIdeWidget(QWidget):
         self._add_welcome_tab()
         self._refresh_status()
         self._update_active_badge()
+        self._update_editor_status()
+
+    # ── Find & Replace ──────────────────────────────────────────────────────
+
+    def toggle_find_bar(self) -> None:
+        show = not self._find_bar.isVisible()
+        self._find_bar.setVisible(show)
+        if show:
+            ed = self.active_editor()
+            if ed is not None:
+                sel = ed.textCursor().selectedText()
+                if sel and "\u2029" not in sel:
+                    self._find_input.setText(sel)
+            self._find_input.setFocus()
+            self._find_input.selectAll()
+
+    def find_in_active(self, *, forward: bool = True) -> bool:
+        ed = self.active_editor()
+        if ed is None:
+            return False
+        return ed.find_text(self._find_input.text(), forward=forward)
+
+    def replace_in_active(self) -> bool:
+        ed = self.active_editor()
+        if ed is None:
+            return False
+        return ed.replace_current(self._find_input.text(), self._replace_input.text())
+
+    def replace_all_in_active(self) -> int:
+        ed = self.active_editor()
+        if ed is None:
+            return 0
+        count = ed.replace_all(self._find_input.text(), self._replace_input.text())
+        self.append_terminal_line(f"SYS: Sostituite {count} occorrenze.")
+        return count
+
+    # ── Async Process Runner (Python, Pytest, Ruff, Pip, Terminal) ─────────
+
+    def _python_executable(self) -> str:
+        root_dir = Path(__file__).resolve().parent.parent
+        venv_py = root_dir / ".venv" / ("Scripts" if os.name == "nt" else "bin") / (
+            "python.exe" if os.name == "nt" else "python"
+        )
+        if venv_py.is_file():
+            return str(venv_py)
+        return sys.executable
+
+    def append_terminal_line(self, text: str) -> None:
+        self._terminal_output.appendPlainText(str(text))
+        self._terminal_output.moveCursor(QTextCursor.MoveOperation.End)
+
+    def stop_process(self) -> None:
+        proc = self._proc
+        if proc is not None and proc.state() != QProcess.ProcessState.NotRunning:
+            proc.kill()
+            proc.waitForFinished(1500)
+            self.append_terminal_line("■ Processo terminato manualmente.")
+        self._stop_btn.setEnabled(False)
+
+    def _on_proc_output(self) -> None:
+        if self._proc is None:
+            return
+        raw = bytes(self._proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+        if raw:
+            self._last_run_output += raw
+            self._terminal_output.moveCursor(QTextCursor.MoveOperation.End)
+            self._terminal_output.insertPlainText(raw)
+            self._terminal_output.moveCursor(QTextCursor.MoveOperation.End)
+
+    def _on_proc_finished(self, exit_code: int, _exit_status: QProcess.ExitStatus) -> None:
+        self._on_proc_output()
+        self._last_run_exit = int(exit_code)
+        self._stop_btn.setEnabled(False)
+        badge = "OK" if exit_code == 0 else f"EXIT {exit_code}"
+        self.append_terminal_line(f"─── [{self._proc_label}] completato ({badge}) ───")
+        self.append_console_log(f"SYS: {self._proc_label} -> {badge}")
+
+    def _start_process(
+        self,
+        program: str,
+        args: list[str],
+        cwd: Path,
+        *,
+        label: str,
+        wait: bool = False,
+    ) -> int | None:
+        self.stop_process()
+        self._last_run_exit = None
+        self._last_run_output = ""
+        self._proc_label = label
+
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.setWorkingDirectory(str(cwd))
+        proc.readyReadStandardOutput.connect(self._on_proc_output)
+        proc.finished.connect(self._on_proc_finished)
+        self._proc = proc
+
+        self.append_terminal_line(f"$ {label}")
+        self._stop_btn.setEnabled(True)
+        proc.start(program, args)
+        if not proc.waitForStarted(3000):
+            err = proc.errorString()
+            self._stop_btn.setEnabled(False)
+            self.append_terminal_line(f"ERR: Avvio fallito: {err}")
+            self._last_run_exit = 1
+            return 1
+
+        if wait:
+            while proc.state() != QProcess.ProcessState.NotRunning:
+                proc.waitForFinished(100)
+                QCoreApplication.processEvents()
+            self._on_proc_output()
+            return self._last_run_exit
+        return None
+
+    def run_active_file(self, *, wait: bool = False) -> int | None:
+        """Save if needed and execute the active script in the integrated terminal."""
+        self.save_active_file()
+        key = self._active_file_key()
+        if not key:
+            self.append_terminal_line("ERR: Apri prima un file da eseguire.")
+            return None
+        path = Path(key)
+        ext = path.suffix.casefold()
+        py = self._python_executable()
+
+        if ext == ".py":
+            return self._start_process(py, [str(path)], path.parent, label=f"python {path.name}", wait=wait)
+        if ext in {".js", ".mjs"}:
+            return self._start_process("node", [str(path)], path.parent, label=f"node {path.name}", wait=wait)
+        if ext == ".ps1":
+            return self._start_process(
+                "pwsh", ["-NoProfile", "-File", str(path)], path.parent, label=f"pwsh {path.name}", wait=wait
+            )
+        if ext == ".json":
+            return self._start_process(
+                py, ["-m", "json.tool", str(path)], path.parent, label=f"json.tool {path.name}", wait=wait
+            )
+        self.append_terminal_line(f"INFO: Nessun runner automatico configurato per estensione '{ext}'.")
+        return None
+
+    def run_tests(self, *, wait: bool = False) -> int | None:
+        """Save dirty editors and run pytest on the active test file or project root."""
+        self._save_all_dirty_editors()
+        key = self._active_file_key()
+        if key:
+            p = Path(key)
+            target = p if p.name.startswith("test_") else p.parent
+            cwd = p.parent
+        else:
+            cwd = self._default_project_dir()
+            target = cwd
+        py = self._python_executable()
+        return self._start_process(
+            py, ["-m", "pytest", str(target), "--tb=short"], cwd, label=f"pytest {target.name}", wait=wait
+        )
+
+    def lint_active_file(self, *, fix: bool = False, wait: bool = False) -> int | None:
+        """Save active file and run ruff check (optionally with --fix)."""
+        self.save_active_file()
+        key = self._active_file_key()
+        if not key:
+            self.append_terminal_line("ERR: Apri prima un file da analizzare con ruff.")
+            return None
+        path = Path(key)
+        py = self._python_executable()
+        args = ["-m", "ruff", "check"]
+        if fix:
+            args.append("--fix")
+        args.append(str(path))
+        return self._start_process(py, args, path.parent, label=f"ruff {'fix' if fix else 'check'} {path.name}", wait=wait)
+
+    def install_package(self, package: str, *, wait: bool = False) -> int | None:
+        """Install a Python package cleanly inside the project's .venv."""
+        clean_pkg = str(package or "").strip()
+        if not clean_pkg or not _PKG_NAME_RE.match(clean_pkg):
+            self.append_terminal_line(f"ERR: Nome pacchetto non valido: {clean_pkg!r}")
+            return 1
+        py = self._python_executable()
+        cwd = self._default_project_dir()
+        return self._start_process(
+            py, ["-m", "pip", "install", clean_pkg], cwd, label=f"pip install {clean_pkg}", wait=wait
+        )
+
+    def list_packages(self, *, wait: bool = False) -> int | None:
+        """List installed packages inside the project's .venv."""
+        py = self._python_executable()
+        cwd = self._default_project_dir()
+        return self._start_process(py, ["-m", "pip", "list"], cwd, label="pip list (.venv)", wait=wait)
+
+    def _submit_terminal_input(self) -> None:
+        cmd = self._terminal_input.text().strip()
+        self._terminal_input.clear()
+        if cmd:
+            self.run_terminal_command(cmd)
+
+    def run_terminal_command(self, cmd: str, *, wait: bool = False) -> int | None:
+        """Execute a terminal line command or /pip helper inside the project directory."""
+        clean = str(cmd or "").strip()
+        if not clean:
+            return None
+        low = clean.casefold()
+        if low.startswith(("/pip ", "pip ")):
+            parts = clean.split()
+            if len(parts) >= 3 and parts[1].casefold() == "install":
+                return self.install_package(parts[2], wait=wait)
+            if len(parts) >= 2 and parts[1].casefold() == "list":
+                return self.list_packages(wait=wait)
+        cwd = self._default_project_dir()
+        if os.name == "nt":
+            return self._start_process("cmd.exe", ["/c", clean], cwd, label=clean, wait=wait)
+        parts = shlex.split(clean)
+        if not parts:
+            return None
+        return self._start_process(parts[0], parts[1:], cwd, label=clean, wait=wait)
+
+    # ── AI Context, Apply Code, Convert & Slash Commands ────────────────────
+
+    def apply_code_from_text(self, markdown_text: str) -> bool:
+        """Extract the first fenced code block from AI output and insert/apply it to an editor."""
+        m = _CODE_BLOCK_RE.search(str(markdown_text or ""))
+        if not m:
+            self.append_terminal_line("INFO: Nessun blocco ``` trovato nella risposta da applicare.")
+            return False
+        lang_hint = (m.group(1) or "").strip().casefold()
+        code = m.group(2)
+        ed = self.active_editor()
+        if ed is not None:
+            cur = ed.textCursor()
+            cur.beginEditBlock()
+            cur.select(QTextCursor.SelectionType.Document)
+            cur.insertText(code)
+            cur.endEditBlock()
+            self.append_console_log("SYS: Codice applicato all'editor attivo (salva con Ctrl+S).")
+            return True
+
+        ext_map = {
+            "python": ".py",
+            "py": ".py",
+            "javascript": ".js",
+            "js": ".js",
+            "html": ".html",
+            "css": ".css",
+            "json": ".json",
+        }
+        ext = ext_map.get(lang_hint, ".py")
+        self.create_new_file(name=f"jarvis_generated{ext}", content=code)
+        return True
 
     def convert_active_file(self, target_format: str = "md", output_dir: Path | None = None) -> Path | None:
         """Convert the currently active (or first imported) file into `.md`, `.txt`, `.json`, or `.html`."""
@@ -830,8 +1462,13 @@ class JarvisLabIdeWidget(QWidget):
         sections: list[str] = []
         budget = _MAX_PROMPT_CHARS
         for p in ordered:
-            decoded = self._decoded_by_path.get(str(p.resolve())) or decode_file(p)
-            body_full = str(decoded.get("text") or "")
+            key = str(p.resolve())
+            decoded = self._decoded_by_path.get(key) or decode_file(p)
+            tab_w = self._tab_by_path.get(key)
+            if isinstance(tab_w, CodeEditorWidget):
+                body_full = tab_w.toPlainText()
+            else:
+                body_full = str(decoded.get("text") or "")
             header = (
                 f"=== FILE: {p.name} ({p}) [{decoded.get('kind')} · {decoded.get('language')}] ===\n"
             )
@@ -871,6 +1508,8 @@ class JarvisLabIdeWidget(QWidget):
         clean = str(text or "").strip()
         if not clean:
             return
+        if role == "assistant":
+            self._last_assistant_reply = clean
         ts = time.strftime("%H:%M")
         body = html.escape(clean).replace("\n", "<br>")
         if role == "user":
@@ -911,6 +1550,7 @@ class JarvisLabIdeWidget(QWidget):
     def clear_chat(self) -> None:
         """Clear messages inside the IDE chat view."""
         self._chat_view.clear()
+        self._last_assistant_reply = ""
 
     def send_to_jarvis(self, instruction: str) -> str | None:
         raw = str(instruction or "").strip()
@@ -941,6 +1581,37 @@ class JarvisLabIdeWidget(QWidget):
             self._status_lbl.setText(info)
             self.append_chat("assistant", info)
             return info
+        if low == "/save":
+            p = self.save_active_file()
+            return str(p) if p is not None else None
+        if low == "/run":
+            self.run_active_file()
+            return "run"
+        if low == "/test":
+            self.run_tests()
+            return "test"
+        if low in {"/lint", "/format", "/fix"}:
+            self.lint_active_file(fix=(low in {"/format", "/fix"}))
+            return "lint"
+        if low.startswith("/new"):
+            _, _, arg_name = raw.partition(" ")
+            created = self.create_new_file(
+                name=arg_name.strip() or None,
+                template=self._template_combo.currentText(),
+            )
+            return str(created)
+        if low.startswith("/pip"):
+            parts = raw.split()
+            if len(parts) >= 3 and parts[1].casefold() == "install":
+                self.install_package(parts[2])
+                return f"pip install {parts[2]}"
+            self.list_packages()
+            return "pip list"
+        if low.startswith("/applica"):
+            _, _, arg = raw.partition(" ")
+            source_text = arg.strip() or self._last_assistant_reply
+            ok = self.apply_code_from_text(source_text)
+            return "applied" if ok else None
 
         expanded_map = {
             "/plan": "Crea un piano tecnico dettagliato passo-passo basato sui file importati.",
