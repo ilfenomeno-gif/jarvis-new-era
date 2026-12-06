@@ -198,3 +198,56 @@ def test_lab_isolated_chats_enter_submit_3d_ui_and_watchdog(monkeypatch):
         hud.close()
 
 
+def test_mark58_deck_layout_states_gauges_dock_and_drop(monkeypatch):
+    """Verify Mark-LVIII Deck panels, reactive SPEAKING/MUTED states, gauges & bottom dock actions."""
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    sys_actions: list[str] = []
+    hud = NativeJarvisHud(on_system_action=sys_actions.append)
+    try:
+        assert hud.m58_header is not None
+        assert hud.m58_dock is not None
+        assert hud.deck_canvas is not None
+        assert set(hud.m58_gauges) == {"CPU", "MEMORY", "GPU", "DISK"}
+
+        hud.update_stats({"cpu": 10, "ram": 72, "gpu": 13, "disk": 99, "net": 146_000})
+        assert hud.m58_gauges["CPU"]._text == "10%"
+        assert hud.m58_gauges["MEMORY"]._text == "72%"
+        assert hud.m58_gauges["GPU"]._text == "13%"
+        assert hud.m58_gauges["DISK"]._text == "99%"
+
+        hud.set_state("SPEAKING")
+        assert hud.deck_canvas.speaking is True and hud.deck_canvas.muted is False
+        assert "MIC ACTIVE" in hud._mic_toggle_btn.text()
+
+        hud.set_state("MUTED")
+        assert hud.deck_canvas.muted is True and hud.deck_canvas.speaking is False
+        assert "MIC MUTED" in hud._mic_toggle_btn.text()
+
+        # RADAR & ROUTINES header toggles
+        hud._win_radar_btn.click()
+        assert hud._win_radar_stack.currentIndex() == 1
+        hud._routines_btn.click()
+        assert hud._tasks_routines_stack.currentIndex() == 1
+
+        # Bottom dock drives BOARD, IDE, CONTROLS, MUTE, INTERRUPT & setup actions
+        hud.m58_dock.buttons["board"].click()
+        assert hud._active_page == "whiteboard"
+        hud.m58_dock.buttons["ide"].click()
+        assert hud._active_page == "lab"
+        hud.m58_dock.buttons["controls"].click()
+        assert hud._active_page == "cockpit"
+        hud.m58_dock.buttons["controls"].click()
+        assert hud._right_panel.isHidden() is False
+
+        hud._mic_toggle_btn.click()
+        hud._interrupt_btn.click()
+        assert sys_actions[-2:] == ["mute", "interrupt"]
+    finally:
+        hud.stop_timers()
+        hud.close()
+
+
+

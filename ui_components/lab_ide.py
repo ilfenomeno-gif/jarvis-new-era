@@ -72,8 +72,8 @@ class _PcbExplorerFrame(QFrame):
         super().__init__(parent)
         self.setObjectName("PcbExplorerFrame")
         self.setStyleSheet(
-            "QFrame#PcbExplorerFrame { background: #0F1622; "
-            "border: 1.5px solid #2E3B4E; border-radius: 4px; }"
+            "QFrame#PcbExplorerFrame { background: #010d14; "
+            "border: 1px solid #0d3347; border-radius: 2px; }"
         )
 
     def paintEvent(self, event) -> None:
@@ -192,8 +192,8 @@ class JarvisLabIdeWidget(QWidget):
         self.setObjectName("JarvisLabIdeWidget")
         self.setAcceptDrops(True)
         self.setStyleSheet(
-            "QWidget#JarvisLabIdeWidget { background: #0B0F17; color: #F1F5F9; } "
-            "QSplitter::handle { background: #2E3B4E; width: 3px; }"
+            "QWidget#JarvisLabIdeWidget { background: #00060a; color: #8ffcff; } "
+            "QSplitter::handle { background: #0d3347; width: 2px; }"
         )
 
         root = QVBoxLayout(self)
@@ -201,21 +201,21 @@ class JarvisLabIdeWidget(QWidget):
         root.setSpacing(6)
 
         btn_qss = (
-            "QPushButton { background: #1B2433; color: #F1F5F9; "
-            "border: 1px solid #334155; border-radius: 3px; "
+            "QPushButton { background: #010d14; color: #8ffcff; "
+            "border: 1px solid #1a5c7a; border-radius: 2px; "
             "padding: 3px 8px; font-family: 'Consolas', monospace; font-size: 9.5px; font-weight: bold; } "
-            "QPushButton:hover { background: #233044; color: #00E5FF; border-color: #00E5FF; }"
+            "QPushButton:hover { background: #021d2b; color: #d8f8ff; border-color: #00d4ff; }"
         )
 
         main_split = QSplitter(Qt.Orientation.Horizontal, self)
         main_split.setHandleWidth(3)
 
-        # Solid Armored Stark Engineering Workstation Bay
+        # Mark-LVIII Deck Engineering Bay
         monitor_bezel = QFrame()
         monitor_bezel.setObjectName("CurvedMonitorBezel")
         monitor_bezel.setStyleSheet(
-            "QFrame#CurvedMonitorBezel { background: #111824; "
-            "border: 2px solid #475569; border-top: 2px solid #00E5FF; border-radius: 6px; }"
+            "QFrame#CurvedMonitorBezel { background: #010d14; "
+            "border: 1px solid #1a5c7a; border-top: 2px solid #00d4ff; border-radius: 2px; }"
         )
         monitor_outer = QVBoxLayout(monitor_bezel)
         monitor_outer.setContentsMargins(8, 6, 8, 8)
@@ -224,17 +224,17 @@ class JarvisLabIdeWidget(QWidget):
         mon_hdr = QHBoxLayout()
         mon_hdr.setContentsMargins(2, 0, 2, 0)
         mon_hdr.setSpacing(10)
-        core_badge = QLabel("LABORATORIO IDE // STARK ENGINEERING BAY")
+        core_badge = QLabel("04 · LABORATORIO IDE // MARK LVIII")
         core_badge.setStyleSheet(
-            "color: #F59E0B; background: #0B0F17; border: 1px solid #F59E0B; "
-            "border-radius: 3px; padding: 2px 8px; font-family: 'Consolas', monospace; "
+            "color: #00d4ff; background: #00060a; border: 1px solid #1a5c7a; "
+            "border-radius: 2px; padding: 2px 8px; font-family: 'Consolas', monospace; "
             "font-size: 10px; font-weight: bold; letter-spacing: 0.08em;"
         )
         mon_hdr.addWidget(core_badge)
         mon_hdr.addStretch(1)
         self._hdr_metrics_lbl = QLabel("FILE: 000 · DIM: 0 B · FORMATO: PRONTO")
         self._hdr_metrics_lbl.setStyleSheet(
-            "color: #00E5FF; font-family: 'Consolas', monospace; font-size: 10px; "
+            "color: #ffb547; font-family: 'Consolas', monospace; font-size: 10px; "
             "font-weight: bold; letter-spacing: 0.06em; border: 0; background: transparent;"
         )
         mon_hdr.addWidget(self._hdr_metrics_lbl)
@@ -303,7 +303,7 @@ class JarvisLabIdeWidget(QWidget):
         # Center Solid Armored Code & Decoded Bay
         center_frame = QFrame()
         center_frame.setStyleSheet(
-            "QFrame { background: #0D131E; border: 1.5px solid #2E3B4E; border-radius: 4px; }"
+            "QFrame { background: #00060a; border: 1px solid #0d3347; border-radius: 2px; }"
         )
         center_lay = QVBoxLayout(center_frame)
         center_lay.setContentsMargins(8, 6, 8, 6)
@@ -338,11 +338,11 @@ class JarvisLabIdeWidget(QWidget):
         self._editor_tabs = QTabWidget()
         self._editor_tabs.setTabsClosable(True)
         self._editor_tabs.setStyleSheet(
-            "QTabWidget::pane { border: 1px solid #1E293B; background: #0B0F17; } "
-            "QTabBar::tab { background: #111824; color: #94A3B8; "
-            "border: 1px solid #2E3B4E; border-bottom: 0; "
+            "QTabWidget::pane { border: 1px solid #0d3347; background: #00060a; } "
+            "QTabBar::tab { background: #010d14; color: #4a8fa3; "
+            "border: 1px solid #0d3347; border-bottom: 0; "
             "padding: 5px 10px; font-family: 'Consolas', monospace; font-size: 10px; margin-right: 2px; } "
-            "QTabBar::tab:selected { background: #1B2433; color: #00E5FF; border-color: #F59E0B; font-weight: bold; }"
+            "QTabBar::tab:selected { background: #02131d; color: #00d4ff; border-color: #00d4ff; font-weight: bold; }"
         )
         self._editor_tabs.currentChanged.connect(self._on_tab_changed)
         self._editor_tabs.tabCloseRequested.connect(self._close_editor_tab)
@@ -357,24 +357,24 @@ class JarvisLabIdeWidget(QWidget):
         right_frame = QFrame()
         right_frame.setObjectName("LabSidebarAssistant")
         right_frame.setStyleSheet(
-            "QFrame#LabSidebarAssistant { background: #111824; "
-            "border: 1.5px solid #475569; border-top: 2px solid #DC2626; border-radius: 6px; }"
+            "QFrame#LabSidebarAssistant { background: #010d14; "
+            "border: 1px solid #1a5c7a; border-top: 2px solid #00d4ff; border-radius: 2px; }"
         )
         right_lay = QVBoxLayout(right_frame)
         right_lay.setContentsMargins(10, 8, 10, 8)
         right_lay.setSpacing(6)
 
-        ai_hdr = QLabel("STARK ASSISTANT // LOG & CHAT IDE")
+        ai_hdr = QLabel("08 · IDE COMMUNICATIONS & CONSOLE")
         ai_hdr.setStyleSheet(
-            "color: #F59E0B; font-family: 'Segoe UI', sans-serif; font-size: 10px; "
-            "font-weight: 700; letter-spacing: 0.1em; border: 0; background: transparent;"
+            "color: #d8f8ff; font-family: 'Consolas', monospace; font-size: 9.5px; "
+            "font-weight: bold; letter-spacing: 0.1em; border: 0; background: transparent;"
         )
         right_lay.addWidget(ai_hdr)
 
         self._status_lbl = QLabel("0 file pronti per J.A.R.V.I.S. · 0 B")
         self._status_lbl.setWordWrap(True)
         self._status_lbl.setStyleSheet(
-            "color: #00E5FF; font-family: 'Consolas', monospace; font-size: 9.5px; "
+            "color: #00d4ff; font-family: 'Consolas', monospace; font-size: 9.5px; "
             "border: 0; background: transparent;"
         )
         right_lay.addWidget(self._status_lbl)
@@ -383,8 +383,8 @@ class JarvisLabIdeWidget(QWidget):
         self._console_view.setReadOnly(True)
         self._console_view.setFixedHeight(74)
         self._console_view.setStyleSheet(
-            "QTextBrowser { background: #0B0F17; color: #F59E0B; "
-            "border: 1px solid #475569; border-left: 3px solid #F59E0B; border-radius: 3px; "
+            "QTextBrowser { background: #00060a; color: #ffb547; "
+            "border: 1px solid #0d3347; border-left: 3px solid #ffb547; border-radius: 2px; "
             "padding: 4px 6px; font-family: 'Consolas', monospace; font-size: 9.5px; }"
         )
         self.append_console_log("SYS: Stark Engineering Bay online · In attesa di input.")
@@ -411,9 +411,9 @@ class JarvisLabIdeWidget(QWidget):
         self._chat_view.setReadOnly(True)
         self._chat_view.setPlaceholderText("Chat dedicata al Laboratorio IDE…")
         self._chat_view.setStyleSheet(
-            "QTextBrowser { background: #0D131E; color: #F1F5F9; "
-            "border: 1px solid #2E3B4E; border-radius: 3px; "
-            "padding: 6px; font-family: 'Segoe UI', sans-serif; font-size: 11px; }"
+            "QTextBrowser { background: #00060a; color: #d8f8ff; "
+            "border: 1px solid #0d3347; border-radius: 2px; "
+            "padding: 6px; font-family: 'Consolas', monospace; font-size: 11px; }"
         )
         right_lay.addWidget(self._chat_view, stretch=1)
 
@@ -438,21 +438,21 @@ class JarvisLabIdeWidget(QWidget):
         self._prompt_input.setFixedHeight(58)
         self._prompt_input.setPlaceholderText("Scrivi a J.A.R.V.I.S. (premi Invio)…")
         self._prompt_input.setStyleSheet(
-            "QPlainTextEdit { background: #0B0F17; color: #F1F5F9; "
-            "border: 1.5px solid #F59E0B; border-radius: 3px; "
-            "padding: 6px; font-family: 'Segoe UI', sans-serif; font-size: 11px; }"
+            "QPlainTextEdit { background: #00060a; color: #d8f8ff; "
+            "border: 1px solid #1a5c7a; border-radius: 2px; "
+            "padding: 6px; font-family: 'Consolas', monospace; font-size: 11px; }"
         )
         composer_row.addWidget(self._prompt_input, stretch=1)
 
-        self._send_btn = QPushButton("▶")
+        self._send_btn = QPushButton("➤")
         self._send_btn.setToolTip("Invia a J.A.R.V.I.S. (o premi Invio)")
         self._send_btn.setFixedSize(34, 58)
         self._send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._send_btn.setStyleSheet(
-            "QPushButton { background: #F59E0B; color: #0B0F17; "
-            "border: 1px solid #FBBF24; border-radius: 3px; "
+            "QPushButton { background: #02131d; color: #00d4ff; "
+            "border: 1px solid #00d4ff; border-radius: 2px; "
             "font-family: 'Consolas', monospace; font-size: 13px; font-weight: bold; } "
-            "QPushButton:hover { background: #00E5FF; color: #0B0F17; border-color: #7DD3FC; }"
+            "QPushButton:hover { background: #00d4ff; color: #00060a; }"
         )
         self._send_btn.clicked.connect(self._send_custom_prompt)
         composer_row.addWidget(self._send_btn)
@@ -468,17 +468,15 @@ class JarvisLabIdeWidget(QWidget):
         painter = QPainter(self)
         try:
             w, h = self.width(), self.height()
-            painter.fillRect(0, 0, w, h, QColor("#0B0F17"))
-            painter.setPen(QPen(QColor("#131C2B"), 1.0))
+            painter.fillRect(0, 0, w, h, QColor("#00060a"))
+            painter.setPen(QPen(QColor(0, 212, 255, 18), 1.0))
             for gx in range(0, w, 40):
                 painter.drawLine(gx, 0, gx, h)
             for gy in range(0, h, 40):
                 painter.drawLine(0, gy, w, gy)
-            blen = 20
-            for idx_c, (cx_b, cy_b, dx, dy) in enumerate(
-                ((4, 4, 1, 1), (w - 4, 4, -1, 1), (4, h - 4, 1, -1), (w - 4, h - 4, -1, -1))
-            ):
-                painter.setPen(QPen(QColor("#F59E0B" if idx_c < 2 else "#DC2626"), 2.0))
+            blen = 18
+            painter.setPen(QPen(QColor("#00d4ff"), 1.8))
+            for cx_b, cy_b, dx, dy in ((4, 4, 1, 1), (w - 4, 4, -1, 1), (4, h - 4, 1, -1), (w - 4, h - 4, -1, -1)):
                 painter.drawLine(cx_b, cy_b, cx_b + dx * blen, cy_b)
                 painter.drawLine(cx_b, cy_b, cx_b, cy_b + dy * blen)
         finally:

@@ -41,8 +41,8 @@ class _ZoomableGraphicsView(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.setStyleSheet(
-            "QGraphicsView { background: #070C14; "
-            "border: 2px solid #2E3B4E; border-radius: 4px; }"
+            "QGraphicsView { background: #00060a; "
+            "border: 1px solid #0d3347; border-radius: 2px; }"
         )
 
     def wheelEvent(self, event) -> None:
@@ -88,7 +88,7 @@ class NativeStudyWhiteboard(QWidget):
         self._svg_item: QGraphicsSvgItem | None = None
 
         self.setObjectName("NativeStudyWhiteboard")
-        self.setStyleSheet("QWidget#NativeStudyWhiteboard { background: #0B0F17; color: #F1F5F9; }")
+        self.setStyleSheet("QWidget#NativeStudyWhiteboard { background: #00060a; color: #8ffcff; }")
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
@@ -97,25 +97,25 @@ class NativeStudyWhiteboard(QWidget):
         header = QHBoxLayout()
         header.setSpacing(6)
 
-        self._title_label = QLabel("LAVAGNA STUDIO // CAD STARK")
-        self._title_label.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
-        self._title_label.setStyleSheet("color: #00E5FF; background: transparent;")
+        self._title_label = QLabel("03 · STUDY BOARD // MARK LVIII")
+        self._title_label.setFont(QFont("Consolas", 10, QFont.Weight.Bold))
+        self._title_label.setStyleSheet("color: #00d4ff; background: transparent;")
         header.addWidget(self._title_label)
 
         self._badge_label = QLabel("MAPPA")
         self._badge_label.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
         self._badge_label.setStyleSheet(
-            "color: #F59E0B; background: #1B2433; "
-            "border: 1px solid #F59E0B; border-radius: 3px; padding: 2px 7px;"
+            "color: #ffb547; background: #010d14; "
+            "border: 1px solid #1a5c7a; border-radius: 2px; padding: 2px 7px;"
         )
         header.addWidget(self._badge_label)
         header.addStretch(1)
 
         btn_css = (
-            "QPushButton { background: #1B2433; color: #F1F5F9; "
-            "border: 1px solid #334155; border-radius: 3px; padding: 3px 8px; "
+            "QPushButton { background: #010d14; color: #8ffcff; "
+            "border: 1px solid #1a5c7a; border-radius: 2px; padding: 3px 8px; "
             "font-family: 'Consolas', monospace; font-size: 10px; font-weight: bold; } "
-            "QPushButton:hover { border-color: #00E5FF; background: #233044; color: #00E5FF; }"
+            "QPushButton:hover { border-color: #00d4ff; background: #021d2b; color: #d8f8ff; }"
         )
         for text, slot in (
             ("Zoom −", self.zoom_out),
@@ -142,20 +142,20 @@ class NativeStudyWhiteboard(QWidget):
         self._page_tabs.setTabsClosable(True)
         self._page_tabs.setExpanding(False)
         self._page_tabs.setStyleSheet(
-            "QTabBar::tab { background: #111824; color: #94A3B8; "
-            "border: 1px solid #2E3B4E; border-bottom: 0; border-radius: 3px; "
+            "QTabBar::tab { background: #010d14; color: #4a8fa3; "
+            "border: 1px solid #0d3347; border-bottom: 0; border-radius: 2px; "
             "padding: 4px 10px; font-family: 'Consolas', monospace; font-size: 10px; margin-right: 3px; } "
-            "QTabBar::tab:selected { background: #1B2433; color: #00E5FF; border-color: #F59E0B; font-weight: bold; }"
+            "QTabBar::tab:selected { background: #02131d; color: #00d4ff; border-color: #00d4ff; font-weight: bold; }"
         )
         self._page_tabs.currentChanged.connect(self._on_page_tab_changed)
         self._page_tabs.tabCloseRequested.connect(self._close_page_tab)
         pages_bar.addWidget(self._page_tabs, stretch=1)
 
         tpl_css = (
-            "QPushButton { background: #1B2433; color: #00E5FF; "
-            "border: 1px solid #2E3B4E; border-radius: 3px; padding: 2px 7px; "
+            "QPushButton { background: #010d14; color: #00d4ff; "
+            "border: 1px solid #0d3347; border-radius: 2px; padding: 2px 7px; "
             "font-family: 'Consolas', monospace; font-size: 9.5px; font-weight: bold; } "
-            "QPushButton:hover { border-color: #F59E0B; color: #FBBF24; background: #233044; }"
+            "QPushButton:hover { border-color: #ffb547; color: #ffb547; background: #02131d; }"
         )
         for tpl_label, mtype in (
             ("+ Concettuale", "concept_map"),
@@ -176,7 +176,7 @@ class NativeStudyWhiteboard(QWidget):
         topic_bar.setSpacing(6)
         topic_lbl = QLabel("CREA SU TEMA")
         topic_lbl.setStyleSheet(
-            "color: #F59E0B; font-family: 'Consolas', monospace; font-size: 9px; font-weight: bold;"
+            "color: #ffb547; font-family: 'Consolas', monospace; font-size: 9px; font-weight: bold;"
         )
         topic_bar.addWidget(topic_lbl)
 
@@ -193,9 +193,9 @@ class NativeStudyWhiteboard(QWidget):
         ):
             self._type_combo.addItem(label, kind)
         self._type_combo.setStyleSheet(
-            "QComboBox { background: #111824; color: #F1F5F9; border: 1px solid #475569; "
-            "border-radius: 3px; padding: 3px 8px; font-family: 'Segoe UI', sans-serif; font-size: 10px; } "
-            "QComboBox QAbstractItemView { background: #111824; color: #F1F5F9; selection-background-color: #1B2433; }"
+            "QComboBox { background: #010d14; color: #d8f8ff; border: 1px solid #1a5c7a; "
+            "border-radius: 2px; padding: 3px 8px; font-family: 'Consolas', monospace; font-size: 10px; } "
+            "QComboBox QAbstractItemView { background: #010d14; color: #d8f8ff; selection-background-color: #021d2b; }"
         )
         topic_bar.addWidget(self._type_combo)
 
@@ -204,9 +204,9 @@ class NativeStudyWhiteboard(QWidget):
             "Chiedi qualsiasi argomento (es. filosofia, epoca romana, algoritmo di Dijkstra)…"
         )
         self._topic_input.setStyleSheet(
-            "QLineEdit { background: #070C14; color: #F1F5F9; border: 1px solid #2E3B4E; "
-            "border-radius: 3px; padding: 4px 8px; font-family: 'Segoe UI', sans-serif; font-size: 11px; } "
-            "QLineEdit:focus { border: 1px solid #00E5FF; }"
+            "QLineEdit { background: #00060a; color: #d8f8ff; border: 1px solid #0d3347; "
+            "border-radius: 2px; padding: 4px 8px; font-family: 'Consolas', monospace; font-size: 11px; } "
+            "QLineEdit:focus { border: 1px solid #00d4ff; }"
         )
         self._topic_input.returnPressed.connect(lambda: self.request_topic_map())
         topic_bar.addWidget(self._topic_input, stretch=1)
@@ -214,10 +214,10 @@ class NativeStudyWhiteboard(QWidget):
         self._create_topic_btn = QPushButton("Crea Mappa")
         self._create_topic_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._create_topic_btn.setStyleSheet(
-            "QPushButton { background: #1B2433; color: #F59E0B; border: 1px solid #F59E0B; "
-            "border-radius: 3px; padding: 4px 12px; font-family: 'Consolas', monospace; "
+            "QPushButton { background: #010d14; color: #ffb547; border: 1px solid #ffb547; "
+            "border-radius: 2px; padding: 4px 12px; font-family: 'Consolas', monospace; "
             "font-size: 10px; font-weight: bold; } "
-            "QPushButton:hover { background: #F59E0B; color: #0B0F17; }"
+            "QPushButton:hover { background: #ffb547; color: #00060a; }"
         )
         self._create_topic_btn.clicked.connect(lambda: self.request_topic_map())
         topic_bar.addWidget(self._create_topic_btn)

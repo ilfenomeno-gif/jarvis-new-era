@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import html
 import json
 import math
@@ -19,7 +20,17 @@ except ImportError:  # pragma: no cover - psutil is always installed in desktop 
     psutil = None  # type: ignore[assignment]
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, QThread, QTimer
-from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QPixmap, QTextCursor
+from PyQt6.QtGui import (
+    QColor,
+    QFont,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QPixmap,
+    QRadialGradient,
+    QShortcut,
+    QTextCursor,
+)
 from PyQt6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -57,6 +68,16 @@ from ui_components.hud_widgets import (
 )
 from ui_components.hybrid_center import HybridHtmlCenterView
 from ui_components.lab_ide import JarvisLabIdeWidget
+from ui_components.mark58_deck import (
+    M58,
+    Mark58DeckCanvas,
+    Mark58DockBar,
+    Mark58FileDropBox,
+    Mark58HeaderBar,
+    Mark58OpenWindowsWidget,
+    Mark58Panel,
+    Mark58RingGauge,
+)
 from ui_components.native_hud_data import (
     DATA_SECTIONS,
     DEPENDENCIES_MAP,
@@ -504,6 +525,9 @@ class NativeJarvisHud(QWidget):
         self._scenario_name = ""
         self._pending_audio_level = 0.0
         self._last_flushed_audio_level = -1.0
+        self._muted = False
+        self._speaking = False
+        self._current_state = "LISTENING"
         self._chat_channel = "cockpit"
         self._last_chat_sig: dict[str, tuple[str, str]] = {}
         enable_html = use_hybrid_html_center() if use_html_center is None else bool(use_html_center)
@@ -524,138 +548,208 @@ class NativeJarvisHud(QWidget):
             for i in range(42)
         ]
         self.setStyleSheet(
-            """
-            QWidget#NativeJarvisHud { background: #0B0F17; color: #F1F5F9; }
-            QFrame.HudCard {
-                background: #111824;
-                border: 1px solid #2E3B4E;
-                border-radius: 4px;
-            }
-            QPushButton {
-                background: #1B2433; color: #F1F5F9;
-                border: 1px solid #334155; border-radius: 3px;
-                padding: 4px 9px; font-family: 'Consolas', monospace; font-size: 10.5px; font-weight: bold;
-            }
-            QPushButton:hover { border-color: #00E5FF; background: #233044; color: #00E5FF; }
-            QPushButton:checked { background: #F59E0B; color: #0B0F17; border-color: #FBBF24; }
-            QListWidget, QTextBrowser, QLineEdit, QComboBox {
-                background: #0D131E; color: #F1F5F9;
-                border: 1px solid #2E3B4E; border-radius: 3px;
-                font-family: 'Consolas', monospace; font-size: 11.5px;
-            }
-            QTabWidget::pane { border: 1px solid #2E3B4E; background: #0D131E; }
-            QTabBar::tab {
-                background: #111824; color: #94A3B8; padding: 5px 9px;
-                border: 1px solid #2E3B4E; font-family: 'Consolas', monospace; font-size: 10px; font-weight: bold;
-            }
-            QTabBar::tab:selected { background: #1B2433; color: #00E5FF; border-color: #F59E0B; }
+            f"""
+            QWidget#NativeJarvisHud {{ background: {M58.BG}; color: {M58.WHITE}; }}
+            QFrame.HudCard {{
+                background: {M58.PANEL};
+                border: 1px solid {M58.BORDER};
+                border-radius: 2px;
+            }}
+            QPushButton {{
+                background: {M58.PANEL2}; color: {M58.TEXT};
+                border: 1px solid {M58.BORDER_B}; border-radius: 2px;
+                padding: 4px 9px; font-family: 'Consolas', monospace; font-size: 10px; font-weight: bold;
+            }}
+            QPushButton:hover {{ border-color: {M58.PRI}; background: #042538; color: {M58.WHITE}; }}
+            QPushButton:checked {{ background: {M58.PRI}; color: {M58.BG}; border-color: {M58.PRI}; }}
+            QListWidget, QTextBrowser, QLineEdit, QComboBox {{
+                background: {M58.PANEL}; color: {M58.TEXT};
+                border: 1px solid {M58.BORDER}; border-radius: 2px;
+                font-family: 'Consolas', monospace; font-size: 11px;
+            }}
+            QTabWidget::pane {{ border: 1px solid {M58.BORDER}; background: {M58.PANEL}; }}
+            QTabBar::tab {{
+                background: {M58.PANEL}; color: {M58.TEXT_DIM}; padding: 5px 9px;
+                border: 1px solid {M58.BORDER}; font-family: 'Consolas', monospace; font-size: 10px; font-weight: bold;
+            }}
+            QTabBar::tab:selected {{ background: {M58.PANEL2}; color: {M58.PRI}; border-color: {M58.PRI}; }}
             """
         )
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
+        root.setContentsMargins(10, 6, 10, 6)
         root.setSpacing(6)
 
-        # Top header bar + restore pill
+        # Hidden legacy header stub preserved for compatibility contracts
         self._restore_btn = QPushButton("MOSTRA HUD")
         self._restore_btn.hide()
         self._restore_btn.clicked.connect(lambda: self.set_hud_visible(True))
         root.addWidget(self._restore_btn, alignment=Qt.AlignmentFlag.AlignLeft)
 
         self._header_frame = self._build_header()
-        self._header_frame.hide()
-        root.addWidget(self._header_frame)
-
-        # Unified Stark Armor Mechanical Chassis Header (100% Opaque)
-        shell_hdr = QFrame()
-        shell_hdr.setObjectName("UnifiedShellHeader")
-        shell_hdr.setStyleSheet(
-            "QFrame#UnifiedShellHeader { background: #111824; "
-            "border: 1.5px solid #2E3B4E; border-top: 2px solid #F59E0B; border-radius: 4px; }"
-        )
-        shell_lay = QVBoxLayout(shell_hdr)
-        shell_lay.setContentsMargins(10, 6, 10, 6)
-        shell_lay.setSpacing(6)
-
-        top_bar = QHBoxLayout()
-        top_bar.setContentsMargins(0, 0, 0, 0)
-        top_bar.setSpacing(10)
         self.brand_header = JarvisBrandHeader()
         self.top_timeline = TopTimelineBar()
         self.clock_widget = DigitalClockWidget()
-        top_bar.addWidget(self.brand_header)
-        top_bar.addWidget(self.top_timeline, stretch=1)
-        top_bar.addWidget(self.clock_widget)
-        shell_lay.addLayout(top_bar)
+        self._header_frame.layout().addWidget(self.brand_header)
+        self._header_frame.layout().addWidget(self.top_timeline)
+        self._header_frame.layout().addWidget(self.clock_widget)
+        self._header_frame.hide()
+        root.addWidget(self._header_frame)
 
-        # Armored 3-page navigation deck (Cockpit | Lavagna Studio | Laboratorio IDE)
-        nav_row = QHBoxLayout()
-        nav_row.setContentsMargins(0, 0, 0, 0)
-        nav_row.setSpacing(6)
+        # Mark-LVIII Single Tactical Header Bar
+        self.m58_header = Mark58HeaderBar("JARVIS")
+        root.addWidget(self.m58_header)
         self._page_nav_buttons: dict[str, QPushButton] = {}
-        for page_key, page_label in (
-            ("cockpit", "01 · COCKPIT"),
-            ("whiteboard", "02 · LAVAGNA STUDIO"),
-            ("lab", "03 · LABORATORIO IDE"),
-        ):
-            pbtn = QPushButton(page_label)
-            pbtn.setCursor(Qt.CursorShape.PointingHandCursor)
-            pbtn.clicked.connect(lambda _c=False, pk=page_key: self.set_active_page(pk))
-            nav_row.addWidget(pbtn)
-            self._page_nav_buttons[page_key] = pbtn
-        nav_row.addStretch(1)
 
-        armor_badge = QLabel("● MK-85 // STARK ARMOR OS")
-        armor_badge.setStyleSheet(
-            "color: #F59E0B; background: #0B0F17; border: 1px solid #DC2626; "
-            "border-radius: 3px; padding: 2px 9px; font-family: 'Consolas', monospace; "
-            "font-size: 8.5px; font-weight: bold; letter-spacing: 0.10em;"
-        )
-        nav_row.addWidget(armor_badge)
-        shell_lay.addLayout(nav_row)
-        root.addWidget(shell_hdr)
-
-        # Middle HUD wrapped inside a transparent Cockpit page so robotic pulses show across background
+        # Middle HUD wrapped inside a transparent Cockpit page matching Mark-LVIII screenshot
         self._cockpit_page = QWidget()
         self._cockpit_page.setObjectName("CockpitPage")
         self._cockpit_page.setStyleSheet("QWidget#CockpitPage { background: transparent; border: 0; }")
         mid = QHBoxLayout(self._cockpit_page)
         mid.setContentsMargins(0, 0, 0, 0)
-        mid.setSpacing(8)
+        mid.setSpacing(10)
 
         self._left_panel = self._build_left_panel()
         self._left_panel.setFixedWidth(250)
         self._left_panel.hide()
         mid.addWidget(self._left_panel)
 
-        # Left cockpit column: 4 mini rings + Wi-Fi Radar + System Bars + Live Log
+        # ── Left Mark-LVIII Column: [01] SYSTEMS | [02] WINDOWS (+RADAR) | [05] TASKS (+ROUTINES) ──
         self._cockpit_left = QWidget()
         self._cockpit_left.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self._cockpit_left.setStyleSheet(
-            "background: #111824; border: 1.5px solid #2E3B4E; border-radius: 4px;"
-        )
-        self._cockpit_left.setFixedWidth(236)
+        self._cockpit_left.setStyleSheet("background: transparent; border: 0;")
+        self._cockpit_left.setFixedWidth(246)
         left_cockpit_lay = QVBoxLayout(self._cockpit_left)
         left_cockpit_lay.setContentsMargins(0, 0, 0, 0)
-        left_cockpit_lay.setSpacing(6)
-        self.mini_rings = MiniTelemetryRings()
+        left_cockpit_lay.setSpacing(8)
+
+        # [01] SYSTEMS · LIVE (2x2 Mark58RingGauge)
+        self.m58_systems = Mark58Panel("SYSTEMS", "01", tag="LIVE")
+        sys_grid = QGridLayout()
+        sys_grid.setContentsMargins(0, 0, 0, 0)
+        sys_grid.setSpacing(4)
+        self.m58_gauges: dict[str, Mark58RingGauge] = {
+            "CPU": Mark58RingGauge("CPU"),
+            "MEMORY": Mark58RingGauge("MEMORY"),
+            "GPU": Mark58RingGauge("GPU"),
+            "DISK": Mark58RingGauge("DISK"),
+        }
+        for idx, gkey in enumerate(("CPU", "MEMORY", "GPU", "DISK")):
+            sys_grid.addWidget(self.m58_gauges[gkey], idx // 2, idx % 2)
+        self.m58_systems.body.addLayout(sys_grid)
+        left_cockpit_lay.addWidget(self.m58_systems)
+
+        # [02] WINDOWS · N OPEN + RADAR toggle
+        self.m58_windows = Mark58Panel("WINDOWS", "02", tag="0 OPEN")
+        self._win_radar_btn = QPushButton("RADAR")
+        self._win_radar_btn.setCheckable(True)
+        self._win_radar_btn.setFixedSize(46, 17)
+        self._win_radar_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {M58.PRI_DIM}; border: 1px solid {M58.BORDER_B}; "
+            "font-family: 'Consolas', monospace; font-size: 8px; padding: 0; } "
+            f"QPushButton:checked {{ color: {M58.AMB}; border-color: {M58.AMB}; }}"
+        )
+        self._win_radar_stack = QStackedWidget()
+        self.open_windows = Mark58OpenWindowsWidget()
         self.wifi_radar = WifiRadarWidget()
-        self.system_bars = SystemBarsWidget()
+        self._win_radar_stack.addWidget(self.open_windows)
+        self._win_radar_stack.addWidget(self.wifi_radar)
+        self._win_radar_btn.toggled.connect(
+            lambda on: (
+                self._win_radar_stack.setCurrentIndex(1 if on else 0),
+                self.m58_windows.set_tag("RADAR" if on else f"{len(self.open_windows._windows)} OPEN"),
+            )
+        )
+        self.open_windows.count_changed.connect(
+            lambda n: self.m58_windows.set_tag("RADAR" if self._win_radar_btn.isChecked() else f"{n} OPEN")
+        )
+        self.m58_windows.add_header_widget(self._win_radar_btn)
+        self.m58_windows.body.addWidget(self._win_radar_stack)
+        left_cockpit_lay.addWidget(self.m58_windows)
+
+        # [05] TASKS + ROUTINES toggle (keeps sub_agents & live_log accessible)
+        self.m58_tasks = Mark58Panel("TASKS", "05")
+        self._routines_btn = QPushButton("ROUTINES")
+        self._routines_btn.setCheckable(True)
+        self._routines_btn.setFixedSize(58, 17)
+        self._routines_btn.setStyleSheet(
+            f"QPushButton {{ background: {M58.PANEL2}; color: {M58.TEXT}; border: 1px solid {M58.BORDER_B}; "
+            "font-family: 'Consolas', monospace; font-size: 8px; padding: 0; } "
+            f"QPushButton:checked {{ color: {M58.AMB}; border-color: {M58.AMB}; }}"
+        )
+        self._tasks_routines_stack = QStackedWidget()
+        tasks_tab = QWidget()
+        tasks_tab_lay = QVBoxLayout(tasks_tab)
+        tasks_tab_lay.setContentsMargins(0, 0, 0, 0)
+        tasks_tab_lay.setSpacing(4)
+        self._m58_tasks_empty = QLabel("No background tasks yet.")
+        self._m58_tasks_empty.setStyleSheet(
+            f"color: {M58.TEXT_DIM}; font-family: 'Consolas', monospace; font-size: 9.5px; background: transparent; border: 0;"
+        )
+        tasks_tab_lay.addWidget(self._m58_tasks_empty)
+
+        self._task_row_widget = QWidget()
+        self._task_row_widget.setStyleSheet("background: transparent; border: 0;")
+        foot_row = QVBoxLayout(self._task_row_widget)
+        foot_row.setContentsMargins(0, 0, 0, 0)
+        foot_row.setSpacing(3)
+        self._task_label = QLabel("TaskRunner: 0% - idle")
+        self._task_label.setStyleSheet(
+            f"color: {M58.TEXT}; font-family: 'Consolas'; font-size: 9.5px; border: 0; background: transparent;"
+        )
+        foot_row.addWidget(self._task_label)
+        self._task_bar = QProgressBar()
+        self._task_bar.setRange(0, 100)
+        self._task_bar.setValue(0)
+        self._task_bar.setTextVisible(False)
+        self._task_bar.setFixedHeight(4)
+        self._task_bar.setStyleSheet(
+            f"QProgressBar {{ background: {M58.PANEL2}; border: 0; border-radius: 1px; }} "
+            f"QProgressBar::chunk {{ background: {M58.AMB}; border-radius: 1px; }}"
+        )
+        foot_row.addWidget(self._task_bar)
+        self._task_row_widget.hide()
+        tasks_tab_lay.addWidget(self._task_row_widget)
+
+        self.sub_agents = SubAgentsWidget()
+        tasks_tab_lay.addWidget(self.sub_agents, stretch=1)
+        self._tasks_routines_stack.addWidget(tasks_tab)
+
+        routines_tab = QWidget()
+        routines_lay = QVBoxLayout(routines_tab)
+        routines_lay.setContentsMargins(0, 0, 0, 0)
+        routines_lay.setSpacing(4)
         self.live_log = LiveLogWidget()
-        left_cockpit_lay.addWidget(self.mini_rings)
-        left_cockpit_lay.addWidget(self.wifi_radar, stretch=3)
-        left_cockpit_lay.addWidget(self.system_bars)
-        left_cockpit_lay.addWidget(self.live_log, stretch=2)
+        self.integrity_bar = IntegrityChargeBar()
+        self.weather_widget = WeatherHudWidget()
+        self.mini_rings = MiniTelemetryRings()
+        self.system_bars = SystemBarsWidget()
+        self.voice_wave = VoiceWavePanel()
+        self.mini_rings.hide()
+        self.system_bars.hide()
+        routines_lay.addWidget(self.integrity_bar)
+        routines_lay.addWidget(self.weather_widget)
+        routines_lay.addWidget(self.live_log, stretch=1)
+        routines_lay.addWidget(self.voice_wave)
+        self._tasks_routines_stack.addWidget(routines_tab)
+
+        self._routines_btn.toggled.connect(lambda on: self._tasks_routines_stack.setCurrentIndex(1 if on else 0))
+        self.m58_tasks.add_header_widget(self._routines_btn)
+        self.m58_tasks.body.addWidget(self._tasks_routines_stack, stretch=1)
+        left_cockpit_lay.addWidget(self.m58_tasks, stretch=1)
         mid.addWidget(self._cockpit_left)
 
+        # ── Center Mark-LVIII Reactor Deck (+ Orbital / Hybrid HTML5 stack) ──
         center_col = QVBoxLayout()
-        center_col.setSpacing(6)
+        center_col.setSpacing(4)
         self._center_stack = QStackedWidget()
         self._center_stack.setStyleSheet("QStackedWidget { background: transparent; border: 0; }")
+        self.deck_canvas = Mark58DeckCanvas("JARVIS")
         self.orbital = NativeOrbitalCanvas(
             on_pick=lambda mid_id: self.pick(mid_id, open_card=True),
             on_pick_sub=self._pick_subcomponent,
         )
+        self._center_stack.addWidget(self.deck_canvas)
         self._center_stack.addWidget(self.orbital)
         if enable_html:
             self.html_center = HybridHtmlCenterView(
@@ -668,34 +762,48 @@ class NativeJarvisHud(QWidget):
             self._center_stack.addWidget(self.html_center)
             self._center_stack.setCurrentWidget(self.html_center)
             self.orbital.stop_timer()
+        else:
+            self._center_stack.setCurrentWidget(self.deck_canvas)
+            self.orbital.stop_timer()
         center_col.addWidget(self._center_stack, stretch=1)
         self._detail_card = self._build_detail_card()
         center_col.addWidget(self._detail_card)
         mid.addLayout(center_col, stretch=1)
 
-        # Right cockpit column: Integrity ring + Weather + Agent Roster + Voice Wave
+        # ── Right Mark-LVIII Column: [06] LOG · COMMUNICATIONS | [07] INPUT · COMMAND ──
         self._cockpit_right = QWidget()
         self._cockpit_right.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self._cockpit_right.setStyleSheet(
-            "background: #111824; border: 1.5px solid #2E3B4E; border-radius: 4px;"
-        )
-        self._cockpit_right.setFixedWidth(244)
+        self._cockpit_right.setStyleSheet("background: transparent; border: 0;")
+        self._cockpit_right.setFixedWidth(332)
         right_cockpit_lay = QVBoxLayout(self._cockpit_right)
         right_cockpit_lay.setContentsMargins(0, 0, 0, 0)
-        right_cockpit_lay.setSpacing(6)
-        self.integrity_bar = IntegrityChargeBar()
-        self.weather_widget = WeatherHudWidget()
-        self.sub_agents = SubAgentsWidget()
-        self.voice_wave = VoiceWavePanel()
-        right_cockpit_lay.addWidget(self.integrity_bar)
-        right_cockpit_lay.addWidget(self.weather_widget)
-        right_cockpit_lay.addWidget(self.sub_agents)
-        right_cockpit_lay.addStretch(1)
-        right_cockpit_lay.addWidget(self.voice_wave)
+        right_cockpit_lay.setSpacing(8)
+
+        self.m58_comms = Mark58Panel("COMMUNICATIONS", "06", tag="LOG", code_on_right=True)
+        self._chat_view = QTextBrowser()
+        self._chat_view.setOpenExternalLinks(False)
+        self._chat_view.setStyleSheet(
+            f"QTextBrowser {{ background: transparent; border: 0; color: {M58.TEXT}; "
+            "font-family: 'Consolas', monospace; font-size: 11px; } "
+            "QScrollBar:vertical { background: transparent; width: 4px; margin: 2px 0; } "
+            f"QScrollBar::handle:vertical {{ background: {M58.BORDER_B}; border-radius: 2px; min-height: 16px; }} "
+            f"QScrollBar::handle:vertical:hover {{ background: {M58.PRI}; }} "
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+        )
+        self._chat_view.viewport().setStyleSheet("background: transparent;")
+        self.m58_comms.body.addWidget(self._chat_view, stretch=1)
+        right_cockpit_lay.addWidget(self.m58_comms, stretch=1)
+
+        self.m58_cmd = Mark58Panel("COMMAND", "07", tag="INPUT", code_on_right=True)
+        self._chat_size_mode = "normal"
+        self._chat_panel = self._build_bottom_chat_panel()
+        self._apply_chat_size_mode()
+        self.m58_cmd.body.addWidget(self._chat_panel)
+        right_cockpit_lay.addWidget(self.m58_cmd)
         mid.addWidget(self._cockpit_right)
 
         self._right_panel = self._build_right_panel()
-        self._right_panel.setFixedWidth(365)
+        self._right_panel.setFixedWidth(340)
         self._right_panel.hide()
         mid.addWidget(self._right_panel)
 
@@ -709,21 +817,26 @@ class NativeJarvisHud(QWidget):
         self._page_stack.addWidget(self._cockpit_page)
         self._page_stack.addWidget(self.whiteboard_page)
         self._page_stack.addWidget(self.lab_ide)
-        self._active_page = "cockpit"
-        self.set_active_page("cockpit")
         root.addWidget(self._page_stack, stretch=1)
 
-        # Full-width bottom chat command bar
-        self._chat_size_mode = "normal"
-        self._chat_panel = self._build_bottom_chat_panel()
-        self._apply_chat_size_mode()
-        root.addWidget(self._chat_panel)
+        # Bottom Mark-LVIII Trapezoid Dock
+        self.m58_dock = Mark58DockBar(on_action=self._handle_dock_action)
+        root.addWidget(self.m58_dock)
 
-        # Bottom control bar hidden by default (controls now live in the robotic arc menu)
+        self._active_page = "cockpit"
+        self.set_active_page("cockpit")
+
+        # Bottom legacy bar kept hidden for headless/control contracts
         self._bar_frame = self._build_bottom_bar()
         self._bar_frame.hide()
         root.addWidget(self._bar_frame)
         self._refresh_center_mode_labels()
+
+        # Global Mark-LVIII Shortcuts
+        self._f11_shortcut = QShortcut(QKeySequence(Qt.Key.Key_F11), self)
+        self._f11_shortcut.activated.connect(lambda: self._dispatch_system_action("fullscreen"))
+        self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self._esc_shortcut.activated.connect(lambda: self._dispatch_system_action("interrupt"))
 
         self._clock_timer = QTimer(self)
         self._clock_timer.setInterval(1000)
@@ -784,9 +897,13 @@ class NativeJarvisHud(QWidget):
                 if platform.system() == "Windows"
                 else platform.system()
             )
+            disk_pct = None
+            with contextlib.suppress(Exception):
+                disk_pct = psutil.disk_usage("/").percent
             stats: dict[str, Any] = {
                 "cpu": psutil.cpu_percent(interval=None),
                 "ram": psutil.virtual_memory().percent,
+                "disk": disk_pct,
                 "net": net_rate,
                 "uptime": max(0.0, time.time() - psutil.boot_time()),
                 "processes": len(psutil.pids()),
@@ -912,23 +1029,31 @@ class NativeJarvisHud(QWidget):
         panel.setObjectName("ChatPanelFrame")
         panel.setProperty("class", "HudCard")
         panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        panel.setStyleSheet(
-            "QFrame#ChatPanelFrame { background: #111824; "
-            "border: 1.5px solid #2E3B4E; border-top: 2px solid #0EA5E9; border-radius: 4px; }"
-        )
+        panel.setStyleSheet("QFrame#ChatPanelFrame { background: transparent; border: 0; }")
         lay = QVBoxLayout(panel)
-        lay.setContentsMargins(8, 3, 8, 4)
-        lay.setSpacing(3)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
 
-        # Micro-header: live status indicator + height cycle + clear
+        # Compact status + quick dictation & chat controls row
         head_row = QHBoxLayout()
         head_row.setContentsMargins(0, 0, 0, 0)
-        head_row.setSpacing(6)
+        head_row.setSpacing(4)
+        self._chat_mic_btn = QPushButton("🎙")
+        self._chat_mic_btn.setToolTip("Dettatura offline")
+        self._chat_mic_btn.setFixedHeight(20)
+        self._chat_mic_btn.setStyleSheet(
+            f"QPushButton {{ background: {M58.PANEL2}; color: {M58.PRI}; "
+            f"border: 1px solid {M58.BORDER_B}; border-radius: 2px; padding: 0px 6px; font-size: 10px; }} "
+            f"QPushButton:hover {{ border-color: {M58.PRI}; color: {M58.WHITE}; }}"
+        )
+        self._chat_mic_btn.clicked.connect(lambda: self._dispatch_system_action("dictation"))
+        head_row.addWidget(self._chat_mic_btn)
+
         self._chat_state_dot = QLabel("●")
-        self._chat_state_dot.setStyleSheet("color: #38BDF8; font-size: 9px; border: 0; background: transparent;")
-        self._chat_state_label = QLabel("J.A.R.V.I.S. · IDLE")
+        self._chat_state_dot.setStyleSheet(f"color: {M58.GREEN}; font-size: 8px; border: 0; background: transparent;")
+        self._chat_state_label = QLabel("JARVIS · LISTENING")
         self._chat_state_label.setStyleSheet(
-            "color: #7DD3FC; font-family: 'Consolas', monospace; font-size: 9px; "
+            f"color: {M58.TEXT_DIM}; font-family: 'Consolas', monospace; font-size: 8.5px; "
             "font-weight: bold; letter-spacing: 0.08em; border: 0; background: transparent;"
         )
         head_row.addWidget(self._chat_state_dot)
@@ -936,97 +1061,86 @@ class NativeJarvisHud(QWidget):
         head_row.addStretch(1)
 
         btn_qss = (
-            "QPushButton { background: transparent; color: #94A3B8; border: 0; "
-            "border-radius: 2px; padding: 1px 6px; font-family: 'Consolas'; font-size: 9.5px; font-weight: bold; } "
-            "QPushButton:hover { color: #F8FAFC; background: #1E3A5F; }"
+            f"QPushButton {{ background: transparent; color: {M58.TEXT_DIM}; border: 0; "
+            "border-radius: 2px; padding: 0px 5px; font-family: 'Consolas'; font-size: 8.5px; font-weight: bold; } "
+            f"QPushButton:hover {{ color: {M58.WHITE}; background: {M58.PANEL2}; }}"
         )
         self._chat_size_btn = QPushButton("↕ Normale")
-        self._chat_size_btn.setToolTip("Cambia altezza chat (Compatta / Normale / Espansa)")
+        self._chat_size_btn.setToolTip("Cambia altezza comando (Compatta / Normale / Espansa)")
         self._chat_size_btn.setStyleSheet(btn_qss)
         self._chat_size_btn.clicked.connect(self.cycle_chat_size)
         head_row.addWidget(self._chat_size_btn)
 
         self._chat_clear_btn = QPushButton("⌫")
-        self._chat_clear_btn.setToolTip("Pulisci cronologia chat")
+        self._chat_clear_btn.setToolTip("Pulisci log comunicazioni")
         self._chat_clear_btn.setStyleSheet(btn_qss)
         self._chat_clear_btn.clicked.connect(self.clear_chat)
         head_row.addWidget(self._chat_clear_btn)
         lay.addLayout(head_row)
 
-        self._chat_view = QTextBrowser()
-        self._chat_view.setOpenExternalLinks(False)
-        self._chat_view.setStyleSheet(
-            "QTextBrowser { background: #0B0F17; border: 1px solid #2E3B4E; "
-            "border-radius: 3px; color: #F1F5F9; "
-            "font-family: 'Segoe UI', sans-serif; font-size: 12px; } "
-            "QScrollBar:vertical { background: #0B0F17; width: 5px; margin: 2px 0; } "
-            "QScrollBar::handle:vertical { background: #475569; border-radius: 2px; min-height: 16px; } "
-            "QScrollBar::handle:vertical:hover { background: #00E5FF; } "
-            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
-        )
-        self._chat_view.viewport().setStyleSheet("background: #0B0F17;")
-        lay.addWidget(self._chat_view, stretch=1)
+        # + DROP A FILE OR FOLDER · OR CLICK dropzone
+        self.m58_drop = Mark58FileDropBox()
+        self.m58_drop.setFixedHeight(32)
+        self.m58_drop.files_dropped.connect(self._handle_m58_drop)
+        lay.addWidget(self.m58_drop)
 
+        # > Type a command or question... [➤]
         in_row = QHBoxLayout()
-        in_row.setSpacing(6)
-        self._chat_mic_btn = QPushButton("🎙")
-        self._chat_mic_btn.setToolTip("Dettatura offline")
-        self._chat_mic_btn.setStyleSheet(
-            "QPushButton { background: #1B2433; color: #00E5FF; "
-            "border: 1px solid #334155; border-radius: 3px; "
-            "padding: 5px 10px; font-size: 12px; } "
-            "QPushButton:hover { border-color: #F59E0B; color: #F59E0B; background: #233044; }"
-        )
-        self._chat_mic_btn.clicked.connect(lambda: self._dispatch_system_action("dictation"))
-        in_row.addWidget(self._chat_mic_btn)
-
+        in_row.setSpacing(4)
         self._chat_input = QLineEdit()
-        self._chat_input.setPlaceholderText("Scrivi a J.A.R.V.I.S. o impartisci un comando vocale…")
+        self._chat_input.setPlaceholderText("> Type a command or question...")
         self._chat_input.setStyleSheet(
-            "QLineEdit { background: #0B0F17; color: #F1F5F9; "
-            "border: 1px solid #F59E0B; border-radius: 3px; "
-            "padding: 6px 12px; font-family: 'Segoe UI', sans-serif; font-size: 12px; } "
-            "QLineEdit:focus { border: 1.5px solid #00E5FF; background: #0D131E; }"
+            f"QLineEdit {{ background: {M58.BG}; color: {M58.WHITE}; "
+            f"border: 1px solid {M58.BORDER_B}; border-radius: 2px; "
+            f"padding: 4px 8px; font-family: 'Consolas', monospace; font-size: 11px; }} "
+            f"QLineEdit:focus {{ border: 1px solid {M58.PRI}; background: {M58.PANEL2}; }}"
         )
         self._chat_input.returnPressed.connect(self._submit_chat)
         in_row.addWidget(self._chat_input, stretch=1)
 
-        self._chat_send = QPushButton("SEND")
-        self._chat_send.setToolTip("Invia messaggio")
+        self._chat_send = QPushButton("➤")
+        self._chat_send.setToolTip("Invia comando o domanda")
+        self._chat_send.setFixedWidth(34)
         self._chat_send.setStyleSheet(
-            "QPushButton { background: #F59E0B; color: #0B0F17; "
-            "border: 1px solid #FBBF24; border-radius: 3px; "
-            "padding: 6px 16px; font-family: 'Consolas', monospace; font-weight: bold; "
-            "font-size: 11px; letter-spacing: 0.08em; } "
-            "QPushButton:hover { background: #00E5FF; color: #0B0F17; border-color: #7DD3FC; }"
+            f"QPushButton {{ background: {M58.PANEL2}; color: {M58.PRI}; "
+            f"border: 1px solid {M58.BORDER_B}; border-radius: 2px; "
+            f"padding: 4px 6px; font-family: 'Consolas', monospace; font-weight: bold; font-size: 12px; }} "
+            f"QPushButton:hover {{ background: {M58.PRI}; color: {M58.BG}; }}"
         )
         self._chat_send.clicked.connect(self._submit_chat)
         in_row.addWidget(self._chat_send)
         lay.addLayout(in_row)
 
-        self._task_row_widget = QWidget()
-        self._task_row_widget.setStyleSheet("background: transparent; border: 0;")
-        foot_row = QHBoxLayout(self._task_row_widget)
-        foot_row.setContentsMargins(2, 0, 2, 0)
-        foot_row.setSpacing(6)
-        self._task_label = QLabel("TaskRunner: 0% - idle")
-        self._task_label.setStyleSheet(
-            "color: #6a96b5; font-family: 'Consolas'; font-size: 10px; border: 0; background: transparent;"
+        # [ MIC ACTIVE / MIC MUTED ] [ INTERRUPT ]
+        act_row = QHBoxLayout()
+        act_row.setSpacing(6)
+        self._mic_toggle_btn = QPushButton("🎙 MIC ACTIVE")
+        self._mic_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._mic_toggle_btn.setStyleSheet(
+            f"QPushButton {{ background: #031f16; color: {M58.GREEN}; border: 1px solid #0e6b4a; "
+            "border-radius: 2px; padding: 4px 8px; font-family: 'Consolas', monospace; font-size: 9.5px; font-weight: bold; } "
+            f"QPushButton:hover {{ border-color: {M58.GREEN}; background: #063022; }}"
         )
-        foot_row.addWidget(self._task_label)
-        self._task_bar = QProgressBar()
-        self._task_bar.setRange(0, 100)
-        self._task_bar.setValue(0)
-        self._task_bar.setTextVisible(False)
-        self._task_bar.setFixedHeight(3)
-        self._task_bar.setStyleSheet(
-            "QProgressBar { background: #05111d; border: 0; border-radius: 1px; } "
-            "QProgressBar::chunk { background: #00d4ff; border-radius: 1px; }"
+        self._mic_toggle_btn.clicked.connect(lambda: self._dispatch_system_action("mute"))
+        act_row.addWidget(self._mic_toggle_btn, stretch=1)
+
+        self._interrupt_btn = QPushButton("□ INTERRUPT")
+        self._interrupt_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._interrupt_btn.setStyleSheet(
+            f"QPushButton {{ background: #260710; color: {M58.MUTED}; border: 1px solid #7d1a35; "
+            "border-radius: 2px; padding: 4px 8px; font-family: 'Consolas', monospace; font-size: 9.5px; font-weight: bold; } "
+            f"QPushButton:hover {{ border-color: {M58.MUTED}; background: #3b0b18; color: #ffffff; }}"
         )
-        foot_row.addWidget(self._task_bar, stretch=1)
-        self._task_row_widget.hide()
-        lay.addWidget(self._task_row_widget)
+        self._interrupt_btn.clicked.connect(lambda: self._dispatch_system_action("interrupt"))
+        act_row.addWidget(self._interrupt_btn, stretch=1)
+        lay.addLayout(act_row)
         return panel
+
+    def _handle_m58_drop(self, paths: list[Path]) -> None:
+        if not paths or not hasattr(self, "lab_ide"):
+            return
+        self.lab_ide.import_files(paths)
+        self.set_active_page("lab")
 
     def _apply_chat_size_mode(self) -> None:
         heights = {"compact": 76, "normal": 124, "expanded": 260}
@@ -1251,16 +1365,36 @@ class NativeJarvisHud(QWidget):
                 self.orbital.stop_timer()
                 self._center_stack.setCurrentWidget(self.html_center)
                 self.html_center.set_paused(False)
+        elif hasattr(self, "deck_canvas"):
+            self._center_stack.setCurrentWidget(self.orbital if checked else self.deck_canvas)
         self._refresh_center_mode_labels()
 
     def _fallback_to_native_center(self) -> None:
-        self._center_stack.setCurrentWidget(self.orbital)
-        if not self._low_cpu_btn.isChecked() and not self.orbital._timer.isActive():
+        target = self.orbital if self.html_center is not None else getattr(self, "deck_canvas", self.orbital)
+        self._center_stack.setCurrentWidget(target)
+        if hasattr(self, "orbital") and not self._low_cpu_btn.isChecked() and not self.orbital._timer.isActive():
             self.orbital._timer.start()
         self._refresh_center_mode_labels()
         self._log_label.setText(
             "Centro HTML5 riavviato troppo spesso: attivo fallback PyQt6 nativo."
         )
+
+    def _handle_dock_action(self, action: str) -> None:
+        if action == "page_whiteboard":
+            self.set_active_page("cockpit" if self._active_page == "whiteboard" else "whiteboard")
+            return
+        if action == "page_lab":
+            self.set_active_page("cockpit" if self._active_page == "lab" else "lab")
+            return
+        if action == "toggle_controls":
+            if self._active_page != "cockpit":
+                self.set_active_page("cockpit")
+                self.m58_dock.set_active_key("controls" if not self._right_panel.isHidden() else "")
+                return
+            self.open_side_panel("sistema" if self._right_panel.isHidden() else None)
+            self.m58_dock.set_active_key("controls" if not self._right_panel.isHidden() else "")
+            return
+        self._dispatch_system_action(action)
 
     def open_side_panel(self, panel_id: str | None) -> None:
         """Open, switch, or toggle the side drawer for ``dati``, ``sistema``, or ``plugins``."""
@@ -1384,22 +1518,10 @@ class NativeJarvisHud(QWidget):
         self._page_stack.setCurrentWidget(mapping[key])
         if hasattr(self, "_chat_panel"):
             self._chat_panel.setVisible(key != "lab")
-        for pkey, btn in self._page_nav_buttons.items():
-            if pkey == key:
-                btn.setStyleSheet(
-                    "QPushButton { background: #1B2433; color: #00E5FF; "
-                    "border: 1px solid #00E5FF; border-left: 3px solid #F59E0B; border-radius: 3px; "
-                    "padding: 3px 12px; font-family: 'Consolas', monospace; "
-                    "font-size: 9.5px; font-weight: bold; letter-spacing: 0.08em; }"
-                )
-            else:
-                btn.setStyleSheet(
-                    "QPushButton { background: #0E1520; color: #94A3B8; "
-                    "border: 1px solid #2E3B4E; border-radius: 3px; "
-                    "padding: 3px 12px; font-family: 'Consolas', monospace; "
-                    "font-size: 9.5px; font-weight: bold; letter-spacing: 0.08em; } "
-                    "QPushButton:hover { color: #F1F5F9; border-color: #F59E0B; }"
-                )
+        if hasattr(self, "m58_dock"):
+            self.m58_dock.set_active_key(
+                "board" if key == "whiteboard" else ("ide" if key == "lab" else "")
+            )
         self.update()
         return key
 
@@ -1457,29 +1579,23 @@ class NativeJarvisHud(QWidget):
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         try:
-            w, h = self.width(), self.height()
-            # 100% opaque solid gunmetal mechanical chassis backdrop
-            painter.fillRect(0, 0, w, h, QColor("#0B0F17"))
+            w, h = float(self.width()), float(self.height())
+            is_muted = bool(getattr(self, "_muted", False))
+            acc_hex = M58.MUTED if is_muted else M58.PRI
 
-            # Precision machined engineering grid
-            painter.setPen(QPen(QColor("#131C2B"), 1.0))
-            for gx in range(0, w, 40):
-                painter.drawLine(gx, 0, gx, h)
-            for gy in range(0, h, 40):
-                painter.drawLine(0, gy, w, gy)
+            # Exact Mark-LVIII dark ground + soft center glow + 40px engineering grid
+            painter.fillRect(0, 0, int(w), int(h), QColor(M58.BG))
+            grad = QRadialGradient(w * 0.5, h * 0.44, max(w, h) * 0.55)
+            grad.setColorAt(0.0, QColor(255, 51, 102, 22) if is_muted else QColor(0, 212, 255, 24))
+            grad.setColorAt(0.55, QColor(0, 212, 255, 7))
+            grad.setColorAt(1.0, QColor(M58.BG))
+            painter.fillRect(0, 0, int(w), int(h), grad)
 
-            # Beveled Mark-85 armor corner plates (Gold #F59E0B + Crimson #DC2626 + Steel rivets)
-            blen = 26
-            for idx_c, (cx_b, cy_b, dx, dy) in enumerate(
-                ((4, 4, 1, 1), (w - 4, 4, -1, 1), (4, h - 4, 1, -1), (w - 4, h - 4, -1, -1))
-            ):
-                col = QColor("#F59E0B" if idx_c < 2 else "#DC2626")
-                painter.setPen(QPen(col, 2.2))
-                painter.drawLine(cx_b, cy_b, cx_b + dx * blen, cy_b)
-                painter.drawLine(cx_b, cy_b, cx_b, cy_b + dy * blen)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor("#64748B"))
-                painter.drawEllipse(QPointF(cx_b + dx * 6, cy_b + dy * 6), 2.0, 2.0)
+            painter.setPen(QPen(QColor(0, 212, 255, 18), 1.0))
+            for gx in range(0, int(w), 40):
+                painter.drawLine(gx, 0, gx, int(h))
+            for gy in range(0, int(h), 40):
+                painter.drawLine(0, gy, int(w), gy)
 
             if getattr(self, "_active_page", "cockpit") != "cockpit":
                 return
@@ -1487,89 +1603,48 @@ class NativeJarvisHud(QWidget):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             phase = getattr(self, "_bg_phase", 0.0)
 
-            # Vivid electric-blue & bright-cyan ambient particles across cockpit background
-            painter.setPen(Qt.PenStyle.NoPen)
-            for idx, (fx, fy, speed, rad, alpha) in enumerate(getattr(self, "_bg_particles", ())):
-                px = ((fx + phase * speed * (1 if idx % 2 == 0 else -1)) % 1.0) * w
-                py = ((fy + math.sin(phase * math.pi * 2.0 + idx) * 0.014) % 1.0) * h
-                boost = min(220, alpha + 55)
-                if idx % 3 == 0:
-                    painter.setBrush(QColor(0, 128, 255, boost))
-                else:
-                    painter.setBrush(QColor(0, 229, 255, boost))
-                painter.drawEllipse(QPointF(px, py), rad * 1.15, rad * 1.15)
-
-            # Interconnected electric-blue / bright-cyan robotic circuit bus & cross-links
-            cx, cy = w * 0.5, h * 0.46
-            left_x = 236.0
-            right_x = max(left_x + 80.0, w - 244.0)
+            # 45°-angled circuit conduit traces linking central reactor to panels 01, 02, 05, 06, 07
+            cx, cy = w * 0.5, h * 0.44
+            left_x = 256.0
+            right_x = max(left_x + 120.0, w - 344.0)
             anchors = (
-                (left_x, h * 0.17, 0.42),
-                (left_x, h * 0.34, 0.50),
-                (left_x, h * 0.54, 0.58),
-                (left_x, h * 0.74, 0.46),
-                (right_x, h * 0.17, 0.42),
-                (right_x, h * 0.34, 0.50),
-                (right_x, h * 0.54, 0.58),
-                (right_x, h * 0.74, 0.46),
+                (left_x, h * 0.16, 0.34),
+                (left_x, h * 0.45, 0.52),
+                (left_x, h * 0.62, 0.46),
+                (right_x, h * 0.16, 0.34),
+                (right_x, h * 0.68, 0.44),
             )
-            elbows = [QPointF(cx + (tx - cx) * elbow_frac, ty) for tx, ty, elbow_frac in anchors]
-            wires: list[tuple[QPointF, QPointF, QPointF]] = [
-                (QPointF(cx, cy), elbows[i], QPointF(tx, ty))
-                for i, (tx, ty, _elbow_frac) in enumerate(anchors)
-            ]
-            # Vertical bus rails & diagonal cross-bridges linking elbows to each other
-            for side_base in (0, 4):
-                for j in range(3):
-                    a = elbows[side_base + j]
-                    b = elbows[side_base + j + 1]
-                    mid = QPointF((a.x() + b.x()) * 0.5, (a.y() + b.y()) * 0.5)
-                    wires.append((a, mid, b))
-            # Top and bottom cross-bridges linking left & right circuit networks
-            wires.append((elbows[0], QPointF(cx, h * 0.11), elbows[4]))
-            wires.append((elbows[3], QPointF(cx, h * 0.80), elbows[7]))
+            for idx, (tx, ty, frac) in enumerate(anchors):
+                elbow_x = cx + (tx - cx) * frac
+                p0 = QPointF(cx, cy)
+                p1 = QPointF(elbow_x, ty)
+                p2 = QPointF(tx, ty)
 
-            for idx, (p0, p1, p2) in enumerate(wires):
-                # Outer vivid electric-blue glow + bright-cyan core conductor
-                painter.setPen(QPen(QColor(0, 119, 255, 68), 3.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                painter.drawLine(p0, p1)
-                painter.drawLine(p1, p2)
-                painter.setPen(QPen(QColor(0, 229, 255, 118), 1.25, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.setPen(QPen(QColor(0, 212, 255, 72), 1.2))
                 painter.drawLine(p0, p1)
                 painter.drawLine(p1, p2)
 
-                # Glowing circuit junction nodes with Stark gold capacitor core
                 painter.setPen(Qt.PenStyle.NoPen)
-                for node in (p1, p2):
-                    painter.setBrush(QColor(0, 119, 255, 110))
-                    painter.drawEllipse(node, 4.4, 4.4)
-                    painter.setBrush(QColor("#F59E0B" if node is p1 else "#00E5FF"))
-                    painter.drawEllipse(node, 2.0, 2.0)
+                painter.setBrush(QColor(acc_hex))
+                painter.drawEllipse(p1, 2.5, 2.5)
+                painter.drawEllipse(p2, 2.8, 2.8)
 
-                # Traveling electric pulse along p0 -> p1 -> p2
-                t = (phase * 1.45 + idx * 0.095) % 1.0
+                # Travelling energy spark along conduit
+                t = (phase * 1.15 + idx * 0.18) % 1.0
                 if t < 0.52:
                     u = t / 0.52
                     hx = p0.x() + (p1.x() - p0.x()) * u
                     hy = p0.y() + (p1.y() - p0.y()) * u
-                    tail_u = max(0.0, u - 0.20)
-                    tx0 = p0.x() + (p1.x() - p0.x()) * tail_u
-                    ty0 = p0.y() + (p1.y() - p0.y()) * tail_u
                 else:
                     u = (t - 0.52) / 0.48
                     hx = p1.x() + (p2.x() - p1.x()) * u
                     hy = p1.y() + (p2.y() - p1.y()) * u
-                    tail_u = max(0.0, u - 0.24)
-                    tx0 = p1.x() + (p2.x() - p1.x()) * tail_u
-                    ty0 = p1.y() + (p2.y() - p1.y()) * tail_u
-
-                painter.setPen(QPen(QColor(0, 128, 255, 145), 4.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                painter.drawLine(QPointF(tx0, ty0), QPointF(hx, hy))
-                painter.setPen(QPen(QColor(0, 240, 255, 235), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                painter.drawLine(QPointF(tx0, ty0), QPointF(hx, hy))
-                painter.setBrush(QColor("#e8faff"))
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.drawEllipse(QPointF(hx, hy), 2.5, 2.5)
+                sp_g = QRadialGradient(hx, hy, 8.0)
+                sp_g.setColorAt(0.0, QColor(M58.WHITE))
+                sp_g.setColorAt(0.45, QColor(acc_hex))
+                sp_g.setColorAt(1.0, QColor(0, 0, 0, 0))
+                painter.setBrush(sp_g)
+                painter.drawEllipse(QPointF(hx, hy), 8.0, 8.0)
         finally:
             painter.end()
         super().paintEvent(event)
@@ -1728,55 +1803,36 @@ class NativeJarvisHud(QWidget):
                 self.whiteboard_page.set_status_message(clean)
             return
 
-        ts = time.strftime("%H:%M")
+        ts = time.strftime("%H:%M:%S")
         body = _format_chat_html_text(clean)
         if role == "user":
-            # User bubble right-aligned with Iron-Man gold accent
             block = (
-                "<table width='100%' cellspacing='0' cellpadding='0' style='margin:3px 0;'>"
-                "<tr><td width='16%'></td>"
-                "<td align='right'>"
-                "<table cellspacing='0' cellpadding='7' "
-                "style='background:#171108;border-right:3px solid #f5b041;"
-                "border-top:1px solid #3a2a12;border-left:1px solid #3a2a12;border-bottom:1px solid #3a2a12;'>"
-                "<tr><td>"
-                "<span style='font-size:11px;color:#f5b041;font-family:Consolas,monospace;'>"
-                "<b>[Tu]</b></span> "
-                f"<span style='color:#fff3d6;font-family:Segoe UI,sans-serif;font-size:12.5px;'>{body}</span> "
-                f"<span style='font-size:10px;color:#9c7a44;font-family:Consolas,monospace;'>· {ts}</span>"
-                "</td></tr></table></td></tr></table>"
+                "<div style='margin:4px 0 6px 0;'>"
+                "<span style='font-family:Consolas,monospace;font-size:10px;color:#ffb547;'>"
+                f"<b>[Tu]</b></span> "
+                f"<span style='color:#d8f8ff;font-family:Segoe UI,sans-serif;font-size:12px;'>{body}</span> "
+                f"<span style='font-family:Consolas,monospace;font-size:9px;color:#4a8fa3;'>· {ts}</span>"
+                "</div>"
             )
         elif role == "system":
             is_err = "ERR" in clean.upper()
-            accent = "#ff3355" if is_err else "#ff8c2b"
-            bg = "#1b080d" if is_err else "#1a1008"
+            lbl_col = "#ff3366" if is_err else "#00ff88"
             block = (
-                "<table width='100%' cellspacing='0' cellpadding='0' style='margin:3px 0;'>"
-                "<tr><td align='left'>"
-                "<table width='96%' cellspacing='0' cellpadding='6' "
-                f"style='background:{bg};border-left:3px solid {accent};"
-                f"border-top:1px solid {accent};border-right:1px solid #2b161b;border-bottom:1px solid #2b161b;'>"
-                "<tr><td>"
-                f"<span style='font-size:11px;color:{accent};font-family:Consolas,monospace;'>"
-                "<b>[Sistema]</b></span> "
-                f"<span style='color:#ffdce3;font-family:Segoe UI,sans-serif;font-size:12px;'>{body}</span> "
-                f"<span style='font-size:10px;color:{accent};font-family:Consolas,monospace;'>· {ts}</span>"
-                "</td></tr></table></td></tr></table>"
+                "<div style='margin:4px 0 6px 0;'>"
+                f"<span style='font-family:Consolas,monospace;font-size:10px;color:{lbl_col};'>"
+                f"<b>[Sistema]</b></span> "
+                f"<span style='color:#8ffcff;font-family:Segoe UI,sans-serif;font-size:11.5px;'>{body}</span> "
+                f"<span style='font-family:Consolas,monospace;font-size:9px;color:#4a8fa3;'>· {ts}</span>"
+                "</div>"
             )
         else:
-            # JARVIS bubble left-aligned with electric cyan accent
             block = (
-                "<table width='100%' cellspacing='0' cellpadding='0' style='margin:3px 0;'>"
-                "<tr><td align='left'>"
-                "<table cellspacing='0' cellpadding='7' "
-                "style='background:#061829;border-left:3px solid #00d4ff;"
-                "border-top:1px solid #164466;border-right:1px solid #164466;border-bottom:1px solid #164466;'>"
-                "<tr><td>"
-                "<span style='font-size:11px;color:#00d4ff;font-family:Consolas,monospace;'>"
-                "<b>[JARVIS]</b></span> "
-                f"<span style='color:#d8f2ff;font-family:Segoe UI,sans-serif;font-size:12.5px;'>{body}</span> "
-                f"<span style='font-size:10px;color:#6a96b5;font-family:Consolas,monospace;'>· {ts}</span>"
-                "</td></tr></table></td><td width='14%'></td></tr></table>"
+                "<div style='margin:4px 0 6px 0;'>"
+                "<span style='font-family:Consolas,monospace;font-size:10px;color:#00d4ff;'>"
+                f"<b>[JARVIS]</b></span> "
+                f"<span style='color:#d8f8ff;font-family:Segoe UI,sans-serif;font-size:12px;'>{body}</span> "
+                f"<span style='font-family:Consolas,monospace;font-size:9px;color:#4a8fa3;'>· {ts}</span>"
+                "</div>"
             )
         self._chat_view.append(block)
         self._chat_view.moveCursor(QTextCursor.MoveOperation.End)
@@ -1789,12 +1845,16 @@ class NativeJarvisHud(QWidget):
         self._task_bar.setValue(pct)
         active = pct > 0 or status_text.strip().casefold() not in {"", "idle"}
         self._task_row_widget.setVisible(active)
+        if hasattr(self, "_m58_tasks_empty"):
+            self._m58_tasks_empty.setVisible(not active)
 
     def _apply_audio_level(self, level: float) -> None:
         self._last_flushed_audio_level = level
         self.waveform.set_level(level)
         if hasattr(self, "voice_wave"):
             self.voice_wave.set_level(level)
+        if hasattr(self, "deck_canvas"):
+            self.deck_canvas.set_audio_level(level)
         amp = max(0.25, level)
         self.orbital.set_amp(amp)
         if self.is_html_center_active and self.html_center is not None:
@@ -1847,31 +1907,57 @@ class NativeJarvisHud(QWidget):
 
     def set_state(self, state: str) -> None:
         text = str(state or "IDLE").upper()
+        self._current_state = text
+        self._muted = "MUTE" in text
+        self._speaking = "SPEAK" in text
         self._log_label.setText(f"Stato sistema: {text}")
         if "ERR" in text:
             border, dot_color = "#ff3355", "#ff3355"
+        elif self._muted:
+            border, dot_color = M58.MUTED, M58.MUTED
         elif "THINK" in text or "PROC" in text:
             border, dot_color = "#f5b041", "#f5b041"
         elif "LISTEN" in text:
             border, dot_color = "#34d399", "#34d399"
-        elif "SPEAK" in text:
-            border, dot_color = "#00d4ff", "#7af3ff"
+        elif self._speaking:
+            border, dot_color = M58.AMB, M58.AMB
         else:
-            border, dot_color = "#2b6b96", "#00d4ff"
+            border, dot_color = M58.BORDER_B, M58.PRI
         self._chat_state_dot.setStyleSheet(
-            f"color: {dot_color}; font-size: 11px; border: 0; background: transparent;"
+            f"color: {dot_color}; font-size: 8px; border: 0; background: transparent;"
         )
         self._chat_state_label.setStyleSheet(
-            f"color: {dot_color}; font-family: 'Consolas', monospace; font-size: 10px; "
+            f"color: {dot_color}; font-family: 'Consolas', monospace; font-size: 8.5px; "
             "font-weight: bold; letter-spacing: 0.08em; border: 0; background: transparent;"
         )
         self._chat_state_label.setText(f"JARVIS · {text}")
         self._chat_panel.setStyleSheet(
-            "QFrame#ChatPanelFrame { background: #000000; border: 0; } "
+            "QFrame#ChatPanelFrame { background: transparent; border: 0; } "
             f"QFrame#ChatPanelFrame QLineEdit {{ border: 1px solid {border}; }}"
         )
+        if hasattr(self, "m58_header"):
+            self.m58_header.set_state(text, muted=self._muted, speaking=self._speaking)
+        if hasattr(self, "deck_canvas"):
+            self.deck_canvas.set_state(text, muted=self._muted, speaking=self._speaking)
+        if hasattr(self, "m58_dock"):
+            self.m58_dock.set_status(muted=self._muted, speaking=self._speaking)
+        if hasattr(self, "_mic_toggle_btn"):
+            if self._muted:
+                self._mic_toggle_btn.setText("🔇 MIC MUTED")
+                self._mic_toggle_btn.setStyleSheet(
+                    f"QPushButton {{ background: #260710; color: {M58.MUTED}; border: 1px solid #7d1a35; "
+                    "border-radius: 2px; padding: 4px 8px; font-family: 'Consolas', monospace; font-size: 9.5px; font-weight: bold; } "
+                    f"QPushButton:hover {{ border-color: {M58.MUTED}; }}"
+                )
+            else:
+                self._mic_toggle_btn.setText("🎙 MIC ACTIVE")
+                self._mic_toggle_btn.setStyleSheet(
+                    f"QPushButton {{ background: #031f16; color: {M58.GREEN}; border: 1px solid #0e6b4a; "
+                    "border-radius: 2px; padding: 4px 8px; font-family: 'Consolas', monospace; font-size: 9.5px; font-weight: bold; } "
+                    f"QPushButton:hover {{ border-color: {M58.GREEN}; }}"
+                )
         if hasattr(self, "voice_wave"):
-            self.voice_wave.set_speaking("SPEAK" in text or "LISTEN" in text)
+            self.voice_wave.set_speaking(self._speaking or "LISTEN" in text)
         if hasattr(self, "integrity_bar") and "ERR" in text:
             self.integrity_bar.set_value(
                 compute_system_integrity(None, None, has_error=True)
@@ -1941,6 +2027,22 @@ class NativeJarvisHud(QWidget):
             self.system_bars.set_values(max(10, 100 - cpu_i // 2), max(10, 100 - ram_i // 2), integrity)
         if hasattr(self, "integrity_bar"):
             self.integrity_bar.set_value(integrity)
+        cpu_v = float(s.get("cpu")) if isinstance(s.get("cpu"), (int, float)) else 0.0
+        ram_v = float(s.get("ram")) if isinstance(s.get("ram"), (int, float)) else 0.0
+        gpu_v = s.get("gpu")
+        disk_v = s.get("disk")
+        if hasattr(self, "m58_gauges"):
+            self.m58_gauges["CPU"].set_value(cpu_v, f"{cpu_v:.0f}%" if isinstance(s.get("cpu"), (int, float)) else "--")
+            self.m58_gauges["MEMORY"].set_value(ram_v, f"{ram_v:.0f}%" if isinstance(s.get("ram"), (int, float)) else "--")
+            if isinstance(gpu_v, (int, float)) and gpu_v >= 0:
+                self.m58_gauges["GPU"].set_value(float(gpu_v), f"{float(gpu_v):.0f}%")
+            else:
+                self.m58_gauges["GPU"].set_value(0.0, "N/A")
+            if isinstance(disk_v, (int, float)) and disk_v >= 0:
+                self.m58_gauges["DISK"].set_value(float(disk_v), f"{float(disk_v):.0f}%")
+        if hasattr(self, "deck_canvas"):
+            net_lbl = _format_rate(net) if isinstance(net, (int, float)) else "0 B/s"
+            self.deck_canvas.set_telemetry(cpu_v, ram_v, net_lbl)
         if hasattr(self, "wifi_radar") and isinstance(net, (int, float)):
             self.wifi_radar.set_net_rate(_format_rate(net))
 
@@ -2070,6 +2172,12 @@ class NativeJarvisHud(QWidget):
             self.weather_widget.stop_timers()
         if hasattr(self, "lab_ide"):
             self.lab_ide.stop_timers()
+        if hasattr(self, "m58_header"):
+            self.m58_header.stop_timers()
+        if hasattr(self, "open_windows"):
+            self.open_windows.stop_timers()
+        if hasattr(self, "deck_canvas"):
+            self.deck_canvas.stop_timer()
         self.orbital.stop_timer()
         if self.html_center is not None:
             self.html_center.shutdown()

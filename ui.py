@@ -1467,9 +1467,11 @@ class MainWindow(QMainWindow):
         from ui_components.native_hud import NativeJarvisHud
         from ui_components.native_whiteboard import NativeStudyWhiteboard
 
+        use_hybrid_flag = str(os.environ.get("JARVIS_HYBRID_CENTER", "") or "").strip().casefold()
         self._native_hud = NativeJarvisHud(
             on_send_text=self._send_native_text,
             on_system_action=self._system_action,
+            use_html_center=(use_hybrid_flag in {"1", "true", "yes", "on"}),
         )
         self._hud_cam_stack.addWidget(self._native_hud)
         self._native_whiteboard = NativeStudyWhiteboard(
@@ -3810,6 +3812,8 @@ class MainWindow(QMainWindow):
             "autostart": "_toggle_autostart",
             "remote": "_open_remote",
             "dictation": "_toggle_dictation",
+            "mute": "_toggle_mute",
+            "interrupt": "_do_interrupt",
             "customize": "_open_customize",
             "audio": "_open_audio_devices",
             "memory": "_open_memory_panel",
