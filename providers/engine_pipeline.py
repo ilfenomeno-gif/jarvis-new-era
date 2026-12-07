@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import sys
 import time
@@ -179,6 +180,10 @@ class PipelineEngine:
         self._vad_started = False
         # Per-turn stage timings, printed to the console when the turn ends.
         self._timing: dict = {}
+        # Optional `text -> bool`: does this message need a tool? Set by the app
+        # from the neural router. None keeps the full prompt on every turn.
+        self.tool_gate = None
+        self._lean = False
 
     # ── configuration ────────────────────────────────────────────────────────
     def _read_config(self, config) -> None:
@@ -238,6 +243,8 @@ class PipelineEngine:
         if system.startswith("Istruzione di personalità attuale:") and "\n" in system:
             system = system.partition("\n")[2].lstrip("\n")
         personality = current_personality_prompt()
+        if getattr(self, "_lean", False):
+            system = _lean_system(system)
         if personality:
             system = personality + "\n\n" + system
         if context:
@@ -247,7 +254,8 @@ class PipelineEngine:
         timing = getattr(self, "_timing", None)
         if timing is not None:
             timing["prompt"] = (
-                f"[PROMPT] system={len(system)} context={len(context or '')} "
+                f"[PROMPT] {'LEAN ' if getattr(self, '_lean', False) else ''}"
+                f"system={len(system)} context={len(context or '')} "
                 f"personality={len(personality or '')} "
                 f"history={sum(len(str(m.get('content', ''))) for m in trimmed)}"
                 f" msgs={len(trimmed)}"
@@ -370,6 +378,7 @@ class PipelineEngine:
         self._history.append({"role": "user", "content": content})
         self._done_calls.clear()
         self._rounds = 0
+        self._lean = self._wants_lean(content)
         self._queue_generation()
 
     async def send_tool_response(self, *, function_responses) -> None:
@@ -499,7 +508,8 @@ class PipelineEngine:
         from core.telemetry import record_span_error
 
         iterator = retry_stream(
-            lambda: self._llm.chat(self._messages(), self._tools),
+            lambda: self._llm.chat(
+                self._messages(), None if getattr(self, "_lean", False) else self._tools),
             self._max_retries,
             timeout=self._provider_timeout,
         ).__aiter__()
@@ -908,14 +918,119 @@ class PipelineEngine:
             # It also clears main.py's stall watchdog immediately, so a local
             # model taking its time never looks like a dead connection.
             await self._emit(Msg.heard(text))
+            if await self._try_smalltalk(text):
+                return text
             await self.send_client_content(
                 turns={"role": "user", "parts": [{"text": text}]})
         return text
+
+    def _wants_lean(self, content) -> bool:
+        """True when this turn can be answered without tools or the full prompt.
+
+        The full system prompt plus tool declarations are ~17k tokens; a short
+        chat message pays seconds of prefill for none of it. Conservative on
+        purpose: a plain short text, a gate that says no tool is relevant, and
+        any doubt or error keeps the full prompt.
+        """
+        gate = getattr(self, "tool_gate", None)
+        if gate is None or not isinstance(content, str) or not self._tools:
+            return False
+        if os.environ.get("JARVIS_LEAN_PROMPT", "1") == "0":
+            return False
+        if len(content.split()) > _LEAN_MAX_WORDS or content.lstrip().startswith("["):
+            return False
+        try:
+            return not gate(content)
+        except Exception:
+            return False
+
+    async def _try_smalltalk(self, text: str) -> bool:
+        """Answer a bare greeting/thanks locally, with no LLM round trip.
+
+        The full system prompt and tool declarations are ~17k tokens; sending
+        them to say "ciao" back cost ~20 s. Only exact matches qualify, and
+        never while another answer is in flight, so anything ambiguous takes
+        the normal path.
+        """
+        if self._closed or (self._gen and not self._gen.done()):
+            return False
+        language = getattr(self._stt, "detected_language", "") or "it"
+        reply = smalltalk_reply(text, language)
+        if reply is None:
+            return False
+        started = time.monotonic()
+        self._history.append({"role": "user", "content": text})
+        self._history.append({"role": "assistant", "content": reply})
+        self._done_calls.clear()
+        self._rounds = 0
+        self._timing["prompt"] = "[PROMPT] smalltalk fast-path: no LLM call"
+        self._timing["llm"] = 0.0
+        self._timing["chars"] = len(reply)
+        await self._emit(Msg.said(reply))
+        await self._speak(reply)
+        self._log(f"SYS: replied locally in {time.monotonic() - started:.2f}s")
+        self._print_timing()
+        await self._emit(Msg.turn_end())
+        return True
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Helpers
 # ─────────────────────────────────────────────────────────────────────────────
+_LEAN_MAX_WORDS = 12
+_LEAN_BASE = (
+    "Sei un assistente vocale conciso. Rispondi nella lingua dell'utente, "
+    "in modo breve e naturale. Non hai strumenti in questo turno: se serve "
+    "un'azione sul computer, dillo e chiedi di ripetere la richiesta."
+)
+
+
+def _lean_system(system: str) -> str:
+    """The identity block of the full prompt plus a short fixed instruction."""
+    match = re.search(r"\[IDENTITY\].*?(?:\n\n|\Z)", system, re.DOTALL)
+    identity = match.group(0).strip() if match else ""
+    return (identity + "\n\n" + _LEAN_BASE).strip()
+
+
+_SMALLTALK = {
+    "greeting": {"ciao", "ciao jarvis", "hey", "hey jarvis", "ehi", "ehi jarvis",
+                 "salve", "buongiorno", "buonasera", "buonanotte",
+                 "hello", "hi", "hi jarvis", "hello jarvis",
+                 "good morning", "good evening"},
+    "howare": {"come stai", "come va", "tutto bene", "how are you"},
+    "thanks": {"grazie", "grazie mille", "grazie jarvis", "thanks", "thank you"},
+    "ack": {"ok", "okay", "va bene", "perfetto", "ottimo", "bene"},
+}
+_SMALLTALK_REPLIES = {
+    "it": {
+        "greeting": ["Ciao! Come posso aiutarti?", "Ciao! Dimmi pure."],
+        "howare": ["Sto bene, grazie! Tu come stai?"],
+        "thanks": ["Prego!", "Di nulla!"],
+        "ack": ["Perfetto.", "Va bene."],
+    },
+    "en": {
+        "greeting": ["Hello! How can I help?", "Hi! What can I do for you?"],
+        "howare": ["I'm doing well, thank you! How about you?"],
+        "thanks": ["You're welcome!", "Anytime!"],
+        "ack": ["Alright.", "Understood."],
+    },
+}
+
+
+def smalltalk_reply(text: str, language: str = "it") -> str | None:
+    """A canned reply when `text` is nothing but a greeting/thanks/ack."""
+    import random
+    import string
+
+    cleaned = text.casefold().strip().strip(string.punctuation + " ¿¡").strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    english = language.casefold().startswith("en")
+    for kind, phrases in _SMALLTALK.items():
+        if cleaned in phrases:
+            table = _SMALLTALK_REPLIES["en" if english else "it"]
+            return random.choice(table[kind])
+    return None
+
 class _ReasoningFilter:
     """Removes a reasoning model's private thinking from what gets said.
 

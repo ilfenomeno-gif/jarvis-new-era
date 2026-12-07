@@ -1,0 +1,456 @@
+[
+ {
+  "query": "ciao",
+  "category": "short",
+  "network_s": 4.448,
+  "prefill_s": 7.252,
+  "model_s": 0.401,
+  "first_sound_s": 7.653,
+  "playback_s": 0.018,
+  "tool_s": null,
+  "turn_end_s": 8.537,
+  "prompt_n": 47483,
+  "cached_n": null,
+  "tools": []
+ },
+ {
+  "query": "grazie mille",
+  "category": "short",
+  "network_s": 13.094,
+  "prefill_s": 14.148,
+  "model_s": 0.35,
+  "first_sound_s": 14.497,
+  "playback_s": 0.909,
+  "tool_s": null,
+  "turn_end_s": 15.375,
+  "prompt_n": 47710,
+  "cached_n": null,
+  "tools": []
+ },
+ {
+  "query": "come stai",
+  "category": "short",
+  "network_s": 0.097,
+  "prefill_s": 1.384,
+  "model_s": 0.714,
+  "first_sound_s": 2.098,
+  "playback_s": 0.082,
+  "tool_s": null,
+  "turn_end_s": 5.164,
+  "prompt_n": 47936,
+  "cached_n": null,
+  "tools": []
+ },
+ {
+  "query": "buongiorno Jarvis",
+  "category": "short",
+  "network_s": 6.857,
+  "prefill_s": 7.848,
+  "model_s": 0.451,
+  "first_sound_s": 8.299,
+  "playback_s": 0.044,
+  "tool_s": null,
+  "turn_end_s": 9.97,
+  "prompt_n": 48247,
+  "cached_n": null,
+  "tools": []
+ },
+ {
+  "query": "che ore sono",
+  "category": "short",
+  "network_s": 3.914,
+  "prefill_s": 4.929,
+  "model_s": 0.358,
+  "first_sound_s": 5.287,
+  "playback_s": 0.05,
+  "tool_s": null,
+  "turn_end_s": 10.599,
+  "prompt_n": 48501,
+  "cached_n": null,
+  "tools": []
+ },
+ {
+  "query": "quanto fa 2+2",
+  "category": "short",
+  "network_s": 0.57,
+  "prefill_s": 3.095,
+  "model_s": 0.536,
+  "first_sound_s": 3.632,
+  "playback_s": 0.067,
+  "tool_s": -1.825,
+  "turn_end_s": 5.291,
+  "prompt_n": 48910,
+  "cached_n": null,
+  "tools": [
+   "calculator"
+  ]
+ },
+ {
+  "query": "meteo Roma oggi",
+  "category": "short",
+  "network_s": 4.829,
+  "prefill_s": 12.729,
+  "model_s": 0.073,
+  "first_sound_s": 12.803,
+  "playback_s": 0.079,
+  "tool_s": -7.475,
+  "turn_end_s": 14.691,
+  "prompt_n": 49203,
+  "cached_n": null,
+  "tools": [
+   "weather_report"
+  ]
+ },
+ {
+  "query": "apri il browser",
+  "category": "short",
+  "network_s": 5.954,
+  "prefill_s": 13.158,
+  "model_s": 0.341,
+  "first_sound_s": 13.499,
+  "playback_s": 0.05,
+  "tool_s": -7.06,
+  "turn_end_s": 14.594,
+  "prompt_n": 49529,
+  "cached_n": null,
+  "tools": [
+   "open_app"
+  ]
+ },
+ {
+  "query": "abbassa il volume",
+  "category": "short",
+  "network_s": 3.791,
+  "prefill_s": 7.16,
+  "model_s": 0.376,
+  "first_sound_s": 7.536,
+  "playback_s": 0.064,
+  "tool_s": -3.22,
+  "turn_end_s": 8.757,
+  "prompt_n": 49806,
+  "cached_n": null,
+  "tools": [
+   "computer_settings"
+  ]
+ },
+ {
+  "query": "fai uno screenshot",
+  "category": "short",
+  "network_s": 0.215,
+  "prefill_s": 2.164,
+  "model_s": 0.207,
+  "first_sound_s": 2.37,
+  "playback_s": 0.025,
+  "tool_s": -1.588,
+  "turn_end_s": 4.726,
+  "prompt_n": 50134,
+  "cached_n": null,
+  "tools": [
+   "computer_control"
+  ]
+ },
+ {
+  "query": "sto bene tu, come va la giornata",
+  "category": "medium",
+  "network_s": 0.169,
+  "prefill_s": 1.39,
+  "model_s": 0.606,
+  "first_sound_s": 1.996,
+  "playback_s": 0.042,
+  "tool_s": null,
+  "turn_end_s": 9.974,
+  "prompt_n": 50428,
+  "cached_n": null,
+  "tools": []
+ },
+ {
+  "query": "raccontami una barzelletta breve sui gatti",
+  "category": "medium",
+  "network_s": 1.039,
+  "prefill_s": 3.073,
+  "model_s": null,
+  "first_sound_s": null,
+  "playback_s": null,
+  "tool_s": null,
+  "turn_end_s": 3.077,
+  "prompt_n": null,
+  "cached_n": null,
+  "tools": []
+ },
+ {
+  "query": "qual e la capitale della Francia",
+  "category": "medium",
+  "network_s": 5.651,
+  "prefill_s": 17.987,
+  "model_s": 0.582,
+  "first_sound_s": 18.568,
+  "playback_s": 0.049,
+  "tool_s": -12.376,
+  "turn_end_s": 24.245,
+  "prompt_n": 51174,
+  "cached_n": null,
+  "tools": [
+   "web_search"
+  ]
+ },
+ {
+  "query": "spiegami in due parole cos'e un buco nero",
+  "category": "medium",
+  "network_s": 0.245,
+  "prefill_s": 28.065,
+  "model_s": 0.539,
+  "first_sound_s": 28.604,
+  "playback_s": 0.076,
+  "tool_s": -27.734,
+  "turn_end_s": 35.405,
+  "prompt_n": 51659,
+  "cached_n": null,
+  "tools": [
+   "web_search"
+  ]
+ },
+ {
+  "query": "dimmi che giorno e oggi della settimana",
+  "category": "medium",
+  "network_s": 2.385,
+  "prefill_s": 3.863,
+  "model_s": 0.061,
+  "first_sound_s": 3.925,
+  "playback_s": 0.023,
+  "tool_s": null,
+  "turn_end_s": 7.153,
+  "prompt_n": 52112,
+  "cached_n": null,
+  "tools": []
+ },
+ {
+  "query": "che tempo fa a Roma domani mattina",
+  "category": "medium",
+  "network_s": 0.211,
+  "prefill_s": 3.04,
+  "model_s": 0.419,
+  "first_sound_s": 3.459,
+  "playback_s": 0.019,
+  "tool_s": -2.052,
+  "turn_end_s": 9.501,
+  "prompt_n": 52489,
+  "cached_n": null,
+  "tools": [
+   "weather_report"
+  ]
+ },
+ {
+  "query": "cerca su internet le ultime notizie di tecnologia",
+  "category": "medium",
+  "network_s": 0.166,
+  "prefill_s": 0.961,
+  "model_s": 0.555,
+  "first_sound_s": 1.517,
+  "playback_s": 0.019,
+  "tool_s": null,
+  "turn_end_s": 10.113,
+  "prompt_n": 52716,
+  "cached_n": null,
+  "tools": []
+ },
+ {
+  "query": "imposta un timer di cinque minuti per la pasta",
+  "category": "medium",
+  "network_s": 0.546,
+  "prefill_s": 2.754,
+  "model_s": 0.731,
+  "first_sound_s": 3.485,
+  "playback_s": 0.074,
+  "tool_s": -1.924,
+  "turn_end_s": 8.129,
+  "prompt_n": 53276,
+  "cached_n": null,
+  "tools": [
+   "pomodoro_timer"
+  ]
+ },
+ {
+  "query": "apri il blocco note e scrivi una lista della spesa",
+  "category": "medium",
+  "network_s": 0.313,
+  "prefill_s": 9.152,
+  "model_s": 0.318,
+  "first_sound_s": 9.47,
+  "playback_s": 0.022,
+  "tool_s": -8.612,
+  "turn_end_s": 12.722,
+  "prompt_n": 54287,
+  "cached_n": null,
+  "tools": [
+   "cua_driver",
+   "cua_driver"
+  ]
+ },
+ {
+  "query": "metti in pausa la musica che sto parlando al telefono",
+  "category": "medium",
+  "network_s": 0.513,
+  "prefill_s": 5.832,
+  "model_s": 0.897,
+  "first_sound_s": 6.728,
+  "playback_s": 0.048,
+  "tool_s": -5.701,
+  "turn_end_s": 12.142,
+  "prompt_n": 54707,
+  "cached_n": null,
+  "tools": [
+   "spotify_music_control"
+  ]
+ },
+ {
+  "query": "che tempo fa a Roma domani e devo portare l'ombrello per andare in centro nel pomeriggio",
+  "category": "long",
+  "network_s": 0.219,
+  "prefill_s": 2.42,
+  "model_s": 0.534,
+  "first_sound_s": 2.954,
+  "playback_s": 0.284,
+  "tool_s": -2.21,
+  "turn_end_s": 12.527,
+  "prompt_n": 55191,
+  "cached_n": null,
+  "tools": [
+   "weather_report"
+  ]
+ },
+ {
+  "query": "ho avuto una giornata lunga al lavoro e vorrei solo rilassarmi un po', hai qualche consiglio semplice per stasera",
+  "category": "long",
+  "network_s": 0.188,
+  "prefill_s": 1.262,
+  "model_s": 1.631,
+  "first_sound_s": 2.894,
+  "playback_s": 0.013,
+  "tool_s": null,
+  "turn_end_s": 25.507,
+  "prompt_n": 55797,
+  "cached_n": null,
+  "tools": []
+ },
+ {
+  "query": "spiegami con parole semplici come funziona la fotosintesi e perche e importante per le piante e per noi",
+  "category": "long",
+  "network_s": 0.179,
+  "prefill_s": 1.587,
+  "model_s": 0.533,
+  "first_sound_s": 2.12,
+  "playback_s": 0.015,
+  "tool_s": null,
+  "turn_end_s": 32.543,
+  "prompt_n": 56833,
+  "cached_n": null,
+  "tools": []
+ },
+ {
+  "query": "cerca su internet quali sono i migliori ristoranti di pesce a Napoli e dimmi i primi tre che trovi",
+  "category": "long",
+  "network_s": 0.188,
+  "prefill_s": 4.623,
+  "model_s": 0.31,
+  "first_sound_s": 4.933,
+  "playback_s": 0.115,
+  "tool_s": -4.147,
+  "turn_end_s": 10.952,
+  "prompt_n": 58081,
+  "cached_n": null,
+  "tools": [
+   "browser_automation"
+  ]
+ },
+ {
+  "query": "apri il browser e cerca il meteo di Roma per questo fine settimana, poi dimmi se piove",
+  "category": "long",
+  "network_s": 0.265,
+  "prefill_s": 7.082,
+  "model_s": 0.621,
+  "first_sound_s": 7.703,
+  "playback_s": 0.072,
+  "tool_s": -6.862,
+  "turn_end_s": 14.541,
+  "prompt_n": 58746,
+  "cached_n": null,
+  "tools": [
+   "open_app",
+   "web_search"
+  ]
+ },
+ {
+  "query": "quanto fa venti per trentacinque meno cento diviso per quattro, spiegami anche i passaggi del calcolo",
+  "category": "long",
+  "network_s": 0.308,
+  "prefill_s": 3.717,
+  "model_s": 0.45,
+  "first_sound_s": 4.167,
+  "playback_s": 0.07,
+  "tool_s": -2.799,
+  "turn_end_s": 26.226,
+  "prompt_n": 59379,
+  "cached_n": null,
+  "tools": [
+   "calculator"
+  ]
+ },
+ {
+  "query": "puoi riassumermi in tre frasi quello che abbiamo detto finora in questa conversazione senza inventare nulla",
+  "category": "long",
+  "network_s": 0.179,
+  "prefill_s": 3.194,
+  "model_s": 1.046,
+  "first_sound_s": 4.24,
+  "playback_s": 0.074,
+  "tool_s": -3.437,
+  "turn_end_s": 10.339,
+  "prompt_n": 60415,
+  "cached_n": null,
+  "tools": [
+   "organize_chat"
+  ]
+ },
+ {
+  "query": "traduci in inglese la frase buongiorno, vorrei prenotare un tavolo per due persone stasera alle otto",
+  "category": "long",
+  "network_s": 0.224,
+  "prefill_s": 2.848,
+  "model_s": 0.887,
+  "first_sound_s": 3.735,
+  "playback_s": 0.005,
+  "tool_s": null,
+  "turn_end_s": 8.993,
+  "prompt_n": 60918,
+  "cached_n": null,
+  "tools": []
+ },
+ {
+  "query": "dammi tre idee per una cena veloce con pasta, pomodoro e basilico che posso preparare in venti minuti",
+  "category": "long",
+  "network_s": 0.3,
+  "prefill_s": 5.035,
+  "model_s": 0.786,
+  "first_sound_s": 5.821,
+  "playback_s": 0.047,
+  "tool_s": null,
+  "turn_end_s": 46.713,
+  "prompt_n": 61419,
+  "cached_n": null,
+  "tools": []
+ },
+ {
+  "query": "chi ha vinto i mondiali di calcio del 2030, se non lo sai dimmelo chiaramente senza inventare",
+  "category": "long",
+  "network_s": 0.195,
+  "prefill_s": 2.204,
+  "model_s": 1.071,
+  "first_sound_s": 3.275,
+  "playback_s": 0.079,
+  "tool_s": null,
+  "turn_end_s": 12.452,
+  "prompt_n": 63069,
+  "cached_n": null,
+  "tools": []
+ }
+]

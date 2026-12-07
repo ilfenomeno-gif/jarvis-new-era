@@ -481,6 +481,7 @@ def test_select_tool_declarations_is_opt_in(monkeypatch):
     obj._recent_user_texts = collections.deque(["che meteo fa"], maxlen=6)
     obj._tools_used = set()
     monkeypatch.delenv("JARVIS_TOOL_ROUTING", raising=False)
+    monkeypatch.setenv("JARVIS_FULL_TOOLS", "1")
     full = obj._select_tool_declarations()
     assert len(full) == len(main.TOOL_DECLARATIONS) + 4
     monkeypatch.setenv("JARVIS_TOOL_ROUTING", "1")

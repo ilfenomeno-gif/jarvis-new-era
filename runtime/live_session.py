@@ -6,6 +6,8 @@ import asyncio
 import json
 import logging
 import os
+import random
+import re
 import time
 import traceback
 from contextlib import asynccontextmanager, suppress
@@ -97,6 +99,11 @@ async def open_session(live, live_model: str, config):
         part("llm"), part("stt"), part("tts"), config=config, log=live.ui.write_log,
     )
     engine.auto_turn = not getattr(live, "_ptt_enabled", False)
+    router = getattr(live, "_neural_router", None)
+    if router is not None:
+        engine.tool_gate = lambda text: bool(
+            router.route(text, top_k=1, threshold=0.2, explore=False)
+        )
     live._engine = engine
     try:
         await engine.warmup()
@@ -238,6 +245,16 @@ def _iter_leaf_exceptions(err: BaseException) -> list[BaseException]:
     return [err]
 
 
+def quota_backoff_delay(attempt: int, rng=random.random) -> float:
+    """Exponential backoff for 429s (1s, 2s, 4s, ... capped) with up to 25% jitter."""
+    base = min(2 ** max(0, attempt), 30)
+    return round(base * (1 + 0.25 * rng()), 2)
+
+
+def _is_quota_error(err_str: str) -> bool:
+    return bool(re.search(r"\b429\b|RESOURCE_EXHAUSTED", err_str))
+
+
 async def _handle_connection_error(live, err: BaseException, resumed_with: bool) -> bool:
     """Handle connection exception; returns True to reconnect immediately without delay."""
     main = _main()
@@ -299,6 +316,15 @@ async def _handle_connection_error(live, err: BaseException, resumed_with: bool)
             await asyncio.sleep(1)
         main._live_log("[JARVIS] New API key saved — reconnecting...")
         return True
+
+    if _is_quota_error(err_str):
+        attempt = getattr(live, "_quota_attempts", 0)
+        live._quota_attempts = attempt + 1
+        delay = quota_backoff_delay(attempt)
+        live._conn_backoff = delay
+        main._live_log(f"[QUOTA] 429 hit, backing off {delay:g}s", logging.WARNING)
+        live.ui.write_log(f"NET: Quota Gemini raggiunta — nuovo tentativo tra {delay:g}s.")
+        return False
 
     is_net_err = any(
         isinstance(leaf, (TimeoutError, ConnectionRefusedError, OSError))
@@ -484,6 +510,7 @@ async def run_session_loop(live) -> None:
                     live._interrupted = False
 
                     main._live_log("[JARVIS] Connected.")
+                    live._quota_attempts = 0
                     if resumed_with:
                         live.ui.write_log("SYS: Reconnected — conversation restored.")
                     live.ui.set_state("LISTENING")

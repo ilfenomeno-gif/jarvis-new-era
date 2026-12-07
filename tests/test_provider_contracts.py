@@ -116,6 +116,81 @@ def test_live_realtime_audio_uses_provider_audio_contract():
     asyncio.run(run())
 
 
+def test_smalltalk_fast_path_skips_the_llm():
+    from providers.engine_pipeline import smalltalk_reply
+
+    assert smalltalk_reply("Ciao!") is not None
+    assert smalltalk_reply("  grazie. ") is not None
+    assert smalltalk_reply("ciao apri il browser") is None
+    assert smalltalk_reply("thanks", "en") in ("You're welcome!", "Anytime!")
+
+    class HelloSTT:
+        caps = {}
+
+        async def transcribe(self, pcm, sample_rate=16000, language=""):
+            return "ciao"
+
+    class TTS:
+        caps = {}
+
+        async def speak(self, text, voice=""):
+            yield b"\x00\x00" * 24
+
+    llm = MockLLM()
+
+    async def run():
+        engine = PipelineEngine(llm, HelloSTT(), TTS(), config=MockLiveConfig())
+        await engine.send_realtime_input(audio=SimpleNamespace(data=b"\x00\x00" * 4096))
+        assert await engine.flush_microphone() == "ciao"
+        assert engine._gen is None
+        kinds = []
+        while not engine._queue.empty():
+            msg = engine._queue.get_nowait()
+            sc = msg.server_content
+            kinds.append("end" if sc and sc.turn_complete else "other")
+        await engine.close()
+        return kinds, engine._history
+
+    kinds, history = asyncio.run(run())
+    assert llm.calls == 0
+    assert kinds[-1] == "end"
+    assert [m["role"] for m in history] == ["user", "assistant"]
+
+
+def test_lean_prompt_drops_tools_only_when_gate_says_no_tool():
+    class LLM:
+        caps = {"tools": True, "tool_format": "openai"}
+
+        def __init__(self):
+            self.seen = []
+
+        async def chat(self, messages, tools=None, *, stream=True):
+            self.seen.append((messages, tools))
+            yield {"text": "Bene."}
+
+    full = "[IDENTITY]\nYour name is Jarvis.\n\n" + "regole lunghe " * 500
+    cfg = SimpleNamespace(system_instruction=full, tools=MockLiveConfig.tools)
+
+    async def ask(text, needs_tool):
+        llm = LLM()
+        engine = PipelineEngine(llm, None, None, config=cfg)
+        engine.tool_gate = lambda t: needs_tool
+        await engine.send_client_content(turns={"parts": [{"text": text}]})
+        await asyncio.wait_for(engine._gen, timeout=2)
+        await engine.close()
+        return llm.seen[0]
+
+    messages, tools = asyncio.run(ask("sto bene tu", False))
+    assert tools is None
+    assert len(messages[0]["content"]) < 600 and "Jarvis" in messages[0]["content"]
+
+    messages, tools = asyncio.run(ask("apri il browser", True))
+    assert tools and len(messages[0]["content"]) > 5000
+
+    messages, tools = asyncio.run(ask("una frase " * 10, False))
+    assert tools
+
+
 def test_mock_provider_matrix_retries_and_emits_contract_spans():
     stt, llm, tts = MockSTT(), MockLLM(), MockTTS()
     tracer, exporter, provider = _tracer()

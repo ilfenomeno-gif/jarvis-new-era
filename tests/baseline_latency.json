@@ -1,0 +1,138 @@
+{
+ "tag": "baseline_full",
+ "turns": 30,
+ "categories": {
+  "short": {
+   "network_s": {
+    "median": 4.181,
+    "max": 13.094,
+    "n": 10
+   },
+   "prefill_s": {
+    "median": 7.206,
+    "max": 14.148,
+    "n": 10
+   },
+   "model_s": {
+    "median": 0.367,
+    "max": 0.714,
+    "n": 10
+   },
+   "first_sound_s": {
+    "median": 7.595,
+    "max": 14.497,
+    "n": 10
+   },
+   "playback_s": {
+    "median": 0.057,
+    "max": 0.909,
+    "n": 10
+   },
+   "tool_s": {
+    "median": -3.22,
+    "max": -1.588,
+    "n": 5
+   },
+   "turn_end_s": {
+    "median": 9.364,
+    "max": 15.375,
+    "n": 10
+   },
+   "prompt_n": {
+    "median": 48705.5,
+    "max": 50134,
+    "n": 10
+   },
+   "cached_n": null
+  },
+  "medium": {
+   "network_s": {
+    "median": 0.413,
+    "max": 5.651,
+    "n": 10
+   },
+   "prefill_s": {
+    "median": 3.468,
+    "max": 28.065,
+    "n": 10
+   },
+   "model_s": {
+    "median": 0.555,
+    "max": 0.897,
+    "n": 9
+   },
+   "first_sound_s": {
+    "median": 3.925,
+    "max": 28.604,
+    "n": 9
+   },
+   "playback_s": {
+    "median": 0.042,
+    "max": 0.076,
+    "n": 9
+   },
+   "tool_s": {
+    "median": -7.156,
+    "max": -1.924,
+    "n": 6
+   },
+   "turn_end_s": {
+    "median": 10.043,
+    "max": 35.405,
+    "n": 10
+   },
+   "prompt_n": {
+    "median": 52489,
+    "max": 54707,
+    "n": 9
+   },
+   "cached_n": null
+  },
+  "long": {
+   "network_s": {
+    "median": 0.207,
+    "max": 0.308,
+    "n": 10
+   },
+   "prefill_s": {
+    "median": 3.021,
+    "max": 7.082,
+    "n": 10
+   },
+   "model_s": {
+    "median": 0.704,
+    "max": 1.631,
+    "n": 10
+   },
+   "first_sound_s": {
+    "median": 3.951,
+    "max": 7.703,
+    "n": 10
+   },
+   "playback_s": {
+    "median": 0.071,
+    "max": 0.284,
+    "n": 10
+   },
+   "tool_s": {
+    "median": -3.437,
+    "max": -2.21,
+    "n": 5
+   },
+   "turn_end_s": {
+    "median": 13.534,
+    "max": 46.713,
+    "n": 10
+   },
+   "prompt_n": {
+    "median": 59062.5,
+    "max": 63069,
+    "n": 10
+   },
+   "cached_n": null
+  }
+ },
+ "setup": {
+  "t_setup_s": 6.85
+ }
+}

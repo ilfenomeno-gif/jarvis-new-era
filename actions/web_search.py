@@ -34,12 +34,26 @@ def _note_gemini_error(exc: Exception) -> None:
         if not already:
             print(
                 "[WebSearch] Gemini grounding quota exhausted — skipping it for "
-                f"{_QUOTA_COOLDOWN_SEC // 60} min and serving results from DDG."
+                f"{_QUOTA_COOLDOWN_SEC // 60} min and reporting rate limit to the model."
             )
 
 
 class _QuotaCooldown(RuntimeError):
     """Raised instead of calling Gemini while the quota breaker is open."""
+
+
+RATE_LIMIT_MESSAGE = "Search temporarily unavailable due to rate limit"
+
+
+def _rate_limited_result(query: str) -> dict:
+    return {
+        "query": query,
+        "provider": "none",
+        "results": [],
+        "answer": RATE_LIMIT_MESSAGE,
+        "sources_markdown": "",
+        "error": RATE_LIMIT_MESSAGE,
+    }
 
 
 def _log_gemini_failure(context: str, exc: Exception) -> None:
@@ -416,6 +430,8 @@ def _search(query: str) -> str:
     structured = search_web_structured(query, mode="search")
     if structured["provider"] == "gemini" and structured.get("answer"):
         return structured["answer"]
+    if structured["error"] == RATE_LIMIT_MESSAGE:
+        return RATE_LIMIT_MESSAGE
     if structured["results"]:
         return _format_ddg(query, structured["results"])
     if structured.get("error"):
@@ -446,6 +462,8 @@ def search_web_structured(
                 return norm
 
     if mode in {"search", "research", "price", "news"}:
+        if not _gemini_available():
+            return _rate_limited_result(query)
         gem_box = _run_bounded(
             lambda: _gemini_search_with_sources(query),
             timeout=timeout_sec,
@@ -463,6 +481,8 @@ def search_web_structured(
                 "sources_markdown": sources_md,
                 "error": "",
             }
+        if not _gemini_available():
+            return _rate_limited_result(query)
         errors.append("gemini unavailable or timed out")
 
     raw_ddg = _run_bounded(
@@ -537,6 +557,8 @@ def _research(query: str, *, timeout_sec: float = 6.0) -> str:
     )
     if text:
         return text
+    if not _gemini_available():
+        return RATE_LIMIT_MESSAGE
     results = _run_bounded(
         lambda: _ddg_search(query, max_results=10),
         timeout=timeout_sec,
@@ -555,6 +577,8 @@ def _price(query: str, *, timeout_sec: float = 6.0) -> str:
     )
     if text:
         return text
+    if not _gemini_available():
+        return RATE_LIMIT_MESSAGE
     results = _run_bounded(
         lambda: _ddg_search(f"{query} price buy", max_results=6),
         timeout=timeout_sec,
@@ -575,6 +599,8 @@ def _compare(items: list[str], aspect: str, *, timeout_sec: float = 6.0) -> str:
     )
     if text:
         return text
+    if not _gemini_available():
+        return RATE_LIMIT_MESSAGE
 
     all_results: dict[str, list] = {}
     for item in items:

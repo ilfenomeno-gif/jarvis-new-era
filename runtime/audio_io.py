@@ -17,8 +17,19 @@ import numpy as np
 
 from core.voice_pipeline import AdaptiveJitterBuffer, UiTelemetryDecoupler, VoiceProfileStore
 from runtime import get_main_module as _main
+from runtime.latency_profile import TurnProfile
 
 _ECHO_TAIL_SECONDS = 0.35
+_LAT_PLAYBACK_GRACE_S = 2.0
+
+
+def _finalize_turn_profile(live, profile: TurnProfile) -> None:
+    first_play = getattr(live, "_lat_first_play", None)
+    if first_play is not None and first_play >= profile.marks.get("t_first_sound", float("inf")):
+        profile.marks["t_first_play"] = first_play
+    _main()._live_log(profile.format_line())
+    profile.flush()
+
 _FADE_IN_SAMPLES = 96
 
 
@@ -607,6 +618,8 @@ async def receive_audio(live):
     output_started = False
     ambient_handled = False
     session = live.session
+    profile = TurnProfile()
+    live._lat_first_play = None
 
     from core.voice_transport import live_audio_data
 
@@ -615,6 +628,42 @@ async def receive_audio(live):
             async for response in session.receive():
                 sc = response.server_content
                 input_transcription = getattr(sc, "input_transcription", None) if sc is not None else None
+                input_text = getattr(input_transcription, "text", None) if input_transcription is not None else None
+                text_sent_at = getattr(live, "_lat_text_sent", None)
+                if text_sent_at is not None:
+                    # Typed turns produce no input_transcription: start the clock at send time.
+                    live._lat_text_sent = None
+                    live._lat_first_play = None
+                    profile.start(text_sent_at)
+                if input_text:
+                    if profile.finished or not profile.active:
+                        profile.start()
+                        live._lat_first_play = None
+                    profile.marks["t_send"] = time.monotonic()
+                    profile.heard += input_text
+                profile.mark("t_server_ack")
+                output_text = getattr(getattr(sc, "output_transcription", None), "text", None) if sc is not None else None
+                if output_text:
+                    profile.mark("t_first_token")
+                    if not profile.finished:
+                        profile.reply += output_text
+                if live_audio_data(response):
+                    profile.mark("t_first_token")
+                    profile.mark("t_first_sound")
+                profile.note_usage(getattr(response, "usage_metadata", None))
+                if getattr(response, "tool_call", None):
+                    profile.mark("t_first_tool_call")
+                    if not profile.finished:
+                        profile.tools.extend(
+                            fc.name for fc in getattr(response.tool_call, "function_calls", None) or []
+                        )
+                if sc is not None and sc.turn_complete and profile.active and not profile.finished:
+                    profile.mark("t_turn_end")
+                    finished_turn, profile = profile, TurnProfile()
+                    # Playback starts after the jitter buffer fills, often after turn_complete.
+                    asyncio.get_running_loop().call_later(
+                        _LAT_PLAYBACK_GRACE_S, _finalize_turn_profile, live, finished_turn
+                    )
                 if input_transcription is not None and getattr(input_transcription, "text", None) and not in_buf:
                     if getattr(live, "_interrupted", False):
                         live._interrupted = False
@@ -675,13 +724,32 @@ async def receive_audio(live):
                     if callable(touch):
                         touch()
                     fn_responses = []
+                    from runtime import tool_filler
+
+                    def _tool_timeout_error(fc, message):
+                        return main._lazy("types").FunctionResponse(
+                            id=getattr(fc, "id", None), name=getattr(fc, "name", None),
+                            response={"error": message},
+                        )
+
                     for fc in response.tool_call.function_calls:
                         main._live_log(f"[JARVIS] 📞 {fc.name}")
                         live._tools_used.add(fc.name)
+
+                        def _run_tool(fc=fc):
+                            return (
+                                live._execute_voice_tool_or_error(fc, task_id=response_task_id)
+                                if response_task_id is not None
+                                else live._execute_voice_tool_or_error(fc)
+                            )
+
                         fr = (
-                            await live._execute_voice_tool_or_error(fc, task_id=response_task_id)
-                            if response_task_id is not None
-                            else await live._execute_voice_tool_or_error(fc)
+                            await tool_filler.run_tool_with_filler(
+                                live, fc, _run_tool,
+                                make_error=_tool_timeout_error, on_event=main._live_log,
+                            )
+                            if tool_filler.enabled()
+                            else await _run_tool()
                         )
                         if callable(touch):
                             touch()
@@ -822,6 +890,8 @@ async def play_audio(live):
             )
             with state_lock:
                 last_write_end[0] = time.monotonic()
+                if getattr(live, "_lat_first_play", None) is None:
+                    live._lat_first_play = last_write_end[0]
                 announce = not speaking_announced[0]
                 if announce:
                     speaking_announced[0] = True
@@ -936,7 +1006,8 @@ async def play_audio(live):
                     if live._echo_guard is not None:
                         live._echo_guard.note_output(pcm_arr, main.RECEIVE_SAMPLE_RATE, level)
                     cur_stream.write(pcm_bytes)
-                    with state_lock:
+                    if getattr(live, "_lat_first_play", None) is None:
+                        live._lat_first_play = time.monotonic()
                         last_write_end[0] = time.monotonic()
                 except sd.PortAudioError as exc:
                     failed_device = spk_dev_holder[0]

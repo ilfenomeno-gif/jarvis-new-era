@@ -373,6 +373,7 @@ def test_task_meta_tools_survive_live_and_local_tool_routing(monkeypatch):
     )
     jarvis._all_tool_declarations = lambda: []
     monkeypatch.setenv("JARVIS_TOOL_ROUTING", "1")
+    monkeypatch.setenv("JARVIS_FULL_TOOLS", "1")
 
     expected = {tool["name"] for tool in TASK_TOOL_DECLARATIONS}
     live = {tool["name"] for tool in jarvis._select_tool_declarations()}
