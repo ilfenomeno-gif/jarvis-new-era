@@ -4,7 +4,6 @@ import pytest
 
 from core.agent_loop import AgentLoop, resolve_max_steps
 
-
 FOREGROUND = (123, "notepad.exe")
 
 
@@ -293,9 +292,9 @@ def test_kill_switch_during_loop_prevents_the_next_action(tmp_path):
     ],
 )
 def test_session_approval_is_bound_to_goal_and_max_steps(monkeypatch, changed_args):
-    import main
     from types import SimpleNamespace
 
+    import main
     from core import computer_use
     from main import JarvisLive
 
@@ -372,9 +371,9 @@ def test_session_approval_is_bound_to_goal_and_max_steps(monkeypatch, changed_ar
 
 
 def test_session_approval_executes_only_the_bound_agent_request(monkeypatch):
-    import main
     from types import SimpleNamespace
 
+    import main
     from core import computer_use
     from main import JarvisLive
 
@@ -445,9 +444,8 @@ def test_session_approval_executes_only_the_bound_agent_request(monkeypatch):
 
 
 def test_local_confirmation_preserves_focus_binding_and_runs_agent_once(monkeypatch):
-    import main
-    from types import SimpleNamespace
 
+    import main
     from core import computer_use
     from main import JarvisLive
 

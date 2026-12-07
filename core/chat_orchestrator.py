@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
-from typing import Any, Literal, Mapping
+from typing import Any, Literal
 
 from core.chatbot_bridge import BaseChatbot
 from core.memory_store import MemoryStore

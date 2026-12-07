@@ -5,15 +5,13 @@ import json
 import os
 import re
 import subprocess
-import sys
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import psutil
-from pywinauto import Application, Desktop
-
+from pywinauto import Desktop
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 E2E_ROOT = Path(__file__).resolve().parent

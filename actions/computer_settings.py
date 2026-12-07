@@ -1,11 +1,10 @@
 #computer_settings.py
-import json
 import os
+import platform
 import re
+import subprocess
 import sys
 import time
-import subprocess
-import platform
 from pathlib import Path
 
 try:
@@ -98,8 +97,8 @@ def volume_get() -> int | None:
     undoable — a wrong undo is worse than no undo."""
     try:
         if _OS == "Windows":
-            import math
-            from ctypes import cast, POINTER
+            from ctypes import POINTER, cast
+
             from comtypes import CLSCTX_ALL
             from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
             devices   = AudioUtilities.GetSpeakers()
@@ -164,7 +163,8 @@ def volume_set(value: int):
     if _OS == "Windows":
         try:
             import math
-            from ctypes import cast, POINTER
+            from ctypes import POINTER, cast
+
             from comtypes import CLSCTX_ALL
             from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
             devices   = AudioUtilities.GetSpeakers()
@@ -268,6 +268,7 @@ def _close_app_target():
     import pywintypes
     import win32gui
     import win32process
+
     from core.multi_monitor import _is_protected_process
 
     try:

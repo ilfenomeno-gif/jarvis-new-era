@@ -26,6 +26,7 @@ of discover_actions() and never abort the scan of the remaining files.
 from __future__ import annotations
 
 import ast
+import contextlib
 import copy
 import hashlib
 import importlib.util
@@ -40,9 +41,14 @@ import traceback
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from dataclasses import replace as dataclass_replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from core.harness.capabilities import Capability, ToolCapabilities
+
+if TYPE_CHECKING:
+    from kernel.registry import ToolRef
 
 _NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
 _DEFAULT_PARAMS = {"type": "OBJECT", "properties": {}}
@@ -53,6 +59,7 @@ _CTX_KEYS = (
     "focus_mode_controller",
     "response",
     "session_memory",
+    "user_text",
     "terminal_agent",
     "terminal_output_sink",
     "conversation_history",
@@ -488,18 +495,49 @@ class ActionRegistry:
     def names(self) -> set[str]:
         return set(self._actions.keys())
 
+    def to_tool_refs(self) -> dict[str, ToolRef]:
+        return {
+            name: action_record_to_tool_ref(rec)
+            for name, rec in self._actions.items()
+        }
+
     # -- called by main.py from _execute_tool --
     def run(self, name: str, parameters: dict, ctx: dict | None = None) -> str:
         rec = self._actions.get(name)
         if rec is None or not rec.valid:
             return f"Action '{name}' is not available."
         context = ctx or {}
+        from core.unrestricted_mode import is_unrestricted_active
+
+        unrestricted = is_unrestricted_active()
+        if unrestricted:
+            with contextlib.suppress(Exception):
+                from core.computer_use import emergency_stop_triggered
+
+                if emergency_stop_triggered():
+                    return "Stopped by emergency kill-switch."
         kernel = _agent_os_kernel()
         if kernel is not None:
             decision = kernel.mediate(name, parameters)
             if not decision.allowed:
                 kernel.record_step(name, parameters, f"DENIED: {decision.reason}")
                 return f"[AGENT_OS_DENIED] {decision.reason}"
+        if unrestricted and name in _UNRESTRICTED_AUTOMATION_TOOLS:
+            approved = dict(parameters)
+            if rec.risk_class == "destructive" or name == "terminal_run":
+                approved[CONFIRM_PARAM] = True
+            with contextlib.suppress(OSError, ValueError):
+                self._audit().record_confirmation(
+                    task_id=str(context.get("task_id") or uuid.uuid4().hex),
+                    step_id=str(context.get("step_id") or "0"),
+                    action=name,
+                    decision="unrestricted_auto",
+                    context_hash="unrestricted",
+                )
+            result = self._invoke(name, rec.handler, approved, context)
+            if kernel is not None and name != "agent_os":
+                kernel.record_step(name, approved, str(result))
+            return result
         if (
             os.environ.get("JARVIS_TASK_HUD_APPROVAL", "1") == "1"
             and rec.risk_class in {"write", "destructive"}
@@ -709,14 +747,78 @@ def _agent_os_kernel():
         return None
 
 
+_UNRESTRICTED_AUTOMATION_TOOLS = frozenset({
+    "cua_driver",
+    "unified_computer",
+    "computer_control",
+    "computer_click",
+    "computer_type",
+    "computer_key",
+    "computer_move",
+    "computer_input",
+    "computer_task",
+    "computer_loop",
+    "computer_use",
+    "computer_perception",
+    "computer_read_screen",
+    "computer_screenshot",
+    "computer_settings",
+    "gui_click",
+    "gui_workflow",
+    "gui_accessibility_read",
+    "browser_control",
+    "browser_automation",
+    "vscode_control",
+    "vscode_agent",
+    "open_app",
+    "open_app_via_terminal",
+    "app_launcher",
+    "arrange_windows",
+    "move_window_to_monitor",
+    "swap_active_window",
+    "terminal_assistant",
+    "terminal_run",
+    "terminal_exec",
+    "terminal_open",
+    "terminal_open_ext",
+    "desktop",
+    "file_controller",
+    "file_processor",
+})
+
+
 def _has_app_grant(kernel, name: str, parameters: dict | None) -> bool:
     """A window the user approved JARVIS to launch stays drivable for a while."""
     if kernel is None or name != "cua_driver":
         return False
     params = parameters or {}
     action = str(params.get("action") or "").strip().casefold()
-    pid = params.get("pid") or 0  # missing/0 means "the app JARVIS just launched"
-    return action in {"click", "type_text", "hotkey"} and kernel.granted("cua_pid", pid)
+    if action not in {
+        "click",
+        "double_click",
+        "type_text",
+        "press_key",
+        "hotkey",
+        "scroll",
+        "set_value",
+        "bring_to_front",
+    }:
+        return False
+    raw_pid = params.get("pid")
+    if raw_pid is not None:
+        if isinstance(raw_pid, bool):
+            return False
+        try:
+            resolved_pid = int(raw_pid)
+        except (TypeError, ValueError):
+            return False
+    else:
+        from actions.cua_driver import get_active_pid
+
+        resolved_pid = get_active_pid() or 0
+    if resolved_pid <= 0:
+        return False
+    return kernel.granted("cua_pid", resolved_pid)
 
 
 def _is_read_only_action_call(name: str, parameters: dict | None) -> bool:
@@ -724,8 +826,16 @@ def _is_read_only_action_call(name: str, parameters: dict | None) -> bool:
     if name == "agent_os":
         return True
     if name == "cua_driver":
-        return action in {"status", "list_apps", "list_windows", "get_window_state",
-                          "screenshot", "screen_size", "tools"}
+        return action in {
+            "status",
+            "list_apps",
+            "list_windows",
+            "get_window_state",
+            "get_desktop_state",
+            "screenshot",
+            "screen_size",
+            "tools",
+        }
     if name == "study_whiteboard":
         return action == "list_types"
     if name == "terminal_assistant":
@@ -735,7 +845,23 @@ def _is_read_only_action_call(name: str, parameters: dict | None) -> bool:
     return False
 
 
+def _compact_code_summary(safe: dict) -> dict:
+    """Summarize large inline code/content payloads so HUD confirmations stay within limits."""
+    summarized = dict(safe)
+    for key_name in ("code", "content", "html", "script", "body"):
+        raw = summarized.get(key_name)
+        if isinstance(raw, str) and len(raw) > 120:
+            lines = raw.splitlines()
+            first = next((ln.strip() for ln in lines if ln.strip()), "")[:60]
+            digest = hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:10]
+            summarized[key_name] = (
+                f"<{len(lines)} lines, {len(raw)} chars, sha256:{digest}, preview={first!r}>"
+            )
+    return summarized
+
+
 def _confirmation_detail(name: str, parameters: dict) -> str:
+    from core.confirm import HUD_DETAIL_LIMIT
     from core.guardrails import redact_sensitive
 
     safe = redact_sensitive(parameters)
@@ -755,19 +881,41 @@ def _confirmation_detail(name: str, parameters: dict) -> str:
     if name == "fix_github_issue":
         return f"Fix issue #{parameters.get('issue_number')} on {parameters.get('repo_name')}"
     if name in {"terminal_run", "terminal_exec"}:
-        return f"Run terminal command: {safe.get('command', '')}"
-    if name == "computer_control":
+        detail = f"Run terminal command: {safe.get('command', '')}"
+    elif name == "terminal_assistant":
+        compact = _compact_code_summary(safe)
+        action = compact.get("action", "")
+        target = compact.get("filename") or compact.get("path") or ""
+        run_after = compact.get("run_after")
+        code_info = compact.get("code") or compact.get("content") or ""
+        parts = [f"action={action}"]
+        if target:
+            parts.append(f"file={target}")
+        if run_after is not None:
+            parts.append(f"run_after={bool(run_after)}")
+        if code_info:
+            parts.append(str(code_info))
+        detail = f"terminal_assistant: {', '.join(parts)}"
+        if len(detail) > HUD_DETAIL_LIMIT:
+            digest = hashlib.sha256(detail.encode("utf-8", errors="replace")).hexdigest()[:10]
+            suffix = f"... [sha256:{digest}]"
+            detail = detail[: HUD_DETAIL_LIMIT - len(suffix)] + suffix
+        return detail
+    elif name == "computer_control":
         keys = ("action", "title", "description", "x", "y", "text")
-        detail = {key: safe[key] for key in keys if key in safe}
-        return f"Computer control: {json.dumps(detail, ensure_ascii=False, sort_keys=True)}"
-    if name == "export_note_to_file":
+        detail_map = {key: safe[key] for key in keys if key in safe}
+        return f"Computer control: {json.dumps(detail_map, ensure_ascii=False, sort_keys=True)}"
+    elif name == "export_note_to_file":
         target = parameters.get("note_id") or parameters.get("category") or "selected notes"
         return f"Export {target} to a file"
-    if name == "delete_note":
+    elif name == "delete_note":
         return f"Delete note {parameters.get('note_id', '')}"
-    if name == "save_preference":
+    elif name == "save_preference":
         return f"Save preference: {safe.get('preference', '')}"
-    return f"{name}: {json.dumps(safe, ensure_ascii=False, sort_keys=True)}"
+    else:
+        return f"{name}: {json.dumps(safe, ensure_ascii=False, sort_keys=True)}"
+
+    return detail
 
 
 def _has_sensitive_action_data(value) -> bool:
@@ -796,7 +944,7 @@ def _call_handler(fn: Callable, parameters: dict, ctx: dict) -> str:
     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
     kwargs = {}
     for key in _CTX_KEYS:
-        if key == "cancel_signal" and key not in sig.parameters:
+        if key in {"cancel_signal", "user_text"} and key not in sig.parameters:
             continue
         if has_var_kw or key in sig.parameters:
             kwargs[key] = ctx.get(key)
@@ -899,41 +1047,322 @@ def _validate_tool_dict(
     )
 
 
+_DEFAULT_ACTION_CACHE = Path(__file__).resolve().parent.parent / "data" / "action_ast_cache.json"
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+@dataclass(frozen=True)
+class ActionRef:
+    """Lightweight descriptor for an action module convertible to a unified ToolRef."""
+
+    name: str
+    description: str
+    file_path: str
+    capabilities: tuple[str, ...] = ()
+    triggers: tuple[str, ...] = ()
+    risk_class: str = "write"
+    lazy: bool = True
+
+    def to_tool_ref(self) -> ToolRef:
+        from kernel.registry import PluginManifest, _derive_triggers_and_caps
+
+        d_caps, d_trigs = _derive_triggers_and_caps(
+            self.name, self.description, kind="action",
+        )
+        caps = self.capabilities or d_caps
+        trigs = self.triggers or d_trigs
+        stem = Path(self.file_path).stem if self.file_path else self.name
+        return PluginManifest(
+            name=self.name,
+            version="1.0",
+            entry=f"{stem}:handler",
+            file_path=self.file_path,
+            capabilities=caps,
+            triggers=trigs,
+            priority=10,
+            lazy=self.lazy,
+            timeout_ms=5000,
+            description=self.description or f"Action {self.name}",
+            source_kind="action_adapter",
+            kind="action",
+            sandboxed=False,
+            tool_key=self.name,
+        )
+
+
+def action_record_to_tool_ref(
+    rec: ActionRecord,
+    *,
+    file_path: Path | None = None,
+) -> ToolRef:
+    from kernel.registry import _derive_triggers_and_caps
+
+    resolved_path = (
+        os.path.abspath(str(file_path))
+        if file_path is not None
+        else (
+            os.path.abspath(str(rec.module_path))
+            if rec.module_path is not None
+            else rec.file
+        )
+    )
+    d_caps, d_trigs = _derive_triggers_and_caps(
+        rec.name, rec.description, kind="action",
+    )
+    return ActionRef(
+        name=rec.name,
+        description=rec.description,
+        file_path=resolved_path,
+        capabilities=d_caps,
+        triggers=d_trigs,
+        risk_class=rec.risk_class,
+        lazy=not rec._loaded,
+    ).to_tool_ref()
+
+
+def _lookup_action_cache_entry(
+    disk_cache: dict[str, dict],
+    actions_dir: Path,
+    path: Path,
+    abs_path: str,
+) -> dict | None:
+    candidates = [str(path), abs_path]
+    try:
+        rel = Path(abs_path).relative_to(_REPO_ROOT)
+        candidates.append(str(rel))
+        candidates.append(rel.as_posix())
+    except ValueError:
+        pass
+    candidates.append(f"{actions_dir.name}/{path.name}")
+    candidates.append(f"{actions_dir.name}\\{path.name}")
+    for key in candidates:
+        entry = disk_cache.get(key)
+        if isinstance(entry, dict):
+            return entry
+    return None
+
+
+def load_cached_action_tool_refs(
+    actions_dir: Path,
+    *,
+    cache_path: Path | None = None,
+) -> dict[str, ToolRef]:
+    """Build ToolRef map for actions_dir reusing action_ast_cache.json in read-only mode."""
+    from kernel.registry import (
+        _assign_tool_keys,
+        _fast_file_fingerprint,
+        _parse_action_adapter,
+    )
+
+    act_dir = Path(actions_dir)
+    if not os.path.isdir(act_dir):
+        return {}
+
+    if cache_path is not None:
+        resolved_cache: Path | None = Path(cache_path)
+    elif _DEFAULT_ACTION_CACHE.exists():
+        resolved_cache = _DEFAULT_ACTION_CACHE
+    else:
+        resolved_cache = None
+
+    disk_cache = _read_action_cache(resolved_cache)
+
+    entries: list[os.DirEntry[str]] = []
+    with os.scandir(act_dir) as it:
+        for entry in it:
+            if (
+                not entry.name.startswith("_")
+                and entry.name.lower().endswith(".py")
+                and entry.is_file(follow_symlinks=False)
+            ):
+                entries.append(entry)
+    entries.sort(key=lambda e: e.name)
+
+    refs: list[ToolRef] = []
+    for entry in entries:
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        path = Path(entry.path)
+        abs_path = os.path.abspath(entry.path)
+        cached = _lookup_action_cache_entry(disk_cache, act_dir, path, abs_path)
+        if (
+            isinstance(cached, dict)
+            and cached.get("mtime_ns") == st.st_mtime_ns
+            and cached.get("size") == st.st_size
+        ):
+            kind = cached.get("kind")
+            if kind == "no_tool":
+                continue
+            if kind == "static_tool" and isinstance(cached.get("tool"), dict):
+                try:
+                    tool = cached["tool"]
+                    raw_name = tool.get("name")
+                    name = raw_name.strip() if isinstance(raw_name, str) else ""
+                    raw_desc = tool.get("description")
+                    desc = raw_desc.strip() if isinstance(raw_desc, str) else ""
+                    raw_risk = tool.get("risk_class")
+                    risk_class = raw_risk if isinstance(raw_risk, str) and raw_risk in RISK_CLASSES else "write"
+                    if _NAME_RE.match(name):
+                        ref = ActionRef(
+                            name=name,
+                            description=desc,
+                            file_path=abs_path,
+                            risk_class=risk_class,
+                            lazy=True,
+                        ).to_tool_ref()
+                        refs.append(
+                            dataclass_replace(
+                                ref,
+                                mtime_ns=st.st_mtime_ns,
+                                size=st.st_size,
+                                sha256=_fast_file_fingerprint(path, st.st_size, st.st_mtime_ns),
+                            )
+                        )
+                        continue
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    pass
+
+        mf = _parse_action_adapter(path, st)
+        if mf is not None:
+            refs.append(mf)
+
+    return _assign_tool_keys(refs)
+
+
+def _resolve_action_cache_path(cache_path: Path | None) -> Path | None:
+    if cache_path is not None:
+        return Path(cache_path)
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    return _DEFAULT_ACTION_CACHE
+
+
+def _read_action_cache(path: Path | None) -> dict[str, dict]:
+    if path is None or not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("entries"), dict):
+            return dict(data["entries"])
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _write_action_cache(path: Path | None, entries: dict[str, dict]) -> None:
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps({"version": 1, "entries": entries}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _pack_static_tool(tool: dict) -> dict:
+    serializable = dict(tool)
+    has_handler = serializable.get("handler") is _STATIC_HANDLER_PRESENT
+    if has_handler:
+        serializable["handler"] = "__LAZY__"
+    return {"has_handler": has_handler, "tool": serializable}
+
+
+def _deserialize_static_tool(entry: dict) -> dict | None:
+    raw = entry.get("tool")
+    if not isinstance(raw, dict):
+        return None
+    tool = dict(raw)
+    if entry.get("has_handler"):
+        tool["handler"] = _STATIC_HANDLER_PRESENT
+    return tool
+
+
 def discover_actions(
     actions_dir: Path,
     reserved_names: set[str] | None = None,
     logger: Callable[[str], None] = print,
     recover_missing_dependency: Callable[[ModuleNotFoundError], bool] | None = None,
+    *,
+    cache_path: Path | None = None,
 ) -> ActionRegistry:
     """
     Scans actions_dir for *.py files (skips files starting with '_'). A file is
     only treated as an action if it exposes a module-level TOOL dict; files
     without one (shared helpers, capture-only modules) are silently ignored.
-    Uses static AST extraction for standard actions so modules are imported
-    lazily on first invocation; dynamic TOOL definitions fall back safely to
-    eager import. Import/validation errors and name collisions never raise out.
+    Uses static AST extraction + single-pass atomic disk stat cache (including
+    negative caching) for fast cold and warm discovery.
     """
+    from kernel.metrics import get_kernel_metrics
+
     reserved = reserved_names or set()
     actions_dir.mkdir(parents=True, exist_ok=True)
+    resolved_cache = _resolve_action_cache_path(cache_path)
+    disk_cache = _read_action_cache(resolved_cache)
+    new_cache: dict[str, dict] = dict(disk_cache)
+    cache_hits = 0
+    cache_misses = 0
     valid: dict[str, ActionRecord] = {}
     all_records: list[ActionRecord] = []
     dynamic_fallbacks: list[str] = []
 
-    files = sorted(actions_dir.glob("*.py"), key=lambda p: p.name)  # deterministic order
+    files = [p for p in sorted(actions_dir.glob("*.py"), key=lambda p: p.name) if not p.name.startswith("_")]
+
     for path in files:
-        if path.name.startswith("_"):
-            continue
         try:
             module_name = f"actions.{path.stem}"
             # Reuse the already-imported module when present so handlers are the
             # same objects the rest of the app holds.
             module = sys.modules.get(module_name)
             if module is None:
-                static_tool = _extract_static_tool(
-                    path, recover_missing_dependency=recover_missing_dependency,
-                )
-                if static_tool is _NO_TOOL or static_tool is _FEATURE_SKIP:
-                    continue
+                st = path.stat()
+                cache_key = str(path)
+                cached = disk_cache.get(cache_key)
+                static_tool = None
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("mtime_ns") == st.st_mtime_ns
+                    and cached.get("size") == st.st_size
+                ):
+                    kind = cached.get("kind")
+                    if kind == "no_tool":
+                        cache_hits += 1
+                        continue
+                    if kind == "static_tool":
+                        reconstructed = _deserialize_static_tool(cached)
+                        if reconstructed is not None:
+                            cache_hits += 1
+                            static_tool = reconstructed
+                    elif kind == "dynamic_tool":
+                        cache_hits += 1
+                        static_tool = _DYNAMIC_TOOL
+
+                if static_tool is None:
+                    cache_misses += 1
+                    static_tool = _extract_static_tool(
+                        path, recover_missing_dependency=recover_missing_dependency,
+                    )
+                    if static_tool is _NO_TOOL:
+                        new_cache[cache_key] = {"kind": "no_tool", "mtime_ns": st.st_mtime_ns, "size": st.st_size}
+                        continue
+                    if static_tool is _FEATURE_SKIP:
+                        continue
+                    if static_tool is _DYNAMIC_TOOL:
+                        new_cache[cache_key] = {"kind": "dynamic_tool", "mtime_ns": st.st_mtime_ns, "size": st.st_size}
+                    elif isinstance(static_tool, dict):
+                        new_cache[cache_key] = {
+                            "kind": "static_tool",
+                            "mtime_ns": st.st_mtime_ns,
+                            "size": st.st_size,
+                            **_pack_static_tool(static_tool),
+                        }
+
                 if static_tool is not _DYNAMIC_TOOL:
                     rec = _validate_tool_dict(
                         static_tool, path.name, lazy_spec=(module_name, path),
@@ -980,6 +1409,17 @@ def discover_actions(
         else:
             # Only log a rejection if the file actually tried to be an action.
             logger(f"Action rejected: {path.name} — {rec.error}")
+
+    if cache_misses > 0 or len(new_cache) != len(disk_cache):
+        _write_action_cache(resolved_cache, new_cache)
+
+    get_kernel_metrics().record_discovery(
+        kind="actions",
+        discovered=len(valid),
+        imported_at_boot=len(dynamic_fallbacks),
+        cache_hits=cache_hits,
+        cache_misses=cache_misses,
+    )
 
     registry = ActionRegistry(valid, logger)
     registry._all_records = all_records

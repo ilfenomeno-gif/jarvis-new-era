@@ -67,8 +67,8 @@ def test_stale_calendar_is_not_reported_as_current(monkeypatch):
 
 
 def test_simulated_live_turn_preserves_conversation_without_context_call(monkeypatch):
-    import main
     import core.voice_transport
+    import main
 
     logs = []
     tool_calls = []

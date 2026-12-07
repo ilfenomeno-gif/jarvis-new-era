@@ -103,6 +103,48 @@ def test_late_night_and_active_long_work_session():
     assert "browser" in event.detail
 
 
+def test_repeated_coding_app_is_suggested_only_once_without_launching(tmp_path, monkeypatch):
+    from core import pattern_learner
+
+    monkeypatch.setattr(pattern_learner, "PATTERNS_PATH", tmp_path / "patterns.json")
+    monkeypatch.delenv(pattern_learner.ENABLED_ENV, raising=False)
+    monkeypatch.delenv("JARVIS_PROACTIVE_HABITS", raising=False)
+    for _ in range(3):
+        pattern_learner.observe_app_launch(pattern_learner.context_for("apri app per programmazione"), "terminal")
+    engine, context, clock, emitted = build()
+    context.value.update(window_category="editor di codice", idle_minutes=0, app_name="Visual Studio Code")
+    assert engine.tick() is None
+    clock.value += 300
+    event = engine.tick()
+    assert event.kind == "habit_suggestion"
+    assert "terminal" in event.detail
+    assert "Non usare strumenti" in event.prompt()
+    engine.complete(event, delivered=True)
+    clock.value += 901
+    assert engine.tick() is None
+    assert len(emitted) == 1
+
+
+def test_habit_suggestion_respects_focus_and_skips_foreground_app(tmp_path, monkeypatch):
+    from core import pattern_learner
+
+    monkeypatch.setattr(pattern_learner, "PATTERNS_PATH", tmp_path / "patterns.json")
+    monkeypatch.delenv(pattern_learner.ENABLED_ENV, raising=False)
+    monkeypatch.delenv("JARVIS_PROACTIVE_HABITS", raising=False)
+    for _ in range(3):
+        pattern_learner.observe_app_launch("coding", "code")
+    engine, context, clock, _ = build()
+    context.value.update(window_category="editor di codice", idle_minutes=0, app_name="Code")
+    engine.tick()
+    clock.value += 301
+    assert engine.tick() is None
+    context.value["app_name"] = "Altro"
+    engine.pause()
+    assert engine.tick() is None
+    engine.resume()
+    assert engine.tick().kind == "habit_suggestion"
+
+
 def test_rejected_dispatch_does_not_consume_cooldown():
     engine, _, _, _ = build()
     engine._dispatch = lambda _event: False

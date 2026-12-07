@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QEvent, QPropertyAnimation, QTimer, Qt
-from PyQt6.QtGui import QColor, QPainter, QPainterPath, QLinearGradient
+from PyQt6.QtCore import QEvent, QPropertyAnimation, Qt, QTimer
+from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath
 from PyQt6.QtWidgets import QGraphicsDropShadowEffect, QLabel, QWidget
 
 

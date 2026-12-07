@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import logging
 import threading
 import time
-import logging
 from types import SimpleNamespace
 
 import pytest
@@ -453,8 +453,9 @@ def test_bind_on_result_reports_success_context_changed_cancel_and_error(monkeyp
 def test_confirm_banner_top_level_non_activating_and_centered(monkeypatch):
     from PyQt6.QtCore import Qt
     from PyQt6.QtWidgets import QApplication, QPushButton, QWidget
-    from ui_components.overlays import ConfirmBanner
+
     import ui
+    from ui_components.overlays import ConfirmBanner
 
     app = QApplication.instance() or QApplication([])
     parent = QWidget()
@@ -528,8 +529,8 @@ def test_process_text_command_resolves_hud_and_cloud_pending_without_loop(keyed_
 
 
 def test_tool_dispatcher_routes_ordinary_destructive_registry_actions_to_hud_gate(keyed_gate, monkeypatch):
-    from runtime import tool_dispatcher
     import main
+    from runtime import tool_dispatcher
 
     shown, _ = keyed_gate
     monkeypatch.setenv("JARVIS_TASK_HUD_APPROVAL", "1")
@@ -548,6 +549,7 @@ def test_tool_dispatcher_routes_ordinary_destructive_registry_actions_to_hud_gat
 
 def test_live_session_binds_on_result_with_dynamic_assistant_name(monkeypatch):
     import asyncio
+
     from runtime import live_session
 
     monkeypatch.setattr(confirm, "_pending", None)

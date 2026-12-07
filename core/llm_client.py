@@ -17,12 +17,13 @@ Supports two backends — selected via  "llm_provider"  in config/api_keys.json:
         supports function/tool calls (e.g. Qwen2.5, Llama-3.1, Mistral).
 """
 import json
+import logging
 import re
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Generator
 from pathlib import Path
-from typing import Callable, Generator
 
 import requests
 
@@ -38,6 +39,7 @@ def get_base_dir() -> Path:
 
 BASE_DIR    = get_base_dir()
 CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
+_log        = logging.getLogger(__name__)
 
 _DEFAULTS = {
     "llm_url":      "http://localhost:11434",
@@ -312,8 +314,8 @@ def call_llm(
                     "content":    (msg.get("content") or "").strip(),
                     "tool_calls": msg.get("tool_calls") or [],
                 }
-            except Exception:
-                pass
+            except Exception as retry_exc:
+                _log.debug("Ollama retry after restart failed: %s", type(retry_exc).__name__)
         raise RuntimeError(
             f"Cannot connect to Ollama at {url}. "
             "Make sure Ollama is installed and run: ollama serve"
@@ -359,8 +361,8 @@ def call_llm_text(
                 resp = requests.post(endpoint, json=payload, timeout=timeout)
                 resp.raise_for_status()
                 return (resp.json().get("message", {}).get("content") or "").strip()
-            except Exception:
-                pass
+            except Exception as retry_exc:
+                _log.debug("Ollama text retry after restart failed: %s", type(retry_exc).__name__)
         raise RuntimeError(
             f"Cannot connect to Ollama at {url}. "
             "Make sure Ollama is installed and run: ollama serve"
@@ -459,8 +461,8 @@ def _stream_openai(
                 args = frag["function"]["arguments"]
                 try:
                     args = json.loads(args)
-                except Exception:
-                    pass   # leave as raw string; _execute_tool handles it
+                except Exception as exc:
+                    _log.debug("Streaming tool-call JSON parse deferred to executor: %s", type(exc).__name__)  # leave as raw string; _execute_tool handles it
                 tool_calls.append({
                     "id":       frag["id"],
                     "function": {"name": frag["function"]["name"], "arguments": args},

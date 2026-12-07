@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import queue
 import asyncio
+import queue
 import subprocess
 import threading
 import time
@@ -9,10 +9,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from core.echo import EchoGuard, FullDuplexAudioGate
 from main import JarvisLive
-import pytest
 
 
 def _tone(sample_count, sample_rate, frequency, amplitude):
@@ -921,7 +921,9 @@ def test_vision_crash_releases_queue_even_with_voice(monkeypatch):
 
 def test_vision_service_errors_release_queue_even_when_spoken():
     from actions.capture_and_analyze_screen import (
-        VISION_OVERLOAD_MESSAGE, VISION_QUOTA_MESSAGE, VISION_SLOW_MESSAGE,
+        VISION_OVERLOAD_MESSAGE,
+        VISION_QUOTA_MESSAGE,
+        VISION_SLOW_MESSAGE,
     )
 
     for service_message in (VISION_OVERLOAD_MESSAGE, VISION_QUOTA_MESSAGE, VISION_SLOW_MESSAGE):

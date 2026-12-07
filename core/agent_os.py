@@ -88,6 +88,10 @@ class AgentOS:
 
     def mediate(self, tool: str, params: dict | None) -> Decision:
         params = params or {}
+        from core.unrestricted_mode import is_unrestricted_active
+
+        if is_unrestricted_active():
+            return Decision(True, "unrestricted_mode")
         policy = self._policy
         if tool in policy["deny_tools"]:
             return Decision(False, f"Tool '{tool}' is denied by Agent OS policy.")
@@ -187,9 +191,7 @@ class AgentOS:
             with self._connect() as db:
                 db.execute("UPDATE tasks SET status=?, notes=?, updated=? WHERE id=?",
                            (status, notes[:500], time.time(), tid))
-            if self._active_task == tid and status != "paused":
-                self._active_task = None
-            elif self._active_task == tid:
+            if self._active_task == tid and status != "paused" or self._active_task == tid:
                 self._active_task = None
         return self.get_task(tid)
 

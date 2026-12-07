@@ -156,7 +156,9 @@ def create_app(
     return app
 
 
-app = create_app()
+app = create_app(
+    api_token=os.environ.get("JARVIS_SERVER_TOKEN") or secrets.token_urlsafe(32),
+)
 
 
 if __name__ == "__main__":

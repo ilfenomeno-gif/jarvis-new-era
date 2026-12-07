@@ -112,6 +112,7 @@ def test_llm_engine_embed_routes_and_resolves_vision_model(monkeypatch):
 
 def test_action_loader_skips_stdlib_find_spec(monkeypatch):
     import ast
+
     from core import action_loader
 
     called: list[str] = []

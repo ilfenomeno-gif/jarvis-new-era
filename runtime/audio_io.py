@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import queue
 import re
 import threading
 import time
@@ -164,6 +165,7 @@ async def listen_audio(live):
     voice_clock = [None]
     active_rate = [main.SEND_SAMPLE_RATE]
     mic_telemetry = UiTelemetryDecoupler(min_interval_s=0.05)
+    using_loopback_input = [False]
 
     def callback(indata, frames, time_info, status):
         if active_rate[0] != main.SEND_SAMPLE_RATE:
@@ -172,7 +174,11 @@ async def listen_audio(live):
         captured_at = main._process_voice_frame_time(time_info, status, voice_clock[0], now)
         with live._speaking_lock:
             jarvis_speaking = live._is_speaking
-        audio_allowed = not live.ui.muted and not live._phone_active
+        audio_allowed = (
+            not live.ui.muted
+            and not live._phone_active
+            and not (using_loopback_input[0] and jarvis_speaking)
+        )
         voice_capture = getattr(live, "_process_voice_capture", None)
         if voice_capture is not None:
             voice_capture.feed(
@@ -236,7 +242,11 @@ async def listen_audio(live):
             )
 
         if not jarvis_speaking and audio_allowed:
-            mic_telemetry.push_level(live.ui, main._pcm_level(indata))
+            mic_telemetry.push_level(
+                live.ui,
+                main._pcm_level(indata),
+                dispatch=loop.call_soon_threadsafe,
+            )
 
     try:
         sd = main._lazy("sd")
@@ -279,6 +289,9 @@ async def listen_audio(live):
             elif hasattr(main.audio_devices, "default_input_is_loopback"):
                 loopback_name = main.audio_devices.default_input_is_loopback()
                 if loopback_name:
+                    using_loopback_input[0] = True
+                    live._echo_guard = None
+                    live._duplex_audio_gate = None
                     warn_msg = (
                         f"Nessun microfono fisico attivo rilevato (Windows usa '{loopback_name}'). "
                         "Collega o abilita il microfono (es. USB) nelle impostazioni audio di Windows."
@@ -466,6 +479,36 @@ async def _handle_turn_complete(
         if context_engine is not None:
             context_engine.record_activity(full_in)
         live._recent_user_texts.append(full_in)
+        hmem = getattr(live, "_hierarchical_memory", None)
+        if hmem is not None and hasattr(hmem, "working"):
+            with suppress(Exception):
+                hmem.working.push("user", full_in)
+        neural_router = getattr(live, "_neural_router", None)
+        neural_registry = getattr(live, "_neural_registry", None)
+        if neural_router is not None and neural_registry is not None:
+            recent = (
+                [item.content for item in hmem.working.recent(4)]
+                if (hmem is not None and hasattr(hmem, "working"))
+                else list(getattr(live, "_recent_user_texts", ()))
+            )
+            scheduler = getattr(live, "_neural_scheduler", None)
+            with suppress(Exception):
+                if scheduler is not None:
+                    neural_router.prefetch_from_working(
+                        recent,
+                        neural_registry,
+                        async_scheduler=scheduler,
+                    )
+                else:
+                    spawn_background_task(
+                        live,
+                        asyncio.to_thread(
+                            neural_router.prefetch_from_working,
+                            recent,
+                            neural_registry,
+                        ),
+                        name="jarvis-prefetch",
+                    )
         live.ui.write_log(f"You: {full_in}")
         live._hud.push_chat("user", full_in)
         from core.ui_panels import wants_chat
@@ -588,6 +631,9 @@ async def receive_audio(live):
                 audio_bytes = live_audio_data(response)
                 if sc and getattr(sc, "interrupted", False):
                     _drain_audio_queue(live)
+                    jitter = getattr(live, "_jitter_buffer", None)
+                    if jitter is not None:
+                        jitter.clear()
                     out_buf.clear()
                     output_started = False
                     if not audio_bytes:
@@ -675,6 +721,9 @@ async def play_audio(live):
     np = main._lazy("np")
     sd = main._lazy("sd")
     main._live_log("[JARVIS] 🔊 Play started")
+    from kernel.metrics import get_kernel_metrics
+
+    km = get_kernel_metrics()
     spk_name = main.get_output_device()
 
     def _report_audio_error(exc):
@@ -690,7 +739,11 @@ async def play_audio(live):
             main.audio_devices.select_output, spk_name, sample_rate=main.RECEIVE_SAMPLE_RATE,
         )
     except (RuntimeError, sd.PortAudioError) as exc:
+        km.mark_phase_failed("audio", str(exc))
         _report_audio_error(exc)
+        raise
+    except Exception as exc:
+        km.mark_phase_failed("audio", str(exc))
         raise
 
     loop = asyncio.get_running_loop()
@@ -710,9 +763,27 @@ async def play_audio(live):
     stop_writer = threading.Event()
     writer_busy = threading.Event()
     last_write_end = [0.0]
-    last_enqueue_at = [0.0]
+    hardware_underruns = [0]
     speaking_announced = [False]
     use_callback = getattr(sd.RawOutputStream, "__module__", "").startswith("sounddevice")
+    echo_queue: queue.Queue[tuple[bytes, float] | None] = queue.Queue(maxsize=16)
+
+    def _echo_telemetry_loop() -> None:
+        while not stop_writer.is_set():
+            try:
+                item = echo_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if item is None:
+                break
+            pcm_bytes_item, lvl = item
+            echo_guard = live._echo_guard
+            if echo_guard is not None:
+                echo_guard.note_output(
+                    np.frombuffer(pcm_bytes_item, dtype=np.int16),
+                    main.RECEIVE_SAMPLE_RATE,
+                    lvl,
+                )
 
     def _ui_log_safe(msg: str) -> None:
         with suppress(Exception):
@@ -724,6 +795,9 @@ async def play_audio(live):
 
     def _audio_callback(outdata, _frames, _time_info, _status) -> None:
         n_bytes = len(outdata)
+        if getattr(_status, "output_underflow", False):
+            with state_lock:
+                hardware_underruns[0] += 1
         if (
             stop_writer.is_set()
             or getattr(live, "_interrupted", False)
@@ -736,45 +810,61 @@ async def play_audio(live):
         if has_audio:
             pcm_bytes = _apply_edge_ramp(pcm_bytes, fade_in=is_onset)
             outdata[:] = pcm_bytes
-            with state_lock:
-                last_write_end[0] = time.monotonic()
             pcm_arr = np.frombuffer(pcm_bytes, dtype=np.int16)
             level = main._pcm_level(pcm_arr)
             if live._echo_guard is not None:
-                live._echo_guard.note_output(pcm_arr, main.RECEIVE_SAMPLE_RATE, level)
-            ui_telemetry.push_level(live.ui, level)
-            if not speaking_announced[0]:
-                speaking_announced[0] = True
+                with suppress(queue.Full):
+                    echo_queue.put_nowait((pcm_bytes, level))
+            ui_telemetry.push_level(
+                live.ui,
+                level,
+                dispatch=loop.call_soon_threadsafe,
+            )
+            with state_lock:
+                last_write_end[0] = time.monotonic()
+                announce = not speaking_announced[0]
+                if announce:
+                    speaking_announced[0] = True
+            if announce:
                 _set_speaking_safe(True, level)
         else:
             outdata[:] = pcm_bytes
 
     def _open_spk(dev):
         extra = main.audio_devices.output_extra_settings(dev)
-        kwargs = {
-            "samplerate": main.RECEIVE_SAMPLE_RATE,
-            "channels": main.CHANNELS,
-            "dtype": "int16",
-            "blocksize": 1024 if use_callback else 0,
-            "latency": "high",
-            "device": dev,
-            "extra_settings": extra,
-        }
-        if use_callback:
-            kwargs["callback"] = _audio_callback
-        try:
-            st = sd.RawOutputStream(**kwargs)
-        except sd.PortAudioError:
-            if not use_callback:
-                raise
-            kwargs["blocksize"] = 0
-            st = sd.RawOutputStream(**kwargs)
-        try:
-            st.start()
-        except Exception:
-            st.close()
-            raise
-        return st
+        latencies = ("low", "high") if use_callback else ("high",)
+        blocks = (2048, 0) if use_callback else (0,)
+        last_error = None
+        for latency in latencies:
+            for blocksize in blocks:
+                kwargs = {
+                    "samplerate": main.RECEIVE_SAMPLE_RATE,
+                    "channels": main.CHANNELS,
+                    "dtype": "int16",
+                    "blocksize": blocksize,
+                    "latency": latency,
+                    "device": dev,
+                    "extra_settings": extra,
+                }
+                if use_callback:
+                    kwargs["callback"] = _audio_callback
+                st = None
+                try:
+                    st = sd.RawOutputStream(**kwargs)
+                    st.start()
+                    return st
+                except sd.PortAudioError as exc:
+                    last_error = exc
+                    if st is not None:
+                        with suppress(sd.PortAudioError):
+                            st.close()
+                except Exception:
+                    if st is not None:
+                        st.close()
+                    raise
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("Unable to open the audio output stream")
 
     def _close_spk(st):
         for operation in ("stop", "close"):
@@ -800,8 +890,15 @@ async def play_audio(live):
             spk_dev = fallback
             live.ui.write_log("SYS: Speaker unavailable — using system default output.")
         except (RuntimeError, sd.PortAudioError) as exc:
+            km.mark_phase_failed("audio", str(exc))
             _report_audio_error(exc)
             raise
+        except Exception as exc:
+            km.mark_phase_failed("audio", str(exc))
+            raise
+
+    km.mark_phase_ready("audio")
+    km.mark_ready_if_complete()
 
     stream_holder = [stream]
     spk_dev_holder = [spk_dev]
@@ -825,7 +922,11 @@ async def play_audio(live):
                 pcm_bytes = _apply_edge_ramp(pcm_bytes, fade_in=is_onset)
                 pcm_arr = np.frombuffer(pcm_bytes, dtype=np.int16)
                 level = main._pcm_level(pcm_arr)
-                ui_telemetry.push_level(live.ui, level)
+                ui_telemetry.push_level(
+                    live.ui,
+                    level,
+                    dispatch=loop.call_soon_threadsafe,
+                )
                 if not speaking_announced[0]:
                     speaking_announced[0] = True
                     _set_speaking_safe(True, level)
@@ -873,7 +974,13 @@ async def play_audio(live):
                     writer_busy.clear()
 
     writer_thread: threading.Thread | None = None
-    if not use_callback:
+    echo_thread: threading.Thread | None = None
+    if use_callback:
+        echo_thread = threading.Thread(
+            target=_echo_telemetry_loop, name="jarvis-echo-telemetry", daemon=True,
+        )
+        echo_thread.start()
+    else:
         writer_thread = threading.Thread(
             target=_audio_writer_loop, name="jarvis-audio-writer", daemon=True,
         )
@@ -885,19 +992,7 @@ async def play_audio(live):
                 chunk = await asyncio.wait_for(live.audio_in_queue.get(), timeout=0.05)
             except TimeoutError:
                 turn_done = bool(live._turn_done_event and live._turn_done_event.is_set())
-                idle_gap = (
-                    (time.monotonic() - last_enqueue_at[0])
-                    if last_enqueue_at[0] > 0.0
-                    else 0.0
-                )
-                if (
-                    turn_done
-                    or live._turn_done_event is None
-                    or (live.audio_in_queue.empty() and jitter.buffered_bytes() > 0 and idle_gap >= 0.45)
-                ):
-                    jitter.mark_turn_done(True)
-                else:
-                    jitter.mark_turn_done(False)
+                jitter.mark_turn_done(turn_done or live._turn_done_event is None)
                 if (
                     turn_done
                     and live.audio_in_queue.empty()
@@ -917,13 +1012,22 @@ async def play_audio(live):
                     )
                     if remaining > 0.005:
                         continue
-                    jitter.finish_turn_metrics(profile)
+                    underruns, target_ms = jitter.finish_turn_metrics(profile)
+                    with state_lock:
+                        output_underruns = hardware_underruns[0]
+                        hardware_underruns[0] = 0
+                    if underruns or output_underruns:
+                        main._live_log(
+                            f"[JARVIS] ⚠️ Audio playback underruns: "
+                            f"buffer={underruns}, device={output_underruns}, "
+                            f"target={target_ms} ms",
+                            logging.WARNING,
+                        )
                     if live._echo_guard is not None:
                         live._echo_guard.reset()
                     live.set_speaking(False)
                     live._turn_done_event.clear()
                     speaking_announced[0] = False
-                    last_enqueue_at[0] = 0.0
                     with state_lock:
                         last_write_end[0] = 0.0
                 continue
@@ -936,18 +1040,28 @@ async def play_audio(live):
                 _drain_audio_queue(live)
                 jitter.clear()
                 speaking_announced[0] = False
-                last_enqueue_at[0] = 0.0
                 continue
 
-            jitter.put(chunk)
-            while True:
-                try:
-                    nxt = live.audio_in_queue.get_nowait()
-                except asyncio.QueueEmpty:
+            generation = jitter.generation
+            offset = 0
+            while offset < len(chunk):
+                if (
+                    jitter.generation != generation
+                    or getattr(live, "_interrupted", False)
+                    or live._page_reader_audio_active.is_set()
+                    or (ambient is not None and ambient.is_silent())
+                ):
                     break
-                jitter.put(nxt)
-            last_enqueue_at[0] = time.monotonic()
-            turn_done = bool(live._turn_done_event and live._turn_done_event.is_set())
+                accepted = jitter.put(chunk[offset:])
+                offset += accepted
+                if not accepted:
+                    await asyncio.sleep(0.01)
+            turn_done = bool(
+                live._turn_done_event
+                and live._turn_done_event.is_set()
+                and live.audio_in_queue.empty()
+                and offset == len(chunk)
+            )
             jitter.mark_turn_done(turn_done)
     except RuntimeError:
         pass
@@ -959,10 +1073,14 @@ async def play_audio(live):
         raise
     finally:
         stop_writer.set()
+        with suppress(queue.Full):
+            echo_queue.put_nowait(None)
         jitter.mark_turn_done(True)
         jitter._data_ready.set()
         if writer_thread is not None:
             writer_thread.join(timeout=1.5)
+        if echo_thread is not None:
+            echo_thread.join(timeout=1.0)
         jitter.clear()
         profile.save()
         live.set_speaking(False)

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -16,8 +15,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from tests.e2e.harness import JarvisHarness
 from core.pattern_learner import get_hints_for
+from tests.e2e.harness import JarvisHarness
 
 
 def _finish(request, harness: JarvisHarness) -> None:

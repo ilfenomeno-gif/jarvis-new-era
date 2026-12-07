@@ -10,9 +10,71 @@ import pytest
 
 from actions import app_launcher
 from actions import open_app as open_app_module
-from core import computer_use, pattern_learner, registry_cli
+from core import pattern_learner, registry_cli
 from core.action_loader import discover_actions
 from core.intent_router import route_tool
+
+
+@pytest.fixture(autouse=True)
+def isolate_launcher_memory(tmp_path, monkeypatch):
+    from memory import memory_manager
+
+    monkeypatch.setattr(memory_manager, "MEMORY_PATH", tmp_path / "long_term.json")
+    memory_manager._invalidate_memory_cache()
+
+
+def test_explicit_file_intent_overrides_remembered_game(monkeypatch):
+    from core import intent_router
+
+    monkeypatch.setattr(intent_router, "_known_appids", lambda: {"victoria 3": 123})
+    monkeypatch.setattr(intent_router, "_load_memory", lambda: {
+        "notes": {"target_intent_victoria_3": {"value": "game:steam"}}
+    })
+    saved = []
+    monkeypatch.setattr(intent_router, "_update_memory", saved.append)
+    decision = intent_router.route_tool(
+        "file_processor", {"file_path": "victoria 3"}, "apri il file victoria 3"
+    )
+    assert decision.category == "file"
+    assert saved[-1]["notes"]["target_intent_victoria_3"]["value"] == "file"
+
+
+def test_conflicting_explicit_categories_do_not_update_memory(monkeypatch):
+    from core import intent_router
+
+    monkeypatch.setattr(intent_router, "_known_appids", lambda: {})
+    monkeypatch.setattr(intent_router, "_load_memory", lambda: {})
+    saved = []
+    monkeypatch.setattr(intent_router, "_update_memory", saved.append)
+    decision = intent_router.route_tool(
+        "file_processor", {"file_path": "mario"}, "apri il file o il gioco mario"
+    )
+    assert decision.blocked
+    assert not saved
+
+
+def test_model_guessed_target_is_not_saved_as_explicit(monkeypatch):
+    from core import intent_router
+
+    saved = []
+    monkeypatch.setattr(intent_router, "_update_memory", saved.append)
+    intent_router.remember_explicit_intent("apri il gioco", "invented target")
+    assert not saved
+
+
+def test_file_request_keeps_file_target_when_game_is_mentioned(monkeypatch):
+    from core import intent_router
+
+    monkeypatch.setattr(intent_router, "_known_appids", lambda: {"victoria 3": 123})
+    monkeypatch.setattr(intent_router, "_load_memory", lambda: {})
+    monkeypatch.setattr(intent_router, "_update_memory", lambda _patch: None)
+    decision = intent_router.route_tool(
+        "file_processor",
+        {"file_path": r"C:\projects\save.txt"},
+        "apri il file save.txt per Victoria 3",
+    )
+    assert decision.category == "file"
+    assert decision.target == r"C:\projects\save.txt"
 
 
 def _write_pe_executable(path: Path, subsystem: int) -> None:
@@ -361,7 +423,11 @@ def test_action_is_auto_registered_as_destructive():
     ]["parameters"]["properties"]
 
 
-def test_game_names_are_not_routed_to_app_launcher():
+def test_game_names_are_not_routed_to_app_launcher(monkeypatch):
+    from core import intent_router
+
+    monkeypatch.setattr(intent_router, "_load_memory", lambda: {})
+    monkeypatch.setattr(intent_router, "_update_memory", lambda _patch: None)
     decision = route_tool(
         "app_launcher", {"name": "GeoGuessr"}, "apri il gioco GeoGuessr"
     )
@@ -369,6 +435,32 @@ def test_game_names_are_not_routed_to_app_launcher():
     assert decision is not None
     assert decision.blocked
     assert "Steam/Epic" in decision.clarification
+
+
+@pytest.mark.parametrize("user_request", [
+    "cerca notizie sul gioco Victoria 3",
+    "cerca informazioni sul gioco Victoria 3",
+])
+def test_web_research_about_a_game_is_not_mistaken_for_launch(user_request, monkeypatch):
+    from core import intent_router
+
+    monkeypatch.setattr(intent_router, "_known_appids", lambda: {"victoria 3": 123})
+    monkeypatch.setattr(intent_router, "_load_memory", lambda: {})
+    monkeypatch.setattr(intent_router, "_update_memory", lambda _patch: None)
+    decision = route_tool("web_search", {"query": user_request}, user_request)
+    assert decision is None or not decision.blocked
+
+
+def test_web_search_does_not_replace_an_explicit_game_launch(monkeypatch):
+    from core import intent_router
+
+    monkeypatch.setattr(intent_router, "_known_appids", lambda: {"victoria 3": 123})
+    monkeypatch.setattr(intent_router, "_load_memory", lambda: {})
+    monkeypatch.setattr(intent_router, "_update_memory", lambda _patch: None)
+    decision = route_tool(
+        "web_search", {"query": "Victoria 3"}, "apri il gioco Victoria 3"
+    )
+    assert decision is not None and decision.blocked
 
 
 def test_legacy_open_app_does_not_launch_windows_desktop_apps(monkeypatch):

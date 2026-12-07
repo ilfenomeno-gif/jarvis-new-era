@@ -175,8 +175,8 @@ def test_dictation_discard_drops_audio_without_returning_a_transcript_buffer():
 
 
 def test_set_dictation_refuses_before_recording_when_whisper_missing(monkeypatch):
-    import main
     import core.stt as stt
+    import main
 
     monkeypatch.setattr(stt, "whisper_available", lambda: False)
     logs, started = [], []

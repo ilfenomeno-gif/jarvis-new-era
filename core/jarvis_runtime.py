@@ -20,7 +20,7 @@ from core.watchdog import ProcessWatchdog
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 _lock = threading.Lock()
-_runtime: "Runtime | None" = None
+_runtime: Runtime | None = None
 
 
 @dataclass

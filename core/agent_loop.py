@@ -7,12 +7,12 @@ import io
 import json
 import os
 import re
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from core import computer_use
-
 
 DEFAULT_MAX_STEPS = 10
 MAX_CONFIGURED_STEPS = 50
@@ -97,6 +97,7 @@ def _gemini_plan(
     timeout: int,
 ) -> dict[str, Any]:
     from google.genai import types
+
     from core import gemini
 
     image = io.BytesIO()
@@ -403,7 +404,7 @@ class AgentLoop:
                         "steps": len(history),
                         "reason": "The screen did not change after consecutive actions.",
                     }
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 return {
                     "result": "failed",
                     "reason": f"Step {step} exceeded the {self.step_timeout}s timeout.",

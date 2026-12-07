@@ -932,8 +932,8 @@ def test_wifi_radar_widget_ethernet_arp_under_guards_and_stale_signal_reset(monk
     from PyQt6.QtGui import QImage, QPainter
     from PyQt6.QtWidgets import QApplication
 
-    from core import guardrails
     import ui_components.hud_widgets as hud_widgets_mod
+    from core import guardrails
 
     app = QApplication.instance() or QApplication(sys.argv)
     assert app is not None

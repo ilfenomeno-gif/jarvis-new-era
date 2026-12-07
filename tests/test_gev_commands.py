@@ -1,8 +1,8 @@
 import pytest
 
-from core.harness.policy import ApprovalPolicy
 from core.gev_commands import EUROPEAN_COUNTRIES, classify_gev_command
-from main import JarvisLive, TOOL_DECLARATIONS
+from core.harness.policy import ApprovalPolicy
+from main import TOOL_DECLARATIONS, JarvisLive
 
 
 def test_legacy_screen_process_is_not_declared_to_the_model():

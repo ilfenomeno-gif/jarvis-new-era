@@ -422,6 +422,7 @@ def select_output(name: str = "", *, sample_rate: int | None = None,
     Other platforms retain the existing selection behavior.
     """
     import platform
+
     import sounddevice as sd
 
     if platform.system() != "Windows":
@@ -493,6 +494,7 @@ def _query() -> dict[str, list[str]]:
     out: dict[str, list[str]] = {"input": [], "output": []}
     try:
         import platform
+
         import sounddevice as sd
 
         devices = list(sd.query_devices())
@@ -591,6 +593,7 @@ def resolve(name: str, kind: str):
 
     try:
         import platform
+
         import sounddevice as sd
 
         devices = list(sd.query_devices())

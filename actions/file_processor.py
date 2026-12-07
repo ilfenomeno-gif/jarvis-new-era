@@ -17,13 +17,10 @@ Supported types:
 """
 
 import json
-import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
-from datetime import datetime
 from pathlib import Path
 
 from core.guardrails import resolve_safe_path, trusted_internal_subprocess
@@ -39,8 +36,9 @@ def _get_api_key() -> str:
 
 
 def _gemini_client():
-    from google import genai
     import time
+
+    from google import genai
     _c = genai.Client(api_key=_get_api_key())
 
     class _W:
@@ -656,7 +654,7 @@ def _process_video(path: Path, action: str, params: dict, speak=None) -> str:
         end   = params.get("end",   "")
         if not _ffmpeg_available():
             return "ffmpeg not found."
-        out = _output_path(path, f"trim", path.suffix)
+        out = _output_path(path, "trim", path.suffix)
         try:
             cmd = ["ffmpeg", "-i", str(path), "-ss", str(start)]
             if end:
@@ -837,7 +835,8 @@ def _process_archive(path: Path, action: str, params: dict, speak=None) -> str:
 
     if action == "list":
         try:
-            import zipfile, tarfile
+            import tarfile
+            import zipfile
             ext = path.suffix.lower()
             if ext == ".zip":
                 with zipfile.ZipFile(path) as z:

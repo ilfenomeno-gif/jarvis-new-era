@@ -21,7 +21,7 @@ from core.research_engine import local_summarize
 _LOG = logging.getLogger(__name__)
 _MAX_CODE_BYTES = 65536
 _MAX_OUTPUT_BYTES = 131072
-_GENERATION_RETRIES = 4
+_GENERATION_RETRIES = 2
 OVERLOADED_MESSAGE = "Signore, il servizio AI è momentaneamente sovraccarico. Riprovi tra qualche minuto."
 
 
@@ -78,7 +78,9 @@ def generate_with_backoff(
     cancel_signal: CancelSignal | None = None,
 ) -> str:
     last_error: Exception | None = None
-    for attempt in range(retries + 1):
+    recovery_budget = min(2, max(0, retries))
+    primary_retries = recovery_budget - int(fallback is not None and recovery_budget > 0)
+    for attempt in range(primary_retries + 1):
         if cancel_signal is not None:
             cancel_signal.raise_if_cancelled()
         try:
@@ -91,10 +93,10 @@ def generate_with_backoff(
                 cancel_signal.raise_if_cancelled()
             if not _is_overloaded(exc):
                 raise
-            if attempt < retries:
+            if attempt < primary_retries:
                 delay = 2 ** attempt
                 _LOG.warning("[CODER] Servizio 503/429, retry %d/%d tra %ds",
-                             attempt + 1, retries, delay)
+                             attempt + 1, primary_retries, delay)
                 if cancel_signal is not None:
                     if cancel_signal.wait(delay):
                         cancel_signal.raise_if_cancelled()
@@ -102,7 +104,7 @@ def generate_with_backoff(
                     time.sleep(delay)
                 continue
             last_error = exc
-    if fallback is not None:
+    if fallback is not None and recovery_budget > 0:
         if cancel_signal is not None:
             cancel_signal.raise_if_cancelled()
         _LOG.warning("[CODER] Modello primario sovraccarico; provo il fallback configurato")

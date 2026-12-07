@@ -1,5 +1,6 @@
 import asyncio
 from types import SimpleNamespace
+
 from core.context_awareness import ContextEngine
 from core.live_personality import LivePersonality
 from core.personality_engine import get_personality_prompt
@@ -210,8 +211,8 @@ def test_disabled_and_unchanged_do_not_send(monkeypatch):
 
 
 def test_nudge_is_played_before_next_live_audio(monkeypatch):
-    import main
     import core.voice_transport
+    import main
 
     order = []
 

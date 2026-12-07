@@ -4,8 +4,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from core import wake_word
 import main
+from core import wake_word
 from main import JarvisLive
 
 

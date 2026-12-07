@@ -3,8 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from core.hud_animator import HudAnimator, STATE_NAMES, load_configuration
-
+from core.hud_animator import STATE_NAMES, HudAnimator, load_configuration
 
 CONFIG_SOURCE = Path(__file__).resolve().parents[1] / "config"
 

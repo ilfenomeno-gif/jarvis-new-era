@@ -58,7 +58,8 @@ WHY THERE ARE TWO BUDGETS AND NOT ONE
 """
 from __future__ import annotations
 
-from typing import Any, Iterable, Sequence
+from collections.abc import Iterable, Sequence
+from typing import Any
 
 # Gemini-only declaration keys. Dropped for every other vendor — see the module
 # docstring; faking them would be worse than losing them.
@@ -116,9 +117,7 @@ def _json_schema(node: Any) -> Any:
     for k, v in node.items():
         if k == "type" and isinstance(v, str):
             out[k] = v.lower()
-        elif k in ("properties", "items", "any_of", "anyOf", "$defs"):
-            out[k] = _json_schema(v)
-        elif isinstance(v, (dict, list)):
+        elif k in ("properties", "items", "any_of", "anyOf", "$defs") or isinstance(v, (dict, list)):
             out[k] = _json_schema(v)
         else:
             out[k] = v
@@ -331,7 +330,6 @@ def budget(decls: Sequence[Any], max_tools: int | None = None,
 
 # The canonical definition lives in core/action_loader.py — see the note there
 # on why main.py must be able to strip these without importing this package.
-from core.action_loader import META_KEYS as _META_ONLY, strip_meta   # noqa: E402
 
 
 def compact(decl: Any) -> Any:

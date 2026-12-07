@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -76,11 +77,15 @@ def test_set_speaking_does_not_spam_ui_state_while_speaking() -> None:
 
 
 def test_server_interrupted_drains_stale_audio_queue_and_stops_overlap() -> None:
+    from core.voice_pipeline import AdaptiveJitterBuffer
+
     async def scenario() -> None:
         live = _make_bare_live()
         # Seed stale unplayed chunks from an interrupted turn
         live.audio_in_queue.put_nowait(b"\x01\x02" * 600)
         live.audio_in_queue.put_nowait(b"\x03\x04" * 600)
+        live._jitter_buffer = AdaptiveJitterBuffer()
+        live._jitter_buffer.put(b"\x05\x06" * 600)
         live._turn_done_event.set()
         spoken_flags: list[bool] = []
         live.set_speaking = lambda val, **_kw: spoken_flags.append(val)
@@ -125,6 +130,7 @@ def test_server_interrupted_drains_stale_audio_queue_and_stops_overlap() -> None
             await audio_io.receive_audio(live)
 
         assert False in spoken_flags
+        assert live._jitter_buffer.buffered_bytes() == 0
         queued = []
         while not live.audio_in_queue.empty():
             queued.append(live.audio_in_queue.get_nowait())
@@ -226,6 +232,259 @@ def test_play_audio_echo_tail_delays_mic_reopen_and_prevents_stutter_underruns(m
     asyncio.run(scenario())
 
 
+def test_callback_playback_prefers_low_latency_and_falls_back_when_unsupported(
+    monkeypatch, tmp_path,
+) -> None:
+    import main
+    from core.voice_pipeline import VoiceProfileStore
+
+    attempts: list[dict] = []
+    started = threading.Event()
+
+    class CallbackStream:
+        __module__ = "sounddevice"
+
+        def __init__(self, **kwargs) -> None:
+            attempts.append(kwargs)
+            if kwargs["latency"] == "low":
+                raise main.sd.PortAudioError(
+                    "Low latency unsupported", -9999, (0, 0, "Unsupported"),
+                )
+
+        def start(self) -> None:
+            started.set()
+
+        def stop(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    live = _make_bare_live()
+    live._voice_profile = VoiceProfileStore(tmp_path / "voice_profile.json")
+    monkeypatch.setattr(main, "get_output_device", lambda: "Default")
+    monkeypatch.setattr(main.audio_devices, "select_output", lambda *_a, **_k: None)
+    monkeypatch.setattr(main.audio_devices, "output_extra_settings", lambda _dev: None)
+    monkeypatch.setattr(main.sd, "RawOutputStream", CallbackStream)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(audio_io.play_audio(live))
+        try:
+            assert await asyncio.to_thread(started.wait, 1)
+            assert [attempt["latency"] for attempt in attempts] == ["low", "low", "high"]
+            assert attempts[-1]["callback"]
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())
+
+
+def test_callback_playback_preserves_bursty_audio_in_order(monkeypatch, tmp_path) -> None:
+    from core.voice_pipeline import AdaptiveJitterBuffer, VoiceProfileStore
+
+    callbacks = []
+
+    class CallbackStream:
+        __module__ = "sounddevice"
+
+        def __init__(self, **kwargs) -> None:
+            callbacks.append(kwargs["callback"])
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    live = _make_bare_live()
+    live._voice_profile = VoiceProfileStore(tmp_path / "voice_profile.json")
+    live._jitter_buffer = AdaptiveJitterBuffer(max_buffer_ms=100, chunk_bytes=9600)
+    monkeypatch.setattr(main, "get_output_device", lambda: "Default")
+    monkeypatch.setattr(main.audio_devices, "select_output", lambda *_a, **_k: None)
+    monkeypatch.setattr(main.audio_devices, "output_extra_settings", lambda _dev: None)
+    monkeypatch.setattr(main.sd, "RawOutputStream", CallbackStream)
+    monkeypatch.setattr(audio_io, "_apply_edge_ramp", lambda data, **_k: data)
+
+    async def scenario() -> None:
+        pieces = [bytes((i, 0)) * 1200 for i in range(1, 21)]
+        for piece in pieces:
+            live.audio_in_queue.put_nowait(piece)
+        live._turn_done_event.set()
+        task = asyncio.create_task(audio_io.play_audio(live))
+        played = []
+        try:
+            await asyncio.sleep(0.1)
+            for _ in range(60):
+                out = bytearray(2400)
+                callbacks[0](out, 1200, None, None)
+                if any(out):
+                    played.append(bytes(out))
+                if len(played) == len(pieces):
+                    break
+                await asyncio.sleep(0.01)
+            assert played == pieces
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())
+
+
+def test_interrupt_discards_audio_held_outside_full_buffer(monkeypatch, tmp_path) -> None:
+    from core.voice_pipeline import AdaptiveJitterBuffer, VoiceProfileStore
+
+    callbacks = []
+
+    class CallbackStream:
+        __module__ = "sounddevice"
+
+        def __init__(self, **kwargs) -> None:
+            callbacks.append(kwargs["callback"])
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    live = _make_bare_live()
+    live._voice_profile = VoiceProfileStore(tmp_path / "voice_profile.json")
+    live._jitter_buffer = AdaptiveJitterBuffer(max_buffer_ms=100, chunk_bytes=9600)
+    monkeypatch.setattr(main, "get_output_device", lambda: "Default")
+    monkeypatch.setattr(main.audio_devices, "select_output", lambda *_a, **_k: None)
+    monkeypatch.setattr(main.audio_devices, "output_extra_settings", lambda _dev: None)
+    monkeypatch.setattr(main.sd, "RawOutputStream", CallbackStream)
+    monkeypatch.setattr(audio_io, "_apply_edge_ramp", lambda data, **_k: data)
+
+    async def scenario() -> None:
+        live.audio_in_queue.put_nowait(b"\x01\x00" * 24_000)
+        task = asyncio.create_task(audio_io.play_audio(live))
+        try:
+            await asyncio.sleep(0.05)
+            assert live._jitter_buffer.buffered_bytes() == 19_200
+            live.interrupt()
+            live._interrupted = False
+            fresh = b"\x02\x00" * 1200
+            live.audio_in_queue.put_nowait(fresh)
+            live._turn_done_event.set()
+            await asyncio.sleep(0.05)
+            out = bytearray(len(fresh))
+            callbacks[0](out, 1200, None, None)
+            assert bytes(out) == fresh
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())
+
+
+def test_network_pause_does_not_flush_unprimed_audio_before_turn_end(monkeypatch, tmp_path) -> None:
+    from core.voice_pipeline import AdaptiveJitterBuffer, VoiceProfileStore
+
+    callbacks = []
+
+    class CallbackStream:
+        __module__ = "sounddevice"
+
+        def __init__(self, **kwargs) -> None:
+            callbacks.append(kwargs["callback"])
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    live = _make_bare_live()
+    live._voice_profile = VoiceProfileStore(tmp_path / "voice_profile.json")
+    live._jitter_buffer = AdaptiveJitterBuffer(target_latency_ms=180)
+    monkeypatch.setattr(main, "get_output_device", lambda: "Default")
+    monkeypatch.setattr(main.audio_devices, "select_output", lambda *_a, **_k: None)
+    monkeypatch.setattr(main.audio_devices, "output_extra_settings", lambda _dev: None)
+    monkeypatch.setattr(main.sd, "RawOutputStream", CallbackStream)
+    monkeypatch.setattr(audio_io, "_apply_edge_ramp", lambda data, **_k: data)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(audio_io.play_audio(live))
+        try:
+            live.audio_in_queue.put_nowait(b"\x01\x00" * 2400)
+            await asyncio.sleep(0.6)
+            out = bytearray(2048)
+            callbacks[0](out, 1024, None, None)
+            assert out == bytes(2048)
+
+            live.audio_in_queue.put_nowait(b"\x02\x00" * 2400)
+            await asyncio.sleep(0.05)
+            callbacks[0](out, 1024, None, None)
+            assert out == b"\x01\x00" * 1024
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())
+
+
+def test_audio_device_underrun_is_reported_at_turn_end(monkeypatch, tmp_path) -> None:
+    from core.voice_pipeline import VoiceProfileStore
+
+    callbacks = []
+    logs = []
+
+    class CallbackStream:
+        __module__ = "sounddevice"
+
+        def __init__(self, **kwargs) -> None:
+            callbacks.append(kwargs["callback"])
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    live = _make_bare_live()
+    live._voice_profile = VoiceProfileStore(tmp_path / "voice_profile.json")
+    monkeypatch.setattr(main, "get_output_device", lambda: "Default")
+    monkeypatch.setattr(main.audio_devices, "select_output", lambda *_a, **_k: None)
+    monkeypatch.setattr(main.audio_devices, "output_extra_settings", lambda _dev: None)
+    monkeypatch.setattr(main.sd, "RawOutputStream", CallbackStream)
+    monkeypatch.setattr(main, "_live_log", lambda message, *_args: logs.append(message))
+    monkeypatch.setattr(audio_io, "_ECHO_TAIL_SECONDS", 0)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(audio_io.play_audio(live))
+        try:
+            live.audio_in_queue.put_nowait(b"\x01\x00" * 1200)
+            live._turn_done_event.set()
+            await asyncio.sleep(0.05)
+            callbacks[0](bytearray(2400), 1200, None, SimpleNamespace(output_underflow=True))
+            await asyncio.sleep(0.1)
+            assert any("buffer=0, device=1" in message for message in logs)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())
+
+
 def test_append_transcript_deduplicates_overlapping_words() -> None:
     buf: list[str] = []
     main._append_transcript(buf, "Ciao come")
@@ -283,13 +542,45 @@ def test_adaptive_jitter_buffer_self_tunes_and_persists_profile(tmp_path) -> Non
     # Simulate an underrun mid-turn -> self-tuning raises latency target and saves
     jb.turn_underruns = 2
     _, new_ms = jb.finish_turn_metrics(profile)
-    assert new_ms == 200
+    assert new_ms == 280
     profile.save()
 
     reloaded = VoiceProfileStore(profile_path)
-    assert reloaded.target_latency_ms == 200
+    assert reloaded.target_latency_ms == 280
     assert reloaded.sessions_tuned == 1
     assert reloaded.total_underruns == 2
+
+
+def test_repeated_underruns_adapt_buffer_to_observed_network_gap(tmp_path) -> None:
+    from core.voice_pipeline import AdaptiveJitterBuffer, VoiceProfileStore
+
+    profile = VoiceProfileStore(tmp_path / "voice_profile.json")
+    for _ in range(8):
+        profile.record_turn(underruns=1, peak_latency_ms=0)
+    assert profile.target_latency_ms == 980
+    profile.save()
+    reloaded = VoiceProfileStore(tmp_path / "voice_profile.json")
+    assert reloaded.target_latency_ms == 980
+    jitter = AdaptiveJitterBuffer(target_latency_ms=reloaded.target_latency_ms)
+    jitter.put(b"\x01\x00" * (reloaded.target_latency_ms * 24))
+    for _ in range(79):
+        pcm, has_audio, _ = jitter.read_callback(480)
+        assert has_audio and pcm == b"\x01\x00" * 240
+    assert jitter.turn_underruns == 0
+
+
+def test_jitter_buffer_handles_partial_odd_byte_input_at_capacity() -> None:
+    from core.voice_pipeline import AdaptiveJitterBuffer
+
+    jitter = AdaptiveJitterBuffer(max_buffer_ms=1, chunk_bytes=1024)
+    first = b"\x01\x02" * 1023 + b"\x03"
+    assert jitter.put(first) == len(first)
+    assert jitter.put(b"\x04\x05\x06") == 1
+    jitter.mark_turn_done()
+    data, _ = jitter.pop_batch(2048)
+    assert data == first + b"\x04"
+    assert jitter.put(b"\x05\x06") == 2
+    assert jitter.pop_batch()[0] == b"\x05\x06"
 
 
 def test_ui_telemetry_decoupler_and_mic_queue_overflow_safety() -> None:
@@ -308,6 +599,15 @@ def test_ui_telemetry_decoupler_and_mic_queue_overflow_safety() -> None:
     decoupler.push_level(ui, 0.5)
     decoupler.push_level(ui, 0.6)
     assert len(calls) == 1
+
+    deferred: list[Callable[[], None]] = []
+    decoupler = UiTelemetryDecoupler(min_interval_s=0.01)
+    assert decoupler.push_level(
+        ui, 0.7, dispatch=lambda callback: deferred.append(callback),
+    )
+    assert calls == [0.5]
+    deferred[0]()
+    assert calls == [0.5, 0.7]
 
     # Mic overflow drops oldest stale chunk instead of raising QueueFull
     q: asyncio.Queue[dict] = asyncio.Queue(maxsize=2)
@@ -361,3 +661,77 @@ def test_context_awareness_calendar_connector_error_backs_off() -> None:
     engine.update()
     assert calls[0] == 1
     assert engine.get_context()["calendar"]["status"] == "unavailable"
+
+
+def test_jitter_buffer_soft_reprime_and_tail_fadeout() -> None:
+    from core.voice_pipeline import AdaptiveJitterBuffer
+
+    jb = AdaptiveJitterBuffer(target_latency_ms=400)  # initial prime = 19200 bytes
+    jb.put(b"\xff\x3f" * 9600)
+    b1, ok1, onset1 = jb.read_callback(19000)
+    assert ok1 is True and onset1 is True and len(b1) == 19000
+
+    # Partial remainder triggers underrun + fadeout + soft re-prime (<= 96ms = 4608 bytes)
+    b2, ok2, _ = jb.read_callback(2048)
+    assert ok2 is True and jb.turn_underruns == 1
+    last_sample = int.from_bytes(b2[198:200], "little", signed=True)
+    assert abs(last_sample) < 0x3FFF
+
+    # Soft re-prime recovers at 4608 bytes instead of waiting for full 19200 bytes
+    jb.put(b"\x10\x00" * 2304)
+    b3, ok3, onset3 = jb.read_callback(2048)
+    assert ok3 is True and onset3 is True and len(b3) == 2048
+
+
+def test_callback_offloads_echo_guard_and_loopback_disables_barge_in(monkeypatch, tmp_path) -> None:
+    from core.voice_pipeline import AdaptiveJitterBuffer, VoiceProfileStore
+
+    called_threads: list[str] = []
+    callbacks = []
+
+    class CallbackStream:
+        __module__ = "sounddevice"
+
+        def __init__(self, **kwargs) -> None:
+            callbacks.append(kwargs["callback"])
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class FakeEchoGuard:
+        def note_output(self, *_args) -> None:
+            called_threads.append(threading.current_thread().name)
+
+        def reset(self) -> None:
+            pass
+
+    live = _make_bare_live()
+    live._echo_guard = FakeEchoGuard()
+    live._voice_profile = VoiceProfileStore(tmp_path / "voice_profile.json")
+    live._jitter_buffer = AdaptiveJitterBuffer(target_latency_ms=80)
+    live.audio_in_queue.put_nowait(b"\x10\x20" * 3000)
+    monkeypatch.setattr(main, "get_output_device", lambda: "Default")
+    monkeypatch.setattr(main.audio_devices, "select_output", lambda *_a, **_k: None)
+    monkeypatch.setattr(main.audio_devices, "output_extra_settings", lambda _d: None)
+    monkeypatch.setattr(main.sd, "RawOutputStream", CallbackStream)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(audio_io.play_audio(live))
+        try:
+            await asyncio.sleep(0.08)
+            out = bytearray(2048)
+            callbacks[0](out, 1024, None, None)
+            await asyncio.sleep(0.08)
+            assert called_threads and all(t == "jarvis-echo-telemetry" for t in called_threads)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(scenario())

@@ -190,6 +190,9 @@ async def _start_session_services(live) -> None:
     main.audio_devices.configure(main.SEND_SAMPLE_RATE, main.RECEIVE_SAMPLE_RATE)
     main.audio_devices.prefetch()
 
+    from kernel.metrics import get_kernel_metrics
+
+    km = get_kernel_metrics()
     try:
         from dashboard.server import DashboardServer
 
@@ -198,9 +201,13 @@ async def _start_session_services(live) -> None:
         live._dashboard.set_connect_callback(live._on_phone_connected)
         spawn_background_task(live, live._dashboard.serve(), name="jarvis-dashboard-serve")
         spawn_background_task(live, live._process_dashboard_commands(), name="jarvis-dashboard-cmds")
+        km.mark_phase_ready("dashboard")
+        km.mark_ready_if_complete()
     except Exception as exc:
         print(f"[Dashboard] Disabled: {exc}")
         live._dashboard = None
+        km.mark_phase_failed("dashboard", str(exc))
+        km.mark_ready_if_complete()
 
     try:
         from core.jarvis_runtime import get_runtime
@@ -398,6 +405,28 @@ async def _shutdown_session_services(live) -> None:
         live._plugins_stopped_evt.set()
         with suppress(Exception):
             live._plugin_registry.stop_all(timeout=5.0)
+    with suppress(Exception):
+        from kernel.metrics import get_kernel_metrics
+
+        get_kernel_metrics().cancel_watchdog()
+    neural_router = getattr(live, "_neural_router", None)
+    if neural_router is not None and hasattr(neural_router, "save"):
+        try:
+            neural_router.save()
+        except Exception:
+            logging.getLogger("main").exception("Neural router state save failed")
+    hierarchical_memory = getattr(live, "_hierarchical_memory", None)
+    if hierarchical_memory is not None and hasattr(hierarchical_memory, "close"):
+        try:
+            hierarchical_memory.close()
+        except Exception:
+            logging.getLogger("main").exception("Hierarchical memory close failed")
+    neural_scheduler = getattr(live, "_neural_scheduler", None)
+    if neural_scheduler is not None and hasattr(neural_scheduler, "shutdown"):
+        try:
+            await neural_scheduler.shutdown()
+        except Exception:
+            logging.getLogger("main").exception("Neural scheduler shutdown failed")
 
 
 async def run_session_loop(live) -> None:

@@ -39,6 +39,7 @@ except ImportError:
 
 HUD_HTML = Path(__file__).with_name("jarvis_hud.html")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_log = logging.getLogger(__name__)
 
 
 def _drain_request_body(handler: BaseHTTPRequestHandler, max_drain: int = 65536) -> None:
@@ -247,8 +248,8 @@ class HudBridge:
                         except queue.Empty:
                             self.wfile.write(b": ping\n\n")
                         self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError, OSError):
-                    pass
+                except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                    _log.debug("HUD SSE stream closed (%s)", type(exc).__name__)
                 finally:
                     with bridge._lock:
                         bridge._clients.discard(q)
@@ -457,8 +458,8 @@ class HudBridge:
             try:
                 open_chrome_url(url)
                 return
-            except FileNotFoundError:
-                pass
+            except FileNotFoundError as exc:
+                _log.debug("Chrome app window unavailable (%s), falling back to default browser", exc)
         webbrowser.open(url)
 
     # ------------------------------------------------------------------ interni
@@ -510,8 +511,8 @@ class HudBridge:
                     s["ram"] = psutil.virtual_memory().percent
                     s["uptime"] = max(0.0, time.time() - psutil.boot_time())
                     s["processes"] = len(psutil.pids())
-                except (OSError, psutil.Error):
-                    pass
+                except (OSError, psutil.Error) as exc:
+                    _log.debug("HUD CPU/RAM/process metrics probe failed: %s", type(exc).__name__)
                 with contextlib.suppress(OSError, psutil.Error):
                     s["disk"] = psutil.disk_usage(anchor).percent
                 try:

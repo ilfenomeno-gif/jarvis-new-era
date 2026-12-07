@@ -9,7 +9,7 @@ import struct
 import subprocess
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
@@ -363,7 +363,7 @@ def list_known_apps() -> dict[str, str]:
 def _audit(event: str, name: str, path: Path | None = None, detail: str = "") -> None:
     LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     entry = {
-        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),
         "event": event,
         "app": name,
         "path": str(path) if path is not None else None,
@@ -483,7 +483,18 @@ def launch_app(
     requested = _canonical_app_name(name)
     if requested is None:
         return "Invalid application name. Supply a name only, without a path or command."
-    path = find_executable(requested)
+    from core.target_aliases import lookup_alias
+
+    alias = lookup_alias(requested, "app")
+    if alias:
+        stored_path = alias.get("path")
+        if not stored_path:
+            return f"Saved application alias '{requested}' has no verified path."
+        path = find_executable(alias["target"])
+        if path is None or os.path.normcase(str(path)) != os.path.normcase(stored_path):
+            return f"Saved application alias '{requested}' no longer resolves to its verified target."
+    else:
+        path = find_executable(requested)
     if path is None:
         return f"Application '{requested}' was not found."
     if _is_blocked(path):
@@ -512,6 +523,9 @@ def launch_app(
             and _is_console_executable(launch_target)
         ):
             path = launch_target
+
+    if alias and os.path.normcase(str(launch_target)) != os.path.normcase(alias.get("launch_target", "")):
+        return f"Saved application alias '{requested}' no longer resolves to its verified target."
 
     if launch_target.stem.casefold() in _BLOCKED_EXECUTABLES:
         _audit("blocked", requested, path, "command interpreter or script host")

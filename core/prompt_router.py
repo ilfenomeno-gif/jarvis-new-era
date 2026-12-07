@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-
 PROMPT_REPOSITORY_URL = "https://github.com/ilfenomeno-gif/repo-prompt"
 
 

@@ -67,8 +67,8 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-import time
 import threading
+import time
 from pathlib import Path
 
 if getattr(sys, "frozen", False):
@@ -115,14 +115,14 @@ CHAT = "chat"      # conversational UI: Live first, then current REST models
 LIVE = "live"
 
 _LADDERS = {
-    FAST: (LIVE, "gemini-2.5-flash-lite", "gemini-2.5-flash"),
-    SMART: (LIVE, "gemini-2.5-flash", "gemini-2.5-flash-lite"),
+    FAST: (LIVE, "gemini-3.5-flash-lite", "gemini-flash-lite-latest"),
+    SMART: (LIVE, "gemini-3.5-flash-lite", "gemini-flash-lite-latest"),
     CHAT: (LIVE, "gemini-3.8-flash", "gemini-3.7-flash",
            "gemini-3.6-flash", "gemini-3.5-flash"),
     # Grounded search needs response.candidates[...].grounding_metadata, which a
     # Live turn does not produce. REST only, and it says so rather than silently
     # returning an answer with no sources behind it.
-    SEARCH: ("gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-flash-lite"),
+    SEARCH: ("gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-flash-latest"),
 }
 
 # The Live model to use for one-shot calls. main.py owns the real one; this is
@@ -321,7 +321,7 @@ async def _live_turn(
         # the same way and for the same reason.
         try:
             await asyncio.wait_for(drain(), timeout=1.5)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
         return "".join(chunks).strip()
     finally:

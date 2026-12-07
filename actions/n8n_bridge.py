@@ -86,8 +86,8 @@ def _base_url_allowed(base: str) -> bool:
         return True
     if not base.startswith("http://"):
         return False
-    from urllib.parse import urlparse
     import ipaddress
+    from urllib.parse import urlparse
     host = urlparse(base).hostname or ""
     if host == "localhost":
         return True

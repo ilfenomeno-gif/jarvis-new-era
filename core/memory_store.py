@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -20,6 +21,7 @@ from core.internal_workflow import default_database_path
 MEMORY_SCOPES = frozenset({"session", "project", "long_term"})
 _LIVE_STORES_LOCK = threading.Lock()
 _LIVE_STORES: weakref.WeakSet[MemoryStore] = weakref.WeakSet()
+_log = logging.getLogger(__name__)
 
 
 def _sanitize_value(value: Any) -> Any:
@@ -132,12 +134,20 @@ class MemoryStore:
                 return
 
     def close(self) -> None:
-        """Close all optional per-thread connections; legacy stores have none."""
+        """Close all optional per-thread connections after a best-effort WAL checkpoint."""
         if not self._pooled:
             return
         with self._connection_lock:
             entries = tuple(self._pool_connections.values())
             self._pool_connections.clear()
+        for entry in reversed(entries):
+            with entry.lock:
+                if not entry.closed:
+                    try:
+                        entry.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    except sqlite3.Error as exc:
+                        _log.debug("MemoryStore WAL checkpoint skipped: %s", type(exc).__name__)
+                    break
         for entry in entries:
             _close_pooled_entry(entry)
 

@@ -1,4 +1,3 @@
-from types import SimpleNamespace
 
 from actions import ui_layout
 

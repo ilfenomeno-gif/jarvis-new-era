@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import json
+import logging
 import os
 import sys
 import tempfile
@@ -21,6 +22,9 @@ from typing import Protocol
 
 class SecretBackendError(RuntimeError):
     pass
+
+
+_log = logging.getLogger(__name__)
 
 
 class SecretBackend(Protocol):
@@ -113,7 +117,8 @@ class SecretStore:
             return None
         try:
             return self._backend.unprotect(base64.b64decode(encoded)).decode("utf-8")
-        except Exception:
+        except Exception as exc:
+            _log.warning("SecretStore failed to decrypt key %r (%s)", key, type(exc).__name__)
             return None
 
     def delete(self, key: str) -> bool:

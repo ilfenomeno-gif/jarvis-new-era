@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from core.game_agent_memory import GameAgentMemory
 from core.subway_surfer import (
     DOM_SNAPSHOT_SCRIPT,
     FRAME_DOM_PROBE_SCRIPT,
@@ -14,7 +15,6 @@ from core.subway_surfer import (
     select_game_frame,
     validate_action_safety,
 )
-from core.game_agent_memory import GameAgentMemory
 
 
 def make_plan(action="wait", *, lane="center", obstacles=None, confidence=0.9):

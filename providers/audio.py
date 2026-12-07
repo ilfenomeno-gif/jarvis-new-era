@@ -28,7 +28,7 @@ from __future__ import annotations
 import io
 import struct
 import wave
-from typing import Iterator
+from collections.abc import Iterator
 
 # What main.py opens its streams at — see SEND_SAMPLE_RATE / RECEIVE_SAMPLE_RATE.
 # Named here so a provider never has to guess, and so changing one of them is a
@@ -87,7 +87,6 @@ def to_mono(pcm: bytes, channels: int) -> bytes:
     stereo even when asked for mono, and playing that as mono halves the pitch."""
     if channels <= 1 or not pcm:
         return pcm
-    import numpy as np
     arr = to_float32(pcm)
     usable = (arr.size // channels) * channels
     return to_pcm16(arr[:usable].reshape(-1, channels).mean(axis=1))

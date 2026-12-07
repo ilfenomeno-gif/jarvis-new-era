@@ -43,7 +43,6 @@ import asyncio
 import os
 import time
 from importlib.util import find_spec
-from typing import Optional
 
 from . import audio
 from .base import DEFAULT_CAPS, Field
@@ -204,7 +203,8 @@ class WhisperSTT:
     # ── hosted ───────────────────────────────────────────────────────────────
     def _api_blocking(self, pcm: bytes, sample_rate: int) -> str:
         import httpx
-        from .llm_openai import _normalise, _is_loopback, _terse
+
+        from .llm_openai import _is_loopback, _normalise, _terse
 
         base = _normalise(self.base_url)
         wav = audio.to_wav(pcm, rate=sample_rate)

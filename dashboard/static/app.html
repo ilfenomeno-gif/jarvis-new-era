@@ -146,9 +146,9 @@
     <input id="inp" placeholder="Send a command to JARVIS…" autocomplete="off">
     <label class="btn-attach" for="file-inp" title="Send file">📎</label>
     <input type="file" id="file-inp" multiple accept="*/*" style="display:none">
-    <button id="mic-btn" onclick="doMic()" title="Voice command">🎤</button>
-    <button class="btn btn-wake" id="wake" onclick="doWake()">WAKE</button>
-    <button class="btn btn-send" onclick="doSend()">SEND</button>
+    <button id="mic-btn" title="Voice command">🎤</button>
+    <button class="btn btn-wake" id="wake">WAKE</button>
+    <button class="btn btn-send" id="send">SEND</button>
   </footer>
 
   <script>
@@ -591,6 +591,10 @@
       }
       _micIdle();
     }
+
+    document.getElementById('mic-btn')?.addEventListener('click', doMic);
+    document.getElementById('wake')?.addEventListener('click', doWake);
+    document.getElementById('send')?.addEventListener('click', doSend);
   </script>
 </body>
 </html>

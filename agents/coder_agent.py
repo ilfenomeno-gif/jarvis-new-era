@@ -1,9 +1,10 @@
-import json
 import re
 from pathlib import Path
 
 from core.cancel_signal import CancelSignal, CommandCancelled
+
 from .supervisor_agent import _get_model
+
 
 def run_coder(
     task: str,
@@ -14,7 +15,7 @@ def run_coder(
     """
     Coder Agent writes structured code (AST-aware stub generation).
     """
-    from core.coder_agent import CoderServiceOverloaded, OVERLOADED_MESSAGE, generate_with_backoff
+    from core.coder_agent import OVERLOADED_MESSAGE, CoderServiceOverloaded, generate_with_backoff
 
     prompt = f"""You are the Coder Agent. Write the complete, runnable code for the given task.
 Context from Research: {context}

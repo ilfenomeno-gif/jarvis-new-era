@@ -419,7 +419,7 @@ def test_flights_pulls_in_aircraft_tools_but_not_other_gev_tools():
 
 def test_always_tools_survive_and_used_tools_are_kept():
     out = names(ToolRouter().select("che meteo fa", SAMPLE, used={"file_controller"}))
-    assert ALWAYS <= out and "file_controller" in out
+    assert out >= ALWAYS and "file_controller" in out
 
 
 def test_unmapped_tool_is_never_hidden():
@@ -467,11 +467,12 @@ def test_routing_shrinks_the_real_payload():
     for text in ("che meteo fa a Roma", "fai qualcosa", "genera una sedia 3d"):
         trimmed = router.select(text, everything)
         assert len(json.dumps(trimmed)) < full * 0.6, text
-        assert ALWAYS <= names(trimmed)
+        assert names(trimmed) >= ALWAYS
 
 
 def test_select_tool_declarations_is_opt_in(monkeypatch):
     import collections
+
     import main
     obj = main.JarvisLive.__new__(main.JarvisLive)
     obj._action_registry = type("R", (), {"get_tool_declarations": lambda s: []})()
@@ -483,6 +484,19 @@ def test_select_tool_declarations_is_opt_in(monkeypatch):
     full = obj._select_tool_declarations()
     assert len(full) == len(main.TOOL_DECLARATIONS) + 4
     monkeypatch.setenv("JARVIS_TOOL_ROUTING", "1")
-    assert len(obj._select_tool_declarations()) < len(full)
+    selected = obj._select_tool_declarations()
+    assert len(selected) < len(full)
+    assert {"browser_control", "open_website", "web_search"} <= names(selected)
     obj._recent_user_texts.clear()
     assert len(obj._select_tool_declarations()) == len(full)
+
+
+def test_window_management_requests_include_multi_step_runner():
+    declarations = [decl(name) for name in (
+        "arrange_windows", "move_window_to_monitor", "task_runner_start",
+        "task_runner_status", "task_runner_cancel", "task_runner_confirm",
+    )]
+    selected = names(ToolRouter().select_for_request(
+        "Organizza le finestre e spostale sul secondo monitor", declarations,
+    ))
+    assert selected == names(declarations)

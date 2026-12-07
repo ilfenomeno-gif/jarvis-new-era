@@ -1,12 +1,13 @@
-import os
 from pathlib import Path
+
 from agents.supervisor_agent import _get_model
+
 
 def read_in_chunks(file_path: str, chunk_size: int = 10000):
     """
     Generator to read a file piece by piece.
     """
-    with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
+    with open(file_path, encoding='utf-8', errors='replace') as f:
         while True:
             data = f.read(chunk_size)
             if not data:

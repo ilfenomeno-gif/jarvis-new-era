@@ -202,3 +202,13 @@ def test_heartbeat_thread_can_restart_after_stop(tmp_path):
     assert thread.running is True
     thread.stop(timeout=2.0)
     assert thread.running is False
+
+
+def test_module_level_app_enforces_token_auth():
+    import server.app as server_mod
+
+    with TestClient(server_mod.app) as client:
+        assert client.get("/health").status_code == 200
+        assert client.get("/status").status_code == 401
+        assert client.post("/task", json={"task": "unauthenticated"}).status_code == 401
+

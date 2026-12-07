@@ -962,6 +962,7 @@ def test_gemini_chat_plugin_unsandboxed_and_sandboxed_contract(monkeypatch):
 
 def test_crit04_zip_slip_rename_traversal_and_code_helper_paths(monkeypatch, tmp_path):
     import zipfile
+
     from actions import code_helper, file_controller, file_processor
 
     # 1. Zip-Slip in file_processor(_process_archive extract)
@@ -1037,6 +1038,7 @@ def test_crit06_browser_automation_close_times_out_without_deadlock():
 
 def test_sec004_headless_server_port_and_optional_auth(tmp_path):
     from fastapi.testclient import TestClient
+
     from server.app import DEFAULT_PORT, create_app
 
     assert DEFAULT_PORT != 8765
@@ -1060,6 +1062,7 @@ def test_sec004_headless_server_port_and_optional_auth(tmp_path):
 
 def test_dashboard_upload_route_builds_with_annotated_file(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
+
     from dashboard import server as srv_mod
 
     monkeypatch.setattr(srv_mod, "_derive_key", lambda k: k.encode("utf-8").ljust(32, b"0")[:32])
@@ -1070,6 +1073,25 @@ def test_dashboard_upload_route_builds_with_annotated_file(tmp_path, monkeypatch
     with TestClient(app) as client:
         res = client.post("/api/upload", files={"file": ("hello.txt", b"world", "text/plain")})
         assert res.status_code == 401
+
+
+def test_confirmation_detail_compacts_large_terminal_assistant_code():
+    from core.action_loader import _confirmation_detail
+    from core.confirm import HUD_DETAIL_LIMIT
+
+    detail = _confirmation_detail(
+        "terminal_assistant",
+        {
+            "action": "create_python",
+            "filename": "sun_animation.py",
+            "run_after": True,
+            "code": "print('hello')\n" * 1000,
+        },
+    )
+    assert len(detail) <= HUD_DETAIL_LIMIT
+    assert "sun_animation.py" in detail
+    assert "sha256:" in detail
+    assert "1000 lines" in detail
 
 
 

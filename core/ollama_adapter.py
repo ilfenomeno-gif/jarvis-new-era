@@ -60,6 +60,7 @@ class OllamaAdapter:
         self, texts: list[str], model: str, **kw: Any
     ) -> list[list[float]]:
         import httpx
+
         from core.brain_router import OLLAMA_URL, resolve_ollama_model
 
         target_model = model or resolve_ollama_model()

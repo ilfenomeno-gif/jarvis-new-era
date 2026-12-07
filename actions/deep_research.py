@@ -4,13 +4,17 @@ from actions._multi_agent import progress, require_enabled
 FEATURE_FLAG = "JARVIS_MULTI_AGENT"
 
 
-def deep_research(parameters: dict, player=None) -> str:
+def run_research(topic: str, player=None):
     require_enabled()
     from core.research_engine import ResearchEngine
 
-    path = ResearchEngine().research(
-        parameters.get("topic", ""), progress=lambda message: progress(player, message)
+    return ResearchEngine().research(
+        topic, progress=lambda message: progress(player, message)
     )
+
+
+def deep_research(parameters: dict, player=None) -> str:
+    path = run_research(parameters.get("topic", ""), player)
     return f"Ricerca completata. Report salvato in: {path}"
 
 

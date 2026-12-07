@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import io
 import re
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Callable, Literal, Mapping
+from typing import Any, Literal
 
 Lane = Literal["left", "center", "right"]
 Distance = Literal["near", "mid", "far"]
@@ -78,8 +79,8 @@ def _capture_screen() -> bytes:
 
 def _ocr_png(frame: bytes) -> str:
     try:
-        from PIL import Image
         import pytesseract
+        from PIL import Image
     except ImportError as exc:
         raise RuntimeError(
             "Default OCR requires Pillow and pytesseract; install them or inject "

@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import time
 import traceback
 from contextlib import suppress
-
 from pathlib import Path
 
 from core import outcome
@@ -88,6 +88,10 @@ def _log_and_route(live, fc, name: str, args: dict):
         logged_args["text"] = "[REDACTED]"
     if name == "agent_loop" and "goal" in logged_args:
         logged_args["goal"] = "[GOAL REDACTED]"
+    if name == "remember_target_alias":
+        logged_args = {"kind": logged_args.get("kind"), "target": "[REDACTED]", "alias": "[REDACTED]"}
+    if name == "propose_rule_update":
+        logged_args = {"rule": "[REDACTED]"}
     main._live_log(f"[JARVIS] 🔧 {name}  {logged_args}")
     live.ui.set_state("THINKING")
 
@@ -97,6 +101,42 @@ def _log_and_route(live, fc, name: str, args: dict):
             fc, {"result": decision.clarification, "blocked": True},
         )
     return None
+
+
+def _resolve_target_aliases(name: str, args: dict, user_text: str) -> dict:
+    from core.target_aliases import lookup_alias, mentioned
+
+    if name == "file_processor":
+        field, kind = "file_path", "file"
+    elif name == "open_website":
+        field, kind = "url", "site"
+    else:
+        return args
+    requested = args.get(field)
+    if not isinstance(requested, str):
+        return args
+    alias = lookup_alias(requested, kind)
+    if not alias:
+        return args
+    if not mentioned(user_text, requested):
+        raise ValueError("L'alias non è stato richiesto nel messaggio corrente.")
+    if kind == "file":
+        from core.guardrails import resolve_safe_path
+
+        path = resolve_safe_path(alias["target"])
+        if not path.is_file():
+            raise ValueError("Il file associato non esiste più.")
+        target = str(path)
+    else:
+        from urllib.parse import urlsplit
+
+        from core.browser_url import normalize_http_url
+
+        target = normalize_http_url(alias["target"])
+        parsed = urlsplit(target)
+        if parsed.query or parsed.fragment:
+            raise ValueError("L'URL associato contiene dati non consentiti.")
+    return {**args, field: target}
 
 
 def _confirmation_turn_fresh(live) -> bool:
@@ -569,9 +609,25 @@ def _fastpath_response(live, fc, name: str, args: dict):
                     )
                 },
             )
-        if key and value:
-            main.update_memory({category: {key: {"value": value}}})
-            print(f"[Memory] 💾 save_memory: {category}/{key} = {value}")
+        sensitive = re.compile(
+            r"\b(?:password|passwd|credenzial\w*|token|segreto|secret|"
+            r"api[\s_-]*key|duusuu|dusu|dusuu)\b", re.I
+        )
+        from core.guardrails import redact_sensitive
+
+        if not isinstance(key, str) or not key.strip() or not isinstance(value, str) or not value.strip():
+            return _fn_response(fc, {"error": "La memoria richiede una chiave e un valore testuali."})
+        if key.casefold().startswith(("target_alias_", "target_intent_")):
+            return _fn_response(
+                fc, {"error": "Questa chiave è riservata alle associazioni verificate."}
+            )
+        evidence = f"{category} {key} {getattr(live, '_last_user_text', '')}".replace("_", " ")
+        if sensitive.search(evidence) or redact_sensitive(value) != value:
+            return _fn_response(
+                fc, {"error": "Le credenziali non possono essere salvate nella memoria."}
+            )
+        main.update_memory({category: {key: {"value": value}}})
+        print("[Memory] Saved user fact.")
         if not live.ui.muted:
             live.ui.set_state("LISTENING")
         return _fn_response(fc, {"result": "ok", "silent": True})
@@ -583,7 +639,7 @@ def _fastpath_response(live, fc, name: str, args: dict):
 
 
 async def _handle_recall_memory(_live, _fc, args, _speak, _cancel_signal):
-    return _main().format_memory_for_prompt(args.get("topic", "all"))
+    return _main().search_memory(args.get("query", ""), limit=8)
 
 
 async def _handle_search_memory(_live, _fc, args, _speak, _cancel_signal):
@@ -909,6 +965,7 @@ async def _dispatch_registry_action(live, fc, name: str, args: dict, speak, canc
             "focus_mode_controller": getattr(live, "_focus_mode_controller", None),
             "response": None,
             "session_memory": None,
+            "user_text": getattr(live, "_last_user_text", ""),
             "terminal_agent": getattr(live, "_terminal_agent", None),
             "browser_automation_client": getattr(live, "_browser_automation", None),
             "computer_agent": getattr(live, "_computer_agent", None),
@@ -999,6 +1056,10 @@ async def execute_tool_impl(
 
     name = fc.name
     args = dict(fc.args or {})
+    try:
+        args = _resolve_target_aliases(name, args, getattr(live, "_last_user_text", ""))
+    except (OSError, ValueError, PermissionError) as exc:
+        return _fn_response(fc, {"error": f"Associazione non utilizzabile: {exc}"})
     local_mode = getattr(getattr(live, "_brain_router", None), "backend", None) == "local"
     speak = (
         (lambda text: live.ui.write_log(f"{live._asst_name}: {text}"))
@@ -1024,6 +1085,8 @@ async def execute_tool_impl(
         return fast_resp
 
     result = "Done."
+    ok = True
+    t0 = time.perf_counter()
     try:
         if name in _ORCHESTRATOR_TOOLS:
             result = await live._task_orchestrator.handle_tool(name, args)
@@ -1042,8 +1105,10 @@ async def execute_tool_impl(
             )
             result = r or "Done."
         else:
+            ok = False
             result = f"Unknown tool: {name}"
     except Exception as exc:
+        ok = False
         logging.getLogger("main").debug("Tool %s execution failed: %s", name, exc)
         result = f"Tool '{name}' failed: {exc}"
         traceback.print_exc()
@@ -1051,6 +1116,48 @@ async def execute_tool_impl(
             live.ui.write_log(f"ERR: {name} — {str(exc)[:120]}")
         else:
             live.speak_error(name, exc)
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if ok and isinstance(result, str) and (
+        result.startswith(f"Tool '{name}' failed:")
+        or result.startswith(f"Sir, the '{name}' plugin failed:")
+        or result.startswith("Unknown tool:")
+    ):
+        ok = False
+
+    canonical_key = name
+    neural_registry = getattr(live, "_neural_registry", None)
+    if neural_registry is not None and hasattr(neural_registry, "get"):
+        with suppress(Exception):
+            mf = neural_registry.get(name)
+            if mf is not None:
+                canonical_key = mf.tool_key or mf.name
+                prefetched = getattr(neural_registry, "_prefetched_names", None)
+                used_after = getattr(neural_registry, "_used_after_prefetch", None)
+                if (
+                    isinstance(prefetched, set)
+                    and isinstance(used_after, set)
+                    and canonical_key in prefetched
+                ):
+                    used_after.add(canonical_key)
+    with suppress(Exception):
+        from kernel.metrics import get_kernel_metrics
+
+        km = get_kernel_metrics()
+        km.mark_prefetch_used(canonical_key)
+        if canonical_key != name:
+            km.mark_prefetch_used(name)
+
+    neural_router = getattr(live, "_neural_router", None)
+    if neural_router is not None and hasattr(neural_router, "record_outcome"):
+        with suppress(Exception):
+            last_user_text = str(getattr(live, "_last_user_text", "") or "")
+            neural_router.record_outcome(
+                canonical_key,
+                success=ok,
+                query=last_user_text,
+                latency_ms=elapsed_ms,
+            )
 
     _finalize_tool_result(live, name, args, result, local_mode)
     main = _main()

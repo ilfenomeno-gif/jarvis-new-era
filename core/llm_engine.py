@@ -49,7 +49,7 @@ class LLMCapabilityError(LLMError, NotImplementedError):
     error_code = "capability_unavailable"
 
 
-def resolve_vision_model(default: str = "gemini-2.5-flash") -> str:
+def resolve_vision_model(default: str = "gemini-3.5-flash-lite") -> str:
     """Resolve the configured vision model from env or llm_policy.yaml."""
     env_model = os.getenv("JARVIS_VISION_MODEL", "").strip()
     if env_model:

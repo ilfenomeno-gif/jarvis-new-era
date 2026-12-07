@@ -43,3 +43,48 @@ def test_providers_base_reexports_canonical_capability_protocols():
     assert base.Engine is cap.Engine
     assert base.FunctionCall is cap.FunctionCall
     assert base.Msg is cap.Msg
+
+
+def test_no_cross_workspace_python_imports():
+    forbidden = ("jarvis_hud_react", "my_prompt_library", "gods_eye_view_main")
+    prod_dirs = (
+        "actions",
+        "adapters",
+        "agents",
+        "capabilities",
+        "core",
+        "dashboard",
+        "kernel",
+        "memory",
+        "orchestrator",
+        "plugins",
+        "providers",
+        "runtime",
+        "server",
+        "ui_components",
+        "tests",
+    )
+    py_files = [
+        *(ROOT / name for name in ("main.py", "ui.py", "diagnostics.py") if (ROOT / name).is_file()),
+        *(p for folder in prod_dirs if (ROOT / folder).is_dir() for p in sorted((ROOT / folder).rglob("*.py"))),
+    ]
+    for py_file in py_files:
+        for mod in _imported_roots(py_file):
+            root_pkg = mod.split(".", 1)[0]
+            assert root_pkg not in forbidden, (
+                f"{py_file.relative_to(ROOT)} must not import workspace {root_pkg!r}"
+            )
+
+
+def test_headless_hexagonal_layers_never_import_qt_ui_or_main():
+    forbidden_roots = {"PyQt6", "ui", "ui_components", "main"}
+    for layer in ("kernel", "capabilities", "orchestrator", "adapters", "server"):
+        layer_dir = ROOT / layer
+        if not layer_dir.is_dir():
+            continue
+        for py_file in sorted(layer_dir.rglob("*.py")):
+            for mod in _imported_roots(py_file):
+                root_pkg = mod.split(".", 1)[0]
+                assert root_pkg not in forbidden_roots, (
+                    f"{py_file.relative_to(ROOT)} must remain headless (found {mod!r})"
+                )

@@ -49,8 +49,8 @@ agnostic, which matters here: the microphone runs at 16 kHz and playback at
 
 from __future__ import annotations
 
-import time
 import threading
+import time
 from collections import deque
 
 import numpy as np

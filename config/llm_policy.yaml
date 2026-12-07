@@ -2,7 +2,7 @@ version: 1
 providers:
   gemini:
     adapter: core.gemini_adapter:GeminiAdapter
-    default_model: gemini-2.5-flash
+    default_model: gemini-3.5-flash-lite
   ollama:
     adapter: core.ollama_adapter:OllamaAdapter
     base_url_env: JARVIS_OLLAMA_URL
@@ -12,10 +12,10 @@ providers:
     adapter: core.deepseek_adapter:DeepSeekAdapter
     api_key_env: DEEPSEEK_API_KEY
 roles:
-  chat: {provider: gemini, model: gemini-2.5-flash, tier: fast}
-  planner: {provider: gemini, model: gemini-2.5-flash, tier: fast}
-  vision: {provider: gemini, model: gemini-2.5-flash, tier: smart}
-  json: {provider: gemini, model: gemini-2.5-flash, tier: fast}
+  chat: {provider: gemini, model: gemini-3.5-flash-lite, tier: fast}
+  planner: {provider: gemini, model: gemini-3.5-flash-lite, tier: fast}
+  vision: {provider: gemini, model: gemini-3.5-flash-lite, tier: smart}
+  json: {provider: gemini, model: gemini-3.5-flash-lite, tier: fast}
   local: {provider: ollama, model_env: JARVIS_OLLAMA_MODEL}
   embed: {provider: none, model: none}
 defaults:

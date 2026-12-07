@@ -115,3 +115,27 @@ def test_auto_approve_runs_without_hud_except_power_actions(monkeypatch):
     assert "not available" in confirm.request("shutdown", "Shut down", "d", lambda: "ran")
     monkeypatch.setenv("JARVIS_AUTO_APPROVE", "0")
     assert "not available" in confirm.request("x", "t", "d", lambda: "ran")
+
+
+def test_cua_grant_never_uses_wildcard_pid_zero(tmp_path, monkeypatch):
+    from core import agent_os as mod
+    from core.action_loader import _has_app_grant
+
+    k = _kernel(tmp_path)
+    monkeypatch.setattr(mod, "_kernel", k)
+    with cua._STATE_LOCK:
+        cua._ACTIVE.clear()
+
+    cua._grant_launched({"new_windows": [{"pid": 555, "app_name": "notepad.exe"}], "pid": 556})
+    assert k.granted("cua_pid", 555)
+    assert k.granted("cua_pid", 556)
+    assert not k.granted("cua_pid", 0)
+
+    k.grant("cua_pid", 0)
+    assert not _has_app_grant(k, "cua_driver", {"action": "click", "pid": 0})
+    assert _has_app_grant(k, "cua_driver", {"action": "click"})
+
+    with cua._STATE_LOCK:
+        cua._ACTIVE["pid"] = 999
+    assert not _has_app_grant(k, "cua_driver", {"action": "click"})
+

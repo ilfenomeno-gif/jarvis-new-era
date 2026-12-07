@@ -5,7 +5,6 @@ import ast
 import csv
 import html
 import io
-import json
 import os
 import re
 import zipfile
@@ -16,7 +15,6 @@ from typing import Any
 
 from core.computer_use import configure_tesseract
 from core.guardrails import redact_sensitive
-
 
 MAX_FILES = 300
 MAX_FILE_BYTES = 1_000_000
@@ -357,8 +355,8 @@ def _extract(path: Path) -> str:
             workbook.close()
     if extension in {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}:
         try:
-            from PIL import Image
             import pytesseract
+            from PIL import Image
         except ImportError as exc:
             raise RuntimeError("Image OCR requires the installed Pillow and pytesseract packages.") from exc
         configure_tesseract(pytesseract)

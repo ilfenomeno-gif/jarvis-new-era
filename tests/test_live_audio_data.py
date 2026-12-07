@@ -1,19 +1,19 @@
-import logging
 import asyncio
 import inspect
+import logging
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from google.genai import types
 import pytest
-from websockets.exceptions import ConnectionClosedError
-from websockets.protocol import State
+from google.genai import types
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosedError
+from websockets.protocol import State
 
-from core.voice_transport import live_audio_data
 import main
+from core.voice_transport import live_audio_data
 
 
 def test_live_audio_ignores_text_and_thoughts_without_sdk_warning(caplog):

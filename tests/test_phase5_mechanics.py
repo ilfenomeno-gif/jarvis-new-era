@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 import pytest
 
-
 # ---------------------------------------------------------------------------
 # BATCH 1 — Screen reading & Chrome semantic automation
 # ---------------------------------------------------------------------------
@@ -90,6 +89,33 @@ def test_browser_control_url_safety_blocks_dangerous_schemes(monkeypatch):
             browser_control._validate_navigation_url(bad)
         res = browser_control._open_native(bad, None)
         assert res.startswith("Blocked unsafe URL")
+
+
+def test_browser_control_blocks_ssrf_private_and_metadata_targets(monkeypatch):
+    from actions import browser_control
+
+    monkeypatch.delenv("JARVIS_BROWSER_ALLOW_PRIVATE_NETWORK", raising=False)
+    for blocked in (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/",
+        "http://10.0.0.1/",
+        "http://192.168.1.10/",
+        "http://127.0.0.1:8767/",
+        "http://[::1]:8768/",
+        "http://0.0.0.0/",
+        "http://localhost:8767/",
+    ):
+        with pytest.raises(ValueError, match="Blocked unsafe URL"):
+            browser_control._validate_navigation_url(blocked)
+
+    assert browser_control._validate_navigation_url("http://localhost:8000") == "http://localhost:8000"
+    assert browser_control._validate_navigation_url("https://example.com") == "https://example.com"
+
+    monkeypatch.setenv("JARVIS_BROWSER_ALLOW_PRIVATE_NETWORK", "1")
+    assert browser_control._validate_navigation_url("http://192.168.1.10/") == "http://192.168.1.10/"
+    for still_blocked in ("http://169.254.169.254/", "http://metadata.google.internal/"):
+        with pytest.raises(ValueError, match="Blocked unsafe URL"):
+            browser_control._validate_navigation_url(still_blocked)
 
 
 def test_browser_control_structured_click_scroll_fill_and_extract_dom():
@@ -557,6 +583,7 @@ def test_browser_control_screenshot_path_validation_and_subprocess_guards(monkey
     import asyncio
     import subprocess
     from pathlib import Path
+
     from actions import browser_control as bc
     from core import guardrails
 
@@ -718,6 +745,7 @@ def test_screen_processor_atomic_config_and_max_width_validation(monkeypatch, tm
 
 def test_web_search_research_price_and_compare_respect_timeouts(monkeypatch):
     import time as _time
+
     from actions import web_search as ws
 
     def slow_gemini(_q: str) -> str:

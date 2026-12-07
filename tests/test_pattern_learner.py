@@ -2,8 +2,7 @@ import json
 
 import pytest
 
-from core import pattern_learner
-from core import registry_cli
+from core import pattern_learner, registry_cli
 
 
 @pytest.fixture
@@ -67,6 +66,24 @@ def test_model_context_uses_cad_filename_and_none_is_a_valid_previous_style(patt
     assert pattern["context"] == "pc"
     assert pattern["observation"] == "preferred:realistic;previous:none"
     assert pattern["occurrences"] == 1
+
+
+def test_app_launch_learns_active_coding_context(pattern_store):
+    from types import SimpleNamespace
+    from main import JarvisLive
+
+    jarvis = object.__new__(JarvisLive)
+    jarvis._last_user_text = "apri terminale"
+    jarvis._context_engine = SimpleNamespace(
+        get_context=lambda: {"window_category": "editor di codice"}
+    )
+    for _ in range(3):
+        jarvis._observe_pattern_tool_result(
+            "app_launcher", {"name": "terminal"}, "Launch started for terminal."
+        )
+    pattern = pattern_learner.list_patterns()[0]
+    assert pattern["context"] == "coding"
+    assert pattern["occurrences"] == 3
 
 
 def test_live_dispatcher_tracks_loaded_pc_style_observations(pattern_store):

@@ -11,6 +11,7 @@ stdin/stdout, with:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -27,6 +28,7 @@ _READ_CHUNK_BYTES = 8192
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _WORKER = Path(__file__).with_name("_plugin_sandbox_worker.py")
+_log = logging.getLogger(__name__)
 
 _ALLOWED_ENV_KEYS = (
     "PATH",
@@ -125,7 +127,8 @@ def _attach_win32_kill_on_close_job(proc: subprocess.Popen) -> int | None:
             kernel32.CloseHandle(job)
             return None
         return int(job)
-    except Exception:
+    except Exception as exc:
+        _log.warning("Win32 Job Object assignment failed (%s)", type(exc).__name__)
         return None
 
 

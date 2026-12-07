@@ -1,6 +1,5 @@
 """generate_3d_model: Tripo flow with a fake client (no network, no key, no credits)."""
-import io
-import json
+
 import pytest
 
 from actions import generate_3d_model as tool

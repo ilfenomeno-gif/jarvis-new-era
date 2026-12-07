@@ -130,7 +130,11 @@ def _focus_win32_window(hwnd: int) -> None:
 
 
 class Mark58HeaderBar(QWidget):
-    """Top Mark-LVIII header: Starburst ArcLogo + JARVIS // MARK LVIII | [STATE] | Clock & Date."""
+    """Top Mark-LVIII header: Starburst ArcLogo + JARVIS | Unrestricted/STOP | [STATE] | Live/Project | Clock."""
+
+    projectPillClicked = pyqtSignal()
+    unrestrictedToggled = pyqtSignal(bool)
+    emergencyStopClicked = pyqtSignal()
 
     def __init__(self, assistant_name: str = "JARVIS", parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -140,6 +144,13 @@ class Mark58HeaderBar(QWidget):
         self._speaking = False
         self._spin = 0.0
         self._stopped = False
+        self._project_pill_text = "AUTO: NO PROJECT"
+        self._project_pinned = False
+        self._project_pill_rect = QRectF()
+        self._unrestricted_enabled = False
+        self._computer_status_text = ""
+        self._unrestricted_pill_rect = QRectF()
+        self._stop_pill_rect = QRectF()
         self._static_bg: QPixmap | None = None
         self._static_bg_key: tuple[Any, ...] | None = None
         self.setFixedHeight(54)
@@ -174,6 +185,79 @@ class Mark58HeaderBar(QWidget):
         self._static_bg_key = None
         self.update()
 
+    def set_project_context(self, snapshot: dict[str, Any] | None) -> None:
+        """Update the Project Brain status pill without performing I/O on the GUI thread."""
+        if isinstance(snapshot, dict) and snapshot.get("name"):
+            pinned = bool(snapshot.get("pinned"))
+            prefix = "PIN" if pinned else "AUTO"
+            name = str(snapshot.get("name") or "").strip()
+            branch = str(snapshot.get("git_branch") or "").strip()
+            dirty = int(snapshot.get("git_dirty_count") or 0)
+            text = f"{prefix}: {name}"
+            if branch:
+                text += f" @ {branch}"
+            if dirty > 0:
+                text += f" [{dirty}m]"
+            self._project_pinned = pinned
+            self._project_pill_text = text[:36]
+        else:
+            self._project_pinned = False
+            self._project_pill_text = "AUTO: NO PROJECT"
+        self._static_bg_key = None
+        self.update()
+
+    def set_unrestricted_enabled(self, enabled: bool) -> None:
+        """Update Unrestricted toggle state on the header pill."""
+        self._unrestricted_enabled = bool(enabled)
+        self._static_bg_key = None
+        self.update()
+
+    def set_computer_status(self, status: dict[str, Any] | None) -> None:
+        """Update live computer automation badge without doing I/O on the GUI thread."""
+        if isinstance(status, dict):
+            if "enabled" in status:
+                self._unrestricted_enabled = bool(status.get("enabled"))
+            backend = str(status.get("active_backend") or status.get("backend") or "").strip().upper()
+            step = int(status.get("step_count") or status.get("step") or 0)
+            app = str(status.get("active_app") or status.get("app") or "").strip()
+            run_id = status.get("active_run_id") or status.get("run_id")
+            if backend and (run_id or step > 0):
+                short_backend = "CUA" if "CUA" in backend else ("VIS" if "VISION" in backend else backend[:6])
+                label = f"{short_backend} · Step {step}"
+                if app:
+                    label += f" · {app[:14]}"
+                self._computer_status_text = label[:34]
+            else:
+                self._computer_status_text = ""
+        else:
+            self._computer_status_text = ""
+        self._static_bg_key = None
+        self.update()
+
+    def mousePressEvent(self, event) -> None:
+        if event is not None and event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position()
+            if not self._stop_pill_rect.isNull() and self._stop_pill_rect.contains(pos):
+                self._unrestricted_enabled = False
+                self._computer_status_text = ""
+                self._static_bg_key = None
+                self.emergencyStopClicked.emit()
+                self.update()
+                event.accept()
+                return
+            if not self._unrestricted_pill_rect.isNull() and self._unrestricted_pill_rect.contains(pos):
+                self._unrestricted_enabled = not self._unrestricted_enabled
+                self._static_bg_key = None
+                self.unrestrictedToggled.emit(self._unrestricted_enabled)
+                self.update()
+                event.accept()
+                return
+            if not self._project_pill_rect.isNull() and self._project_pill_rect.contains(pos):
+                self.projectPillClicked.emit()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
     def stop_timers(self) -> None:
         self._stopped = True
         self._clock_timer.stop()
@@ -193,7 +277,18 @@ class Mark58HeaderBar(QWidget):
                 self._anim_timer.start()
 
     def _ensure_static_bg(self, iw: int, ih: int) -> QPixmap:
-        key = (iw, ih, self._state, self._muted, self._speaking, self._name)
+        key = (
+            iw,
+            ih,
+            self._state,
+            self._muted,
+            self._speaking,
+            self._name,
+            self._project_pill_text,
+            self._project_pinned,
+            self._unrestricted_enabled,
+            self._computer_status_text,
+        )
         if self._static_bg is not None and self._static_bg_key == key:
             return self._static_bg
         pm = QPixmap(iw, ih)
@@ -261,6 +356,75 @@ class Mark58HeaderBar(QWidget):
                 p.setPen(st_col)
                 p.setFont(QFont("Consolas", 10, QFont.Weight.Bold))
                 p.drawText(QRectF(bx0 + 26.0, by0, bw - 32.0, by1 - by0), Qt.AlignmentFlag.AlignCenter, lbl)
+
+                # Unrestricted toggle + STOP button in left-center gap (x=296..bx0-14)
+                left_gap_x0 = 296.0
+                left_gap_x1 = bx0 - 14.0
+                show_stop = self._unrestricted_enabled or bool(self._computer_status_text)
+                if left_gap_x1 - left_gap_x0 >= 98.0:
+                    unrestr_w = min(114.0, left_gap_x1 - left_gap_x0 - (54.0 if show_stop and left_gap_x1 - left_gap_x0 >= 154.0 else 0.0))
+                    unrestr_rect = QRectF(left_gap_x0, by0, unrestr_w, by1 - by0)
+                    self._unrestricted_pill_rect = unrestr_rect
+                    u_col = QColor(M58.AMB if self._unrestricted_enabled else M58.PRI)
+                    p.fillRect(unrestr_rect, _alpha(u_col.name(), 0.14 if self._unrestricted_enabled else 0.04))
+                    p.setPen(QPen(_alpha(u_col.name(), 0.85 if self._unrestricted_enabled else 0.38), 1.1))
+                    p.drawRect(unrestr_rect)
+                    p.setPen(u_col if self._unrestricted_enabled else QColor(M58.TEXT_DIM))
+                    p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+                    p.drawText(
+                        unrestr_rect.adjusted(4.0, 0.0, -4.0, 0.0),
+                        Qt.AlignmentFlag.AlignCenter,
+                        "UNRESTR: ON" if self._unrestricted_enabled else "UNRESTRICTED",
+                    )
+                    if show_stop and left_gap_x1 - (unrestr_rect.right() + 6.0) >= 48.0:
+                        stop_rect = QRectF(unrestr_rect.right() + 6.0, by0, 48.0, by1 - by0)
+                        self._stop_pill_rect = stop_rect
+                        s_col = QColor(M58.MUTED)
+                        p.fillRect(stop_rect, _alpha(s_col.name(), 0.22))
+                        p.setPen(QPen(s_col, 1.3))
+                        p.drawRect(stop_rect)
+                        p.setPen(s_col)
+                        p.drawText(stop_rect, Qt.AlignmentFlag.AlignCenter, "STOP")
+                    else:
+                        self._stop_pill_rect = QRectF()
+                else:
+                    self._unrestricted_pill_rect = QRectF()
+                    self._stop_pill_rect = QRectF()
+
+                # Project Brain pill (+ optional live computer status badge) in right-center gap before clock
+                gap_left = bx1 + 14.0
+                gap_right = w - 226.0
+                if gap_right - gap_left >= 120.0:
+                    pill_w = min(210.0 if self._computer_status_text else 230.0, gap_right - gap_left)
+                    pill_x = gap_right - pill_w
+                    pill_rect = QRectF(pill_x, by0, pill_w, by1 - by0)
+                    self._project_pill_rect = pill_rect
+                    pill_col = QColor(M58.GREEN if self._project_pinned else M58.PRI)
+                    p.fillRect(pill_rect, _alpha(pill_col.name(), 0.08 if self._project_pinned else 0.04))
+                    p.setPen(QPen(_alpha(pill_col.name(), 0.7 if self._project_pinned else 0.35), 1.0))
+                    p.drawRect(pill_rect)
+                    p.setPen(pill_col if self._project_pinned else QColor(M58.TEXT_DIM))
+                    p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+                    p.drawText(
+                        pill_rect.adjusted(6.0, 0.0, -6.0, 0.0),
+                        Qt.AlignmentFlag.AlignCenter,
+                        self._project_pill_text,
+                    )
+                    if self._computer_status_text and (pill_x - 8.0) - gap_left >= 110.0:
+                        live_w = min(200.0, (pill_x - 8.0) - gap_left)
+                        live_rect = QRectF(pill_x - 8.0 - live_w, by0, live_w, by1 - by0)
+                        l_col = QColor(M58.AMB)
+                        p.fillRect(live_rect, _alpha(l_col.name(), 0.12))
+                        p.setPen(QPen(_alpha(l_col.name(), 0.75), 1.0))
+                        p.drawRect(live_rect)
+                        p.setPen(l_col)
+                        p.drawText(
+                            live_rect.adjusted(6.0, 0.0, -6.0, 0.0),
+                            Qt.AlignmentFlag.AlignCenter,
+                            self._computer_status_text,
+                        )
+                else:
+                    self._project_pill_rect = QRectF()
             finally:
                 p.end()
         self._static_bg = pm

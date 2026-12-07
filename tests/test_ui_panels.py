@@ -118,6 +118,7 @@ def real_ui(tmp_path, monkeypatch):
         )
     monkeypatch.setenv("JARVIS_UI_LAYOUT", str(tmp_path / "ui_layout.json"))
     from PyQt6.QtWidgets import QApplication
+
     import ui as ui_module
 
     app = QApplication.instance() or QApplication(sys.argv)
@@ -209,8 +210,9 @@ def test_new_hud_is_shown_during_startup_without_legacy_credit(real_ui):
 
 
 def test_quantum_hud_draws_blueprint_and_uses_runtime_telemetry():
-    from PyQt6.QtWidgets import QApplication
     from PyQt6.QtGui import QPixmap
+    from PyQt6.QtWidgets import QApplication
+
     import ui as ui_module
 
     app = QApplication.instance() or QApplication(sys.argv)
@@ -233,8 +235,8 @@ def test_quantum_hud_draws_blueprint_and_uses_runtime_telemetry():
 def test_quantum_hud_applies_data_driven_visual_states():
     from types import SimpleNamespace
 
-    from core.hud_animator import HudAnimator
     import ui as ui_module
+    from core.hud_animator import HudAnimator
 
     class Signal:
         def __init__(self):

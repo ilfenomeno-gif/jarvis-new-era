@@ -13,6 +13,7 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import logging
 import os
 import re
 import secrets
@@ -39,11 +40,12 @@ try:
     from fastapi import File as FastAPIFile
     from fastapi import UploadFile
     _UPLOAD_OK = True
-except Exception:
-    pass
+except Exception as exc:
+    logging.getLogger(__name__).debug("python-multipart unavailable: %s", type(exc).__name__)
 
 BASE_DIR    = Path(__file__).resolve().parent.parent
 STATIC_DIR  = Path(__file__).parent / "static"
+_log        = logging.getLogger(__name__)
 # The port people TYPE, and the port the app actually runs on.
 #
 # They are not the same, and that is the fix for the most confusing failure
@@ -70,8 +72,8 @@ def _make_uploads_dir() -> Path:
         try:
             candidate.mkdir(parents=True, exist_ok=True)
             return candidate
-        except Exception:
-            pass
+        except Exception as exc:
+            _log.debug("Upload candidate %s unusable: %s", candidate, type(exc).__name__)
     return BASE_DIR / "uploads"
 
 
@@ -220,16 +222,16 @@ def _local_ip() -> str:
             s.close()
             if not ip.startswith("127."):
                 return ip
-        except Exception:
-            pass
+        except Exception as exc:
+            _log.debug("LAN probe %s failed: %s", probe, type(exc).__name__)
 
     # Method 2: hostname resolution (works offline on most systems)
     try:
         ip = socket.gethostbyname(socket.gethostname())
         if not ip.startswith("127."):
             return ip
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.debug("Hostname LAN resolution failed: %s", type(exc).__name__)
 
     # Method 3: enumerate all interfaces (fully offline, no external deps)
     try:
@@ -237,8 +239,8 @@ def _local_ip() -> str:
             ip = info[4][0]
             if not ip.startswith("127.") and not ip.startswith("169.254."):
                 return ip
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.debug("Interface enumeration failed: %s", type(exc).__name__)
 
     return "127.0.0.1"
 
@@ -292,8 +294,8 @@ def _ensure_certs() -> bool:
             lan = _local_ip()
             if not lan.startswith("127."):
                 alt.append(x509.IPAddress(ipaddress.IPv4Address(lan)))
-        except Exception:
-            pass          # no LAN address resolvable — localhost entries still work
+        except Exception as exc:
+            _log.debug("Skipping LAN SAN for TLS cert: %s", type(exc).__name__)          # no LAN address resolvable — localhost entries still work
 
         # Timezone-aware UTC: datetime.utcnow() is deprecated from Python 3.12 on,
         # and the builder normalises aware values to UTC itself.
@@ -321,8 +323,8 @@ def _ensure_certs() -> bool:
         try:
             import os as _os
             _os.chmod(key_p, 0o600)   # best effort — largely a no-op on Windows
-        except Exception:
-            pass
+        except Exception as exc:
+            _log.debug("Could not chmod dashboard TLS key %s: %s", key_p, type(exc).__name__)
 
         print(f"[Dashboard] Generated a self-signed certificate for this machine: {certs}")
         return True
@@ -488,7 +490,8 @@ class DashboardServer:
                       encoding="utf-8") as f:
                 if not _json.load(f).get("dashboard_https"):
                     return False
-        except Exception:
+        except Exception as exc:
+            _log.debug("Dashboard HTTPS config check skipped: %s", type(exc).__name__)
             return False
         certs = BASE_DIR / "config" / "certs"
         return (certs / "jarvis.key").exists() and (certs / "jarvis.crt").exists()
@@ -617,6 +620,22 @@ class DashboardServer:
     def _build_app(self) -> "FastAPI":
         app = FastAPI(docs_url=None, redoc_url=None)
 
+        def _html_with_nonce(
+            html: str, status_code: int = 200, *, no_store: bool = False
+        ) -> HTMLResponse:
+            nonce = secrets.token_urlsafe(16)
+            patched = html.replace("<script>", f'<script nonce="{nonce}">', 1)
+            headers = {
+                "Content-Security-Policy": (
+                    f"default-src 'self'; script-src 'self' 'nonce-{nonce}'; "
+                    "style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; "
+                    "img-src 'self' data: blob:; base-uri 'none'; frame-ancestors 'none'"
+                ),
+            }
+            if no_store:
+                headers["Cache-Control"] = "no-store"
+            return HTMLResponse(patched, status_code=status_code, headers=headers)
+
         @app.middleware("http")
         async def _security_headers(request: Request, call_next):
             response = await call_next(request)
@@ -625,9 +644,9 @@ class DashboardServer:
             response.headers.setdefault("Referrer-Policy", "no-referrer")
             response.headers.setdefault(
                 "Content-Security-Policy",
-                "default-src 'self'; script-src 'self' 'unsafe-inline'; "
-                "style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; "
-                "img-src 'self' data: blob:",
+                "default-src 'self'; script-src 'self'; "
+                "style-src 'self'; connect-src 'self' ws: wss:; "
+                "img-src 'self' data: blob:; base-uri 'none'; frame-ancestors 'none'",
             )
             return response
 
@@ -678,7 +697,7 @@ class DashboardServer:
 
         @app.get("/login", response_class=HTMLResponse)
         async def login_page():
-            return HTMLResponse(self._login_html)
+            return _html_with_nonce(self._login_html)
 
         @app.get("/", response_class=HTMLResponse)
         async def index():
@@ -689,7 +708,7 @@ class DashboardServer:
             html = (self._app_html
                     .replace("__IP__", self._ip)
                     .replace("__PORT__", str(active_port)))
-            return HTMLResponse(html)
+            return _html_with_nonce(html)
 
         @app.post("/login")
         async def login(req: Request):
@@ -722,7 +741,10 @@ class DashboardServer:
                     {"type": "sys", "text": "Remote connection established."}
                 ))
                 # Bearer token in response body — no cookies needed (works on any browser/HTTP)
-                return JSONResponse({"ok": True, "token": tok})
+                return JSONResponse(
+                    {"ok": True, "token": tok},
+                    headers={"Cache-Control": "no-store"},
+                )
             self._throttle.record_failure(who)
             return JSONResponse({"ok": False, "error": "Invalid or expired key"},
                                 status_code=401)
@@ -759,7 +781,11 @@ class DashboardServer:
             self._tokens[tok] = time.time()
             self._token_keys[tok] = key
             await self._aes_key_async(key)
-            self._device_sessions[dev_tok] = {"session_key": key, "issued_at": now}
+            dev_secret = secrets.token_urlsafe(24)
+            self._device_sessions[dev_tok] = {
+                "issued_at": now,
+                "device_secret": dev_secret,
+            }
 
             if self._connect_callback:
                 self._connect_callback()
@@ -767,7 +793,8 @@ class DashboardServer:
                 {"type": "sys", "text": "Remote connection established via QR code."}
             ))
 
-            return HTMLResponse(f"""<!DOCTYPE html>
+            return _html_with_nonce(
+                f"""<!DOCTYPE html>
 <html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width">
 <style>
   body{{background:#07090f;color:#dde3ed;font-family:sans-serif;
@@ -783,7 +810,9 @@ class DashboardServer:
 </script>
 <div><p>Connecting to JARVIS…</p>
 <p>If this page stays here, <a href="/">open the dashboard manually</a>.</p></div>
-</body></html>""")
+</body></html>""",
+                no_store=True,
+            )
 
         @app.post("/api/device-login")
         async def device_login_ep(req: Request):
@@ -809,7 +838,7 @@ class DashboardServer:
                 return JSONResponse({"ok": False}, status_code=401)
             self._throttle.clear(who)
             self._sweep_expired(now)
-            session_key = sess["session_key"]
+            session_key = secrets.token_urlsafe(24)
             tok = secrets.token_urlsafe(32)
             self._tokens[tok] = now
             self._token_keys[tok] = session_key
@@ -819,7 +848,10 @@ class DashboardServer:
             self._spawn_task(self.broadcast(
                 {"type": "sys", "text": "Known device reconnected automatically."}
             ))
-            return JSONResponse({"ok": True, "token": tok, "key": session_key})
+            return JSONResponse(
+                {"ok": True, "token": tok, "key": session_key},
+                headers={"Cache-Control": "no-store"},
+            )
 
         @app.post("/api/revoke-devices")
         async def revoke_devices(req: Request):
@@ -890,14 +922,12 @@ class DashboardServer:
             try:
                 while True:
                     data = await websocket.receive_bytes()
-                    try:
+                    with contextlib.suppress(asyncio.QueueFull):  # drop frame rather than block
                         self._phone_audio_queue.put_nowait(
                             {"data": data, "mime_type": "audio/pcm"}
                         )
-                    except asyncio.QueueFull:
-                        pass  # drop frame rather than block
             except WebSocketDisconnect:
-                pass
+                _log.debug("Phone audio websocket disconnected")
             finally:
                 if hasattr(self, "_phone_audio_clients"):
                     self._phone_audio_clients.pop(websocket, None)
@@ -999,8 +1029,8 @@ class DashboardServer:
             files = []
             try:
                 files = await asyncio.to_thread(_scan_uploads)
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.debug("Failed to list dashboard uploads: %s", type(exc).__name__)
             return JSONResponse({"files": files})
 
         @app.get("/uploads/{filename}")
@@ -1055,7 +1085,7 @@ class DashboardServer:
                             if self._wake_callback:
                                 self._wake_callback()
             except WebSocketDisconnect:
-                pass
+                _log.debug("Dashboard websocket disconnected")
             finally:
                 self._clients.discard(websocket)
                 if hasattr(self, "_client_tokens"):
@@ -1116,8 +1146,8 @@ class DashboardServer:
                           encoding="utf-8") as f:
                     if _json.load(f).get("dashboard_https"):
                         _ensure_certs()
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.debug("Optional dashboard cert generation skipped: %s", type(exc).__name__)
 
         await asyncio.to_thread(_maybe_ensure_certs)
 

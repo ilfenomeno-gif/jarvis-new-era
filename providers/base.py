@@ -49,21 +49,37 @@ WHAT main.py ACTUALLY TOUCHES
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any
 
 from capabilities.providers import (
-    Engine,
-    FunctionCall,
-    LLM,
-    Msg,
-    ServerContent,
-    STT,
-    TTS,
-    ToolCall,
-    Transcription,
+    LLM as LLM,
 )
-
+from capabilities.providers import (
+    STT as STT,
+)
+from capabilities.providers import (
+    TTS as TTS,
+)
+from capabilities.providers import (
+    Engine as Engine,
+)
+from capabilities.providers import (
+    FunctionCall as FunctionCall,
+)
+from capabilities.providers import (
+    Msg as Msg,
+)
+from capabilities.providers import (
+    ServerContent as ServerContent,
+)
+from capabilities.providers import (
+    ToolCall as ToolCall,
+)
+from capabilities.providers import (
+    Transcription as Transcription,
+)
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Capabilities

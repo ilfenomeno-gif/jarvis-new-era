@@ -3,8 +3,8 @@ import json
 import pytest
 
 from core.brain_router import (
-    BrainRouter,
     DEFAULT_OLLAMA_MODEL,
+    BrainRouter,
     ollama_tool_declarations,
     resolve_ollama_model,
 )

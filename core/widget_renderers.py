@@ -10,16 +10,19 @@ This module also registers renderers into the WidgetRegistry on import.
 """
 from __future__ import annotations
 
-import time
-from pathlib import Path
-from typing import Optional
-
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QColor, QFont, QPixmap
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QFont, QPixmap
 from PyQt6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QProgressBar,
-    QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem,
-    QVBoxLayout, QWidget, QListWidget, QListWidgetItem,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QProgressBar,
+    QSizePolicy,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
 )
 
 # ── JARVIS colour constants (mirror of ui.py's C class) ──────────────────────

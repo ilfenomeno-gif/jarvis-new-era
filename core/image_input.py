@@ -77,8 +77,9 @@ def download_image(url, timeout: float = 20.0, opener=None, resolver=_check_publ
 
 def sanitise_image(data: bytes, dest_dir: Path) -> Path:
     """Decode with Pillow (rejects non-images), shrink and re-encode as PNG in dest_dir."""
-    from PIL import Image
     import io
+
+    from PIL import Image
     Image.MAX_IMAGE_PIXELS = MAX_PIXELS
     try:
         image = Image.open(io.BytesIO(data))
@@ -138,6 +139,7 @@ _MAX_GRADIENT = 0.08         # photographs and shaded renders exceed this share 
 def image_2d_stats(path) -> dict:
     """Numbers behind is_2d_image: colour concentration, flat areas and transparency."""
     from collections import Counter
+
     from PIL import Image
     with Image.open(path) as source:
         image = source.convert("RGBA")

@@ -30,8 +30,9 @@ WHAT IS DELIBERATELY NOT HERE
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
 from importlib.util import find_spec
-from typing import Any, AsyncIterator, Optional
+from typing import Any
 
 from .base import DEFAULT_CAPS, Field, FunctionCall
 

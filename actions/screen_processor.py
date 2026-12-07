@@ -2,19 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from dataclasses import dataclass
-from datetime import UTC, datetime
 import hashlib
 import io
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import sys
 import threading
 import time
-from typing import Optional
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 
 import numpy as np
 import sounddevice as sd
@@ -68,6 +67,7 @@ if _TESSERACT:
 
 from google import genai
 from google.genai import types as gtypes
+
 
 def _base_dir() -> Path:
     if getattr(sys, "frozen", False):
@@ -555,11 +555,11 @@ def _capture_camera() -> tuple[bytes, str]:
 
 class _VisionSession:
     def __init__(self):
-        self._loop:       Optional[asyncio.AbstractEventLoop] = None
-        self._thread:     Optional[threading.Thread]          = None
+        self._loop:       asyncio.AbstractEventLoop | None = None
+        self._thread:     threading.Thread | None          = None
         self._session                                          = None
-        self._out_queue:  Optional[asyncio.Queue]             = None
-        self._audio_in:   Optional[asyncio.Queue]             = None
+        self._out_queue:  asyncio.Queue | None             = None
+        self._audio_in:   asyncio.Queue | None             = None
         self._ready_evt:  threading.Event                     = threading.Event()
         self._player                                           = None
         self._lock:       threading.Lock                       = threading.Lock()
@@ -829,11 +829,12 @@ def get_element_coordinates(element_name: str) -> tuple[int, int] | None:
         print(f"[Vision] Local OCR unavailable: {exc}")
 
     try:
-        from google import genai
-        from google.genai import types
-        import pyautogui
         import io
         import re
+
+        import pyautogui
+        from google import genai
+        from google.genai import types
 
         client = genai.Client(api_key=_get_api_key())
         image_bytes, _ = _capture_screen()

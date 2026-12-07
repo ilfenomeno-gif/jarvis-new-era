@@ -125,12 +125,12 @@ class _ExternalOnlyFilter(logging.Filter):
 
 
 def setup_diagnostic_logging(verbose: bool = False, *, level: int = logging.INFO) -> None:
+    import sys
     from logging.handlers import RotatingFileHandler
     from pathlib import Path
-    import sys
 
     from core.log_filters import ExternalNoiseFilter, SensitiveDataFilter
-    from core.log_formatter import DiagnosticFormatter, JSONFormatter, NOTICE
+    from core.log_formatter import NOTICE, DiagnosticFormatter, JSONFormatter
 
     verbose = verbose or os.environ.get("JARVIS_LOG_VERBOSE") == "1"
     logs = Path(__file__).resolve().parent.parent / "logs"

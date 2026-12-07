@@ -261,8 +261,8 @@ def test_stale_affirmative_cannot_confirm_new_issue(monkeypatch):
 
 
 def test_cloud_voice_confirmation_is_bound_to_a_later_transcript(monkeypatch):
-    import main
     import core.voice_transport
+    import main
 
     calls = []
     args = {"repo_name": "acme/demo", "issue_number": 1, "confirmed": True}

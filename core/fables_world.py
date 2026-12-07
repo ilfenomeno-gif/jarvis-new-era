@@ -8,7 +8,6 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-
 WORLD_CATEGORIES = (
     "cosmology",
     "geography",

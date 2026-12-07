@@ -477,8 +477,8 @@ def test_no_visible_txt_files_are_created_for_handoff(tmp_path):
 def test_main_cli_routes_copilot_handoff_before_starting_ui(monkeypatch):
     import sys
 
-    import main as jarvis_main
     import core.copilot_bridge as copilot_bridge
+    import main as jarvis_main
 
     calls = []
     monkeypatch.setattr(

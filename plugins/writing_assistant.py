@@ -4,15 +4,15 @@ Supporta file .md, .txt, .docx, e .pdf.
 Preserva nativamente e in-place la formattazione avanzata dei file .docx (stili, run, tabelle, header/footer).
 """
 
+import difflib
 import os
+import random
+import re
 import shutil
 import textwrap
-import re
 import time
-import difflib
-import random
 from datetime import datetime
-from typing import Optional, Any
+from typing import Any
 
 # Dipendenze opzionali gestite a runtime
 try:
@@ -143,7 +143,7 @@ def _read_file(file_path: str) -> tuple[Any, str]:
     ext = os.path.splitext(file_path)[1].lower()
 
     if ext in ['.txt', '.md']:
-        with open(file_path, 'r', encoding='utf-8') as f:
+        with open(file_path, encoding='utf-8') as f:
             return f.read(), ext
     elif ext == '.docx':
         if docx is None:
@@ -188,7 +188,7 @@ def _generate_diff_log(original: str, improved: str, file_path: str, player) -> 
     _log(player, f"JARVIS: Analisi differenze per {os.path.basename(file_path)}:")
     _log(player, f"JARVIS: {additions} linee aggiunte/modificate, {deletions} linee rimosse.")
     if len(diff) > 0 and len(diff) < 20:
-        _log(player, f"JARVIS: Dettaglio diff:\n" + "\n".join(diff))
+        _log(player, "JARVIS: Dettaglio diff:\n" + "\n".join(diff))
 
 
 def _call_deepseek_with_retry(client, messages, max_retries=3):

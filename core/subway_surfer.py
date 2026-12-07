@@ -5,10 +5,10 @@ import io
 import json
 import re
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from core.game_agent_memory import GameAgentMemory
-
 
 DEFAULT_MAX_ACTIONS = 20
 MAX_ACTIONS = 60
@@ -471,6 +471,7 @@ def _gemini_game_plan(
 ) -> dict[str, Any]:
     from google.genai import types
     from PIL import Image
+
     from core import gemini
 
     image_bytes = state.get("image_png")

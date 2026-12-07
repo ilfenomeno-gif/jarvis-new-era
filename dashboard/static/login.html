@@ -144,7 +144,7 @@
              placeholder="· · · · · ·">
     </div>
     <div class="err" id="err"></div>
-    <button class="btn" onclick="doLogin()">CONNECT</button>
+    <button class="btn" id="login-btn">CONNECT</button>
     <p class="voice-note">
       🎤 <strong style="color:var(--text)">Voice commands:</strong> open
       <code>chrome://flags</code> on your phone, search
@@ -219,6 +219,8 @@
       void c.offsetWidth;
       c.classList.add('shake');
     }
+
+    document.getElementById('login-btn')?.addEventListener('click', doLogin);
   </script>
 </body>
 </html>

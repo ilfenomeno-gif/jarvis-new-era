@@ -2,7 +2,6 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 
 

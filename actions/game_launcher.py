@@ -179,7 +179,34 @@ def game_launcher(parameters: dict | None = None, **_context: Any) -> str:
         # the exact exe the user named is honoured even when Steam knows the game
         result = _start(None, exe) if not game or p.get("direct") else _start(game, exe)
     else:
-        game = _find(str(p.get("name") or ""))
+        name = str(p.get("name") or "")
+        from core.target_aliases import lookup_alias
+
+        alias = lookup_alias(name, "game")
+        if alias:
+            candidates = [
+                game for game in list_games()
+                if game["name"].casefold() == alias["target"].casefold()
+                and game["store"] == alias.get("store")
+                and str(game["root"].resolve()) == alias.get("root")
+                and (
+                    (game["store"] == "steam" and str(game.get("appid")) == alias.get("appid"))
+                    or (
+                        game["store"] == "epic"
+                        and game.get("exe") is not None
+                        and str(game["exe"].resolve()) == alias.get("exe")
+                        and game["exe"].is_file()
+                        and game["exe"].resolve().is_relative_to(game["root"].resolve())
+                        and not _BLOCKED_EXE.search(game["exe"].name)
+                    )
+                )
+                and game["root"].is_dir()
+            ]
+            if len(candidates) != 1:
+                return f"Saved game alias '{name}' no longer resolves to its verified installation."
+            game = candidates[0]
+        else:
+            game = _find(name)
         if game is None:
             return f"Game '{p.get('name')}' not found. Use action=list to see installed games."
         exe = game["exe"] or _pick_exe_deep(game["root"], game["name"])

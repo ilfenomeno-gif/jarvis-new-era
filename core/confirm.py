@@ -35,17 +35,16 @@ WHAT BELONGS HERE AND WHAT DOES NOT
 
 from __future__ import annotations
 
-import threading
-import os
-import time
-import uuid
 import hashlib
 import json
 import logging
+import os
 import secrets
+import threading
+import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Optional
 
 # A pending confirmation is abandoned after this long. Chosen to outlast a
 # normal "hang on, let me look at the screen" pause without leaving a live
@@ -74,15 +73,15 @@ class _Pending:
     expired: bool = False
 
 
-_pending: Optional[_Pending] = None
+_pending: _Pending | None = None
 _lock = threading.Lock()
 
 # Legacy callbacks accept (title, detail) and (); keyed callbacks receive the
 # confirmation token first. The UI marshals both onto the Qt thread.
-_show_cb: Optional[Callable[..., None]] = None
-_hide_cb: Optional[Callable[..., None]] = None
-_log_cb:  Optional[Callable[[str], None]] = None
-_result_cb: Optional[Callable[..., None]] = None
+_show_cb: Callable[..., None] | None = None
+_hide_cb: Callable[..., None] | None = None
+_log_cb:  Callable[[str], None] | None = None
+_result_cb: Callable[..., None] | None = None
 _keyed_bind = False
 
 
@@ -181,7 +180,7 @@ def request(
     rather than reading an English string verbatim."""
     global _pending
 
-    if auto_approve_enabled() and key not in _NEVER_AUTO_KEYS:
+    if not require_keyed and auto_approve_enabled() and key not in _NEVER_AUTO_KEYS:
         return _auto_approved(key, title, run, on_decision)
 
     with _lock:
@@ -418,7 +417,7 @@ def _notify_result(title: str, message: str, ok: bool) -> None:
             pass
 
 
-def _finish_resolution(p: Optional[_Pending], accepted: bool) -> None:
+def _finish_resolution(p: _Pending | None, accepted: bool) -> None:
     if p is None:
         return
 

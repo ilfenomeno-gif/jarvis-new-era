@@ -4,10 +4,12 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import ipaddress
 import json
 import os
 import platform
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -15,16 +17,19 @@ import weakref
 import webbrowser
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Optional
-from urllib.parse import urlsplit
+from typing import Any
+from urllib.parse import quote_plus, urlsplit
 
 from playwright.async_api import (
-    async_playwright,
     BrowserContext,
     Page,
     Playwright,
+    async_playwright,
+)
+from playwright.async_api import (
     TimeoutError as PlaywrightTimeout,
 )
+
 _OS = platform.system()   # "Windows" | "Darwin" | "Linux"
 
 def _normalize_url(url: str) -> str:
@@ -48,6 +53,27 @@ def _normalize_url(url: str) -> str:
     return "https://" + url
 
 
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {"metadata.google.internal", "metadata.goog", "169.254.169.254", "fd00:ec2::254"}
+)
+_ALLOWED_LOCALHOST_PORTS = frozenset({8000, 8001, 4173, 3000, 5173, 8080})
+
+
+def _is_forbidden_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_private: bool
+) -> bool:
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if mapped is not None:
+        return _is_forbidden_ip(mapped, allow_private=allow_private)
+    if ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast or ip_obj.is_reserved:
+        return True
+    if ip_obj.is_loopback and not allow_private:
+        return True
+    if ip_obj.is_private and not allow_private:
+        return True
+    return False
+
+
 def _validate_navigation_url(url: str) -> str:
     """Normalize and enforce http:// or https:// navigation URLs only."""
     normalized = _normalize_url(url)
@@ -57,6 +83,48 @@ def _validate_navigation_url(url: str) -> str:
         raise ValueError(
             f"Blocked unsafe URL scheme ({scheme or 'missing'}): only http/https are allowed."
         )
+    host = parsed.hostname.rstrip(".").lower()
+    allow_private = os.environ.get("JARVIS_BROWSER_ALLOW_PRIVATE_NETWORK", "0") == "1"
+    if host in _BLOCKED_METADATA_HOSTS:
+        raise ValueError(
+            f"Blocked unsafe URL host ({host}): cloud metadata endpoint is not allowed."
+        )
+    if host == "localhost":
+        if not allow_private and parsed.port not in _ALLOWED_LOCALHOST_PORTS:
+            raise ValueError(
+                f"Blocked unsafe URL target ({host}:{parsed.port}): loopback port is not allowed."
+            )
+        return normalized
+
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None:
+        if _is_forbidden_ip(ip_obj, allow_private=allow_private):
+            raise ValueError(
+                f"Blocked unsafe URL IP ({host}): private or loopback network targets are not allowed."
+            )
+        return normalized
+
+    try:
+        addr_infos = socket.getaddrinfo(host, None)
+    except OSError:
+        addr_infos = []
+    for info in addr_infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        if _is_forbidden_ip(resolved_ip, allow_private=allow_private):
+            raise ValueError(
+                f"Blocked unsafe URL host ({host}): resolves to private or loopback address."
+            )
     return normalized
 
 
@@ -134,7 +202,7 @@ def _real_profile_dir(browser: str) -> str:
     print(f"[Browser] ⚠️  Real profile not found for {browser}, using: {fallback}")
     return str(fallback)
 
-def _firefox_profile_dir() -> Optional[str]:
+def _firefox_profile_dir() -> str | None:
     home = Path.home()
 
     if _OS == "Windows":
@@ -149,7 +217,7 @@ def _firefox_profile_dir() -> Optional[str]:
         return None
 
     current: dict[str, str] = {}
-    default_path: Optional[str] = None
+    default_path: str | None = None
 
     for line in ini.read_text(encoding="utf-8", errors="ignore").splitlines():
         line = line.strip()
@@ -173,7 +241,7 @@ def _firefox_profile_dir() -> Optional[str]:
         return default_path
     return None
 
-def _find_opera_windows() -> Optional[str]:
+def _find_opera_windows() -> str | None:
     local  = os.environ.get("LOCALAPPDATA", "")
     prog   = os.environ.get("PROGRAMFILES", "")
     prog86 = os.environ.get("PROGRAMFILES(X86)", "")
@@ -214,7 +282,7 @@ def _find_opera_windows() -> Optional[str]:
 
     return shutil.which("opera") or None
 
-def _find_exe_windows(prog_name: str) -> Optional[str]:
+def _find_exe_windows(prog_name: str) -> str | None:
     try:
         import winreg
         paths_to_try = [
@@ -298,7 +366,7 @@ def _resolve_browser(name: str) -> dict | None:
     if spec.get("special") == "opera_windows":
         exe = _find_opera_windows()
         if not exe:
-            print(f"[Browser] ⚠️  Opera executable not found on Windows.")
+            print("[Browser] ⚠️  Opera executable not found on Windows.")
         return {"engine": engine, "exe": exe, "channel": channel}
 
     for b in bins:
@@ -389,7 +457,7 @@ _MAC_APP_NAMES: dict[str, str] = {
 _WIN_EXE_HINTS: dict[str, str] = {"chrome": "chrome", "edge": "msedge"}
 
 
-def _open_native(url: str, browser_name: Optional[str]) -> str:
+def _open_native(url: str, browser_name: str | None) -> str:
     if url and url.strip():
         try:
             url = _validate_navigation_url(url)
@@ -662,7 +730,7 @@ class _BrowserSession:
                 self._context = await engine_obj.launch_persistent_context(jarvis, **kwargs)
 
             self._page = await self._adopt_page()
-            print(f"[Browser] ✅ Firefox launched")
+            print("[Browser] ✅ Firefox launched")
             return
 
         if engine_name == "webkit":
@@ -677,7 +745,7 @@ class _BrowserSession:
             }
             self._context = await engine_obj.launch_persistent_context(safari_profile, **kwargs)
             self._page = await self._adopt_page()
-            print(f"[Browser] ✅ Safari launched")
+            print("[Browser] ✅ Safari launched")
             return
 
         profile = _real_profile_dir(self.browser_name)
@@ -778,7 +846,7 @@ class _BrowserSession:
 
     async def search(self, query: str, engine: str = "google") -> str:
         base = _SEARCH_ENGINES.get(engine.lower(), _SEARCH_ENGINES["google"])
-        return await self.go_to(base + query.replace(" ", "+"))
+        return await self.go_to(base + quote_plus(query))
 
     async def click(self, selector: str = None, text: str = None) -> str:
         page = await self._get_page()
@@ -806,9 +874,10 @@ class _BrowserSession:
             return "Text typed."
         except Exception as e:
             try:
+                import asyncio
+
                 import pyautogui
                 import pyperclip
-                import asyncio
                 pyperclip.copy(text)
                 await asyncio.sleep(0.5)
                 pyautogui.hotkey('ctrl', 'v') if _OS == "Windows" or _OS == "Linux" else pyautogui.hotkey('command', 'v')
@@ -1452,7 +1521,7 @@ def browser_control(
         if action == "search":
             base    = _SEARCH_ENGINES.get(params.get("engine", "google").lower(),
                                           _SEARCH_ENGINES["google"])
-            nav_url = base + params.get("query", "").replace(" ", "+")
+            nav_url = base + quote_plus(params.get("query", ""))
         else:
             nav_url = params.get("url", "").strip()
 
@@ -1601,15 +1670,17 @@ def read_active_page(
 
     # ── Fall back to visual screenshot + Gemini ───────────────────────────────
     try:
+        import io
+
+        import PIL.Image
+        from google import genai
+        from google.genai import types as gtypes
+
         from actions.screen_processor import (
             GEMINI_VISION_MODEL,
             _capture_screen,
             _get_api_key,
         )
-        from google import genai
-        from google.genai import types as gtypes
-        import io
-        import PIL.Image
 
         image_bytes, _ = _capture_screen()
         img = PIL.Image.open(io.BytesIO(image_bytes))

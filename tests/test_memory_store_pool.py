@@ -109,3 +109,17 @@ def test_memory_store_pool_uses_one_connection_per_thread_and_releases_dead_thre
         assert len(store._pool_connections) <= 1
     finally:
         store.close()
+
+
+def test_memory_store_pooled_close_checkpoints_wal_and_preserves_data(tmp_path, monkeypatch):
+    monkeypatch.setenv("JARVIS_MEMORY_POOL", "1")
+    db_path = tmp_path / "checkpoint.sqlite3"
+    store = MemoryStore(db_path)
+    store.remember("project", "wal_key", {"status": "persisted"})
+    store.close()
+
+    reopened = MemoryStore(db_path)
+    try:
+        assert reopened.recall("project", "wal_key") == {"status": "persisted"}
+    finally:
+        reopened.close()

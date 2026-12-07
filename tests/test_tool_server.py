@@ -4,21 +4,20 @@ exposure, destructive NOT exposed, tool call, audit."""
 from __future__ import annotations
 
 import json
-import urllib.request
 import urllib.error
+import urllib.request
 
 import pytest
 
 from core import tool_server
-from core.jarvis_runtime import get_runtime
 
 
 @pytest.fixture()
 def server(monkeypatch, tmp_path):
     # isolate config/secrets to a temp dir
-    from core.secret_store import SecretStore
-    from core.audit_log import AuditLog
     import core.jarvis_runtime as jr
+    from core.audit_log import AuditLog
+    from core.secret_store import SecretStore
 
     secret = "test-token-123"
     store = SecretStore(tmp_path / "secrets.json")

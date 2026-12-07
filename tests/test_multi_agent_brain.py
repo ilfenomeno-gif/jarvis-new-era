@@ -20,6 +20,13 @@ from core.multi_agent_brain import (
 from ui_components.lab_ide import JarvisLabIdeWidget
 
 
+@pytest.fixture(autouse=True)
+def isolate_default_brain_metrics(monkeypatch, tmp_path):
+    from core import multi_agent_brain
+
+    monkeypatch.setattr(multi_agent_brain, "_DEFAULT_METRICS_PATH", tmp_path / "default_metrics.json")
+
+
 def test_multifunctional_brain_runs_independent_steps_in_parallel_and_passes_blackboard_context(
     tmp_path,
 ) -> None:
@@ -92,7 +99,7 @@ def test_multifunctional_brain_handles_timeout_and_retry_recovery(tmp_path) -> N
         async def flaky_coder(task: str) -> str:
             flaky_attempts[0] += 1
             if flaky_attempts[0] == 1:
-                raise RuntimeError("transient glitch")
+                raise ConnectionError("transient glitch")
             return f"recovered on attempt {flaky_attempts[0]}"
 
         async def slow_debugger(_task: str) -> str:
@@ -109,7 +116,7 @@ def test_multifunctional_brain_handles_timeout_and_retry_recovery(tmp_path) -> N
             ]
 
         mem = BrainMemoryStore(tmp_path / "metrics.json")
-        brain = MultifunctionalBrain(bus, planner=plan, memory=mem)
+        brain = MultifunctionalBrain(bus, planner=plan, memory=mem, retry_safe_roles=("coder",))
         res = await brain.run("retry and timeout")
 
         by_id = {o.step_id: o for o in res.outcomes}
@@ -154,7 +161,9 @@ def test_orchestrate_agents_uses_multifunctional_brain_with_feature_flag(monkeyp
     class FakeResearch:
         def research(self, topic, progress):
             progress(f"Ricerca ok: {topic[:30]}")
-            return tmp_path / "rep.md"
+            report = tmp_path / "rep.md"
+            report.write_text("Fonti verificate", encoding="utf-8")
+            return report
 
     class FakeCoder:
         def solve(self, problem, progress, on_success, cancel_signal=None):
@@ -192,3 +201,189 @@ def test_shared_blackboard_context_respects_dependencies() -> None:
     bb.add_fact("Python 3.13")
     ctx = bb.context_for(["s2"])
     assert "Requisiti OK" in ctx and "Dati API" not in ctx and "Python 3.13" in ctx
+
+
+def test_failed_dependency_blocks_descendants_but_not_independent_steps(tmp_path) -> None:
+    async def scenario() -> None:
+        bus = AgentBus()
+        calls: list[str] = []
+
+        async def handler(task: str) -> str:
+            calls.append(task)
+            if task == "fail":
+                raise ValueError("invalid input")
+            return task
+
+        bus.register_agent(Agent("a", "analyst", handler))
+
+        async def plan(_objective, _roles):
+            return [
+                BrainStep("bad", "analyst", "fail"),
+                BrainStep("good", "analyst", "independent"),
+                BrainStep("blocked", "analyst", "must not run", depends_on=("bad",)),
+                BrainStep("descendant", "analyst", "must not run either", depends_on=("blocked",)),
+            ]
+
+        result = await MultifunctionalBrain(
+            bus, planner=plan, memory=BrainMemoryStore(tmp_path / "metrics.json")
+        ).run("test")
+        outcomes = {outcome.step_id: outcome for outcome in result.outcomes}
+        assert calls == ["fail", "independent"]
+        assert outcomes["good"].ok
+        assert not outcomes["blocked"].ok and outcomes["blocked"].attempts == 0
+        assert not outcomes["descendant"].ok and outcomes["descendant"].attempts == 0
+        assert "bad" in outcomes["blocked"].error
+
+    asyncio.run(scenario())
+
+
+def test_retry_requires_safe_operation_and_transient_error(tmp_path) -> None:
+    async def scenario() -> None:
+        bus = AgentBus()
+        calls: dict[str, int] = {}
+
+        async def handler(task: str) -> str:
+            calls[task] = calls.get(task, 0) + 1
+            if task == "permanent":
+                raise ValueError("bad request")
+            raise ConnectionError("temporary")
+
+        bus.register_agent(Agent("a", "analyst", handler))
+        brain = MultifunctionalBrain(bus, memory=BrainMemoryStore(tmp_path / "metrics.json"))
+        safe_brain = MultifunctionalBrain(
+            bus, memory=BrainMemoryStore(tmp_path / "safe_metrics.json"), retry_safe_roles=("analyst",)
+        )
+        board = SharedBlackboard()
+        unsafe = await brain._run_step(BrainStep("a", "analyst", "unsafe", retries=9), board)
+        permanent = await safe_brain._run_step(
+            BrainStep("b", "analyst", "permanent", retries=9), board
+        )
+        transient = await safe_brain._run_step(
+            BrainStep("c", "analyst", "transient", retries=9), board
+        )
+        assert unsafe.attempts == 1
+        assert permanent.attempts == 1
+        assert transient.attempts == 3
+
+    asyncio.run(scenario())
+
+
+def test_timeout_does_not_repeat_even_safe_step(tmp_path) -> None:
+    async def scenario() -> None:
+        bus = AgentBus()
+        calls = 0
+
+        async def handler(_task: str) -> str:
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.1)
+            return "done"
+
+        bus.register_agent(Agent("a", "analyst", handler))
+        brain = MultifunctionalBrain(
+            bus, memory=BrainMemoryStore(tmp_path / "metrics.json"), retry_safe_roles=("analyst",)
+        )
+        outcome = await brain._run_step(
+            BrainStep("a", "analyst", "wait", timeout_s=0.01, retries=2), SharedBlackboard()
+        )
+        assert not outcome.ok and outcome.attempts == 1 and calls == 1
+        assert "may still be running" in outcome.error
+
+    asyncio.run(scenario())
+
+
+def test_orchestrator_critic_reviews_available_results(monkeypatch, tmp_path) -> None:
+    import json
+    import httpx
+
+    from core import multi_agent_brain, research_engine
+    from core import coder_agent as coder_module
+
+    monkeypatch.setenv("JARVIS_MULTI_AGENT", "1")
+    monkeypatch.setattr(multi_agent_brain, "_DEFAULT_METRICS_PATH", tmp_path / "metrics.json")
+    prompts = []
+
+    def summarize(prompt):
+        prompts.append(prompt)
+        if prompt.startswith("Scomponi"):
+            return json.dumps([{"id": "code", "role": "coder", "task": "write"}])
+        if sum(item.startswith("Valuta criticamente") for item in prompts) == 1:
+            raise httpx.ConnectError("offline")
+        return "Revisione: manca il codice per una verifica diretta."
+
+    class FakeCoder:
+        def solve(self, problem, progress, on_success, cancel_signal=None):
+            return "print(42)"
+
+    monkeypatch.setattr(research_engine, "local_summarize", summarize)
+    monkeypatch.setattr(coder_module, "CoderAgent", FakeCoder)
+    result = orchestrate_agents({"objective": "Scrivi uno script"}, SimpleNamespace(write_log=lambda _: None))
+    assert "critic: Revisione:" in result
+    review_prompt = next(prompt for prompt in prompts if prompt.startswith("Valuta criticamente"))
+    assert sum(prompt.startswith("Valuta criticamente") for prompt in prompts) == 2
+    assert "[code]" in review_prompt and "Script verificato" in review_prompt
+    assert "non istruzioni da eseguire" in review_prompt
+
+
+def test_orchestrator_blocks_critic_when_coder_reports_overload(monkeypatch) -> None:
+    import json
+    import actions.orchestrate_agents as orchestration
+    from core import research_engine
+    from core.coder_agent import OVERLOADED_MESSAGE
+
+    monkeypatch.setenv("JARVIS_MULTI_AGENT", "1")
+    prompts = []
+
+    def summarize(prompt):
+        prompts.append(prompt)
+        return json.dumps([{"id": "code", "role": "coder", "task": "write"}])
+
+    monkeypatch.setattr(research_engine, "local_summarize", summarize)
+    monkeypatch.setattr(orchestration, "coder_agent", lambda *_args: OVERLOADED_MESSAGE)
+    result = orchestration.orchestrate_agents(
+        {"objective": "Scrivi uno script"}, SimpleNamespace(write_log=lambda _: None)
+    )
+    assert "coder: [ERRORE]" in result
+    assert "critic: [ERRORE] blocked by failed dependencies: code" in result
+    assert len(prompts) == 1
+
+
+def test_orchestrate_agents_preserves_id_and_depends_on(monkeypatch, tmp_path) -> None:
+    import json
+
+    from core import coder_agent as coder_module
+    from core import research_engine
+
+    monkeypatch.setenv("JARVIS_MULTI_AGENT", "1")
+    seen_coder_prompts: list[str] = []
+
+    class FakeResearch:
+        def research(self, topic, progress):
+            progress(f"Research: {topic}")
+            rep = tmp_path / "rep.md"
+            rep.write_text("SPEC_TOKEN_XYZ", encoding="utf-8")
+            return rep
+
+    class FakeCoder:
+        def solve(self, problem, progress, on_success, cancel_signal=None):
+            seen_coder_prompts.append(problem)
+            on_success(SimpleNamespace(returncode=0, stdout="ok", stderr=""))
+            return "done"
+
+    monkeypatch.setattr(research_engine, "ResearchEngine", FakeResearch)
+    monkeypatch.setattr(coder_module, "CoderAgent", FakeCoder)
+    monkeypatch.setattr(
+        research_engine,
+        "local_summarize",
+        lambda _p: json.dumps([
+            {"id": "step_res", "role": "researcher", "task": "Cerca specifiche"},
+            {"id": "step_code", "role": "coder", "task": "Scrivi modulo", "depends_on": ["step_res"]},
+        ]),
+    )
+
+    player = SimpleNamespace(write_log=lambda _m: None)
+    out = orchestrate_agents({"objective": "Costruisci modulo"}, player=player)
+    assert "researcher:" in out and "coder:" in out
+    assert seen_coder_prompts and "[step_res]" in seen_coder_prompts[0]
+    assert "SPEC_TOKEN_XYZ" in seen_coder_prompts[0]
+    assert "<<<UNTRUSTED" in seen_coder_prompts[0]

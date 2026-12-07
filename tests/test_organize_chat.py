@@ -76,6 +76,7 @@ def test_speak_cleans_markdown_before_live_delivery():
 def test_qt_chat_renders_markdown_and_stream_without_html_injection(monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PyQt6.QtWidgets import QApplication
+
     from gev_chat import GevJarvisChat
 
     app = QApplication.instance() or QApplication([])

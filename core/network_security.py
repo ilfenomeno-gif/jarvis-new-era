@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import ipaddress
 import ctypes
+import ipaddress
 import locale
 import logging
 import math

@@ -685,9 +685,8 @@ def test_progress_timer_cancelled_on_failure(monkeypatch):
 
     monkeypatch.setattr(vision_action.threading, "Timer", Timer)
     player = SimpleNamespace(write_log=lambda _message: None)
-    with pytest.raises(ValueError):
-        with vision_action._vision_progress(player):
-            raise ValueError("failure")
+    with pytest.raises(ValueError), vision_action._vision_progress(player):
+        raise ValueError("failure")
     assert timers[0].cancelled
 
 

@@ -5,10 +5,11 @@ Include test specializzati per la preservazione dei Runs nei file Word (.docx).
 """
 
 import os
+import shutil
 import sys
 import tempfile
-import shutil
-from unittest.mock import patch, MagicMock
+from unittest.mock import MagicMock, patch
+
 import pytest
 
 # Assicuriamoci di poter importare il plugin dalla directory root
@@ -84,8 +85,8 @@ def test_process_docx_inplace(mock_deepseek):
     orig, impr = writing_assistant._process_docx_inplace(doc, "", "", None)
     
     # Verifica i testi tornati per i log diff
-    assert "Paragrafo Standard\nCella Tabella" == orig
-    assert "TestoMigliorato\nTestoMigliorato" == impr
+    assert orig == "Paragrafo Standard\nCella Tabella"
+    assert impr == "TestoMigliorato\nTestoMigliorato"
     
     # Verifica che il doc sia stato effettivamente manipolato in-place
     assert doc.paragraphs[0].text == "TestoMigliorato"
@@ -132,7 +133,7 @@ def test_write_file_txt_md(temp_dir):
     fpath = os.path.join(temp_dir, "out.md")
     res_path = writing_assistant._write_file(fpath, "Nuovo", ".md")
     
-    with open(fpath, "r", encoding="utf-8") as f:
+    with open(fpath, encoding="utf-8") as f:
         assert f.read() == "Nuovo"
 
 
@@ -173,7 +174,7 @@ def test_handle_annulla(temp_dir):
         
     res = writing_assistant._handle_annulla(fpath, None)
     
-    with open(fpath, "r", encoding="utf-8") as f:
+    with open(fpath, encoding="utf-8") as f:
         assert f.read() == "Originale"
 
 
@@ -207,7 +208,7 @@ def test_run_success_text(temp_dir, mock_openai):
         
     res = writing_assistant.run({"file_path": fpath})
     assert "Ho migliorato il file" in res
-    with open(fpath, "r", encoding="utf-8") as f:
+    with open(fpath, encoding="utf-8") as f:
         assert f.read() == "Testo migliorato di test."
 
 

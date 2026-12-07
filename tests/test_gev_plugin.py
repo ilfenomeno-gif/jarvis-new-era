@@ -6,7 +6,6 @@ import os
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -211,11 +210,11 @@ def test_open_with_context_rejects_invalid_year_before_mcp_call(monkeypatch):
 
 
 def test_gev_checkout_is_deterministic_from_plugin_location():
-    assert gev_plugin.GEV_DIR == (
+    assert (
         Path(gev_plugin.__file__).resolve().parents[1]
         / "gods-eye-view-main"
         / "_gev-clone"
-    )
+    ) == gev_plugin.GEV_DIR
 
 
 def test_dependency_install_uses_tracked_lockfile_and_npm_ci(tmp_path, monkeypatch):

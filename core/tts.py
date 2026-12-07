@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import contextlib
 import queue as _queue
 import re
 import threading
-from typing import Callable, Optional
+from collections.abc import Callable
 
 import numpy as np
 import sounddevice as sd
@@ -229,19 +230,7 @@ _KOKORO_COMPAT_ERRORS = ("AlbertModel", "AutoModel", "cannot import name")
 
 
 def _import_kokoro_pipeline():
-    """Import KPipeline, auto-upgrading kokoro if a version mismatch is found.
-
-    Old kokoro (<0.9) imports AlbertModel / AutoModel from transformers.
-    Newer transformers versions no longer export these at the top level,
-    causing an ImportError.  kokoro>=0.9 removed these dependencies.
-
-    When the error is detected we:
-      1. Upgrade kokoro to >=0.9 via pip (silent, background)
-      2. Flush stale kokoro entries from sys.modules
-      3. Re-import — this time it should succeed
-    """
-    import sys
-
+    """Import KPipeline from kokoro without mutating the Python environment at runtime."""
     def _try_import():
         from kokoro import KPipeline  # noqa: PLC0415
         return KPipeline
@@ -250,41 +239,15 @@ def _import_kokoro_pipeline():
         return _try_import()
     except Exception as first_err:
         err_msg = str(first_err)
-        if not any(marker in err_msg for marker in _KOKORO_COMPAT_ERRORS):
-            # Unrelated error (kokoro not installed, etc.)
+        if any(marker in err_msg for marker in _KOKORO_COMPAT_ERRORS):
             raise RuntimeError(
-                f"Kokoro import failed: {first_err}\n"
-                "Run: pip install kokoro>=0.9 soundfile"
+                f"Kokoro/transformers compatibility mismatch: {first_err}\n"
+                'Run manually: pip install --upgrade "kokoro>=0.9" transformers'
             ) from first_err
-
-        # ── Version mismatch: upgrade kokoro silently and retry ──────────
-        print("[TTS] Kokoro/transformers version mismatch detected — upgrading kokoro…")
-        import subprocess
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "kokoro>=0.9",
-             "--upgrade", "--quiet", "--disable-pip-version-check"],
-            capture_output=True,
-        )
-        if result.returncode != 0:
-            stderr = result.stderr.decode(errors="replace").strip()
-            raise RuntimeError(
-                f"Kokoro auto-upgrade failed: {stderr[:200]}\n"
-                "Run manually: pip install kokoro>=0.9 soundfile"
-            ) from first_err
-
-        # Flush any stale kokoro submodules from the import cache
-        stale = [k for k in sys.modules if k == "kokoro" or k.startswith("kokoro.")]
-        for key in stale:
-            del sys.modules[key]
-
-        print("[TTS] Kokoro upgraded — retrying import…")
-        try:
-            return _try_import()
-        except Exception as retry_err:
-            raise RuntimeError(
-                f"Kokoro still broken after upgrade: {retry_err}\n"
-                "Run manually: pip install --upgrade kokoro transformers"
-            ) from retry_err
+        raise RuntimeError(
+            f"Kokoro import failed: {first_err}\n"
+            "Run: pip install kokoro>=0.9 soundfile"
+        ) from first_err
 
 
 # Kokoro voice prefix → KPipeline lang_code mapping
@@ -343,13 +306,11 @@ class KokoroTTSEngine:
             if device == "cpu":
                 import os as _os
                 n_threads = max(1, min(4, (_os.cpu_count() or 4) // 2))
-                try:
+                with contextlib.suppress(RuntimeError):
                     torch.set_num_threads(n_threads)
                     torch.set_num_interop_threads(2)
-                except RuntimeError:
-                    pass
                 print(
-                    f"[TTS] Kokoro on CPU — for faster speech install CUDA PyTorch:\n"
+                    "[TTS] Kokoro on CPU — for faster speech install CUDA PyTorch:\n"
                     "      pip install torch --index-url https://download.pytorch.org/whl/cu118"
                 )
         except Exception:
@@ -475,7 +436,7 @@ class KokoroTTSEngine:
         # With a producer/consumer pair, chunk N+1 synthesises WHILE chunk N
         # plays, cutting perceived latency by the playback duration of all but
         # the last chunk (typically 1-3 s on multi-sentence responses).
-        audio_q: "_queue.Queue[np.ndarray | None]" = _queue.Queue(maxsize=4)
+        audio_q: _queue.Queue[np.ndarray | None] = _queue.Queue(maxsize=4)
         synth_error: list[Exception] = []
 
         def _synth():
@@ -576,8 +537,8 @@ class TTSPlayer:
     def speak(
         self,
         text:     str,
-        on_start: Optional[Callable] = None,
-        on_done:  Optional[Callable] = None,
+        on_start: Callable | None = None,
+        on_done:  Callable | None = None,
     ) -> None:
         """Synthesise and play text. BLOCKING – call from a dedicated thread."""
         try:

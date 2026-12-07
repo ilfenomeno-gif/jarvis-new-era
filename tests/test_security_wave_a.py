@@ -1,9 +1,6 @@
 """Regression tests for Wave A security & guardrail remediation."""
 from __future__ import annotations
 
-import asyncio
-import json
-import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -61,6 +58,7 @@ def test_sec002_dev_agent_confirm_install_spoof_blocked_by_dispatcher():
 
 def test_sec005_bug18_dashboard_security_headers_and_atomic_upload(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
+
     from dashboard import server as srv_mod
 
     monkeypatch.setattr(srv_mod, "_derive_key", lambda k: k.encode("utf-8").ljust(32, b"0")[:32])
@@ -140,6 +138,8 @@ def test_sec008_009_011_013_guardrails_and_audit_redaction(tmp_path):
     # append_rule requires confirmation
     with pytest.raises(PermissionError, match="confirmation"):
         guardrails.append_rule("never do x", confirmed=False)
+    with pytest.raises(PermissionError, match="confirmation"):
+        guardrails.append_rule("never do x")
 
     # AuditLog redacts secrets inside detail string
     audit = AuditLog(tmp_path / "audit.jsonl")
@@ -147,3 +147,106 @@ def test_sec008_009_011_013_guardrails_and_audit_redaction(tmp_path):
     entry = audit.record(tool="t", outcome="failed", detail=f"key={fake_tok}")
     assert fake_tok not in entry["detail"]
     assert "[REDACTED]" in entry["detail"]
+
+
+def test_policy_rule_requires_explicit_confirmation_before_write(tmp_path, monkeypatch):
+    policy = tmp_path / "policy.md"
+    policy.write_text("Existing policy\n", encoding="utf-8")
+    monkeypatch.setattr(guardrails, "POLICY_PATH", policy)
+
+    with pytest.raises(PermissionError, match="confirmation"):
+        guardrails.append_rule("new rule")
+    assert policy.read_text(encoding="utf-8") == "Existing policy\n"
+
+    guardrails.append_rule("new rule", confirmed=True)
+    assert policy.read_text(encoding="utf-8") == "Existing policy\n\n- new rule\n"
+
+
+def test_tts_import_kokoro_never_runs_pip_at_runtime(monkeypatch):
+    import builtins
+    import subprocess
+    from core import tts
+
+    def _forbid_run(*_a, **_kw):
+        raise AssertionError("runtime pip install must not be invoked")
+
+    monkeypatch.setattr(subprocess, "run", _forbid_run)
+    orig_import = builtins.__import__
+
+    def _fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "kokoro":
+            raise ImportError("cannot import name 'AlbertModel' from 'transformers'")
+        return orig_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _fake_import)
+    with pytest.raises(RuntimeError, match="compatibility mismatch"):
+        tts._import_kokoro_pipeline()
+
+
+def test_dashboard_nonce_csp_and_ephemeral_device_login_key(monkeypatch):
+    import re
+    import time
+    from fastapi.testclient import TestClient
+    from dashboard import server as srv_mod
+
+    monkeypatch.setattr(srv_mod, "_derive_key", lambda k: k.encode("utf-8").ljust(32, b"0")[:32])
+    srv = srv_mod.DashboardServer()
+    srv._tokens["tok-ok"] = time.time() + 3600
+    srv._pending_keys["PAIRKEY9"] = time.time() + 300
+    app = srv._build_app()
+
+    with TestClient(app) as client:
+        login_res = client.get("/login")
+        assert login_res.status_code == 200
+        csp = login_res.headers.get("Content-Security-Policy", "")
+        assert "'unsafe-inline'" not in csp.split("script-src", 1)[1].split(";", 1)[0]
+        m = re.search(r"'nonce-([^']+)'", csp)
+        assert m is not None
+        assert f'<script nonce="{m.group(1)}">' in login_res.text
+        assert "onclick=" not in login_res.text
+
+        auto_res = client.get("/auto-login?key=PAIRKEY9")
+        assert auto_res.status_code == 200
+        assert auto_res.headers.get("Cache-Control") == "no-store"
+        auto_csp = auto_res.headers.get("Content-Security-Policy", "")
+        m_auto = re.search(r"'nonce-([^']+)'", auto_csp)
+        assert m_auto is not None and f'<script nonce="{m_auto.group(1)}">' in auto_res.text
+
+        dev_match = re.search(r"localStorage\.setItem\('jarvis_device_token','([^']+)'\)", auto_res.text)
+        assert dev_match is not None
+        reconn = client.post("/api/device-login", json={"device_token": dev_match.group(1)})
+        assert reconn.status_code == 200
+        assert reconn.headers.get("Cache-Control") == "no-store"
+        body = reconn.json()
+        assert body["ok"] is True
+        assert body["key"] and body["key"] != "PAIRKEY9"
+
+        index_res = client.get("/")
+        assert index_res.status_code == 200
+        assert "onclick=" not in index_res.text
+
+
+def test_wake_word_feed_tracks_errors_and_secret_store_logs_warning(tmp_path, caplog):
+    import base64
+    import logging
+    from core.secret_store import SecretStore
+    from core.wake_word import WakeWordDetector
+
+    det = WakeWordDetector(on_detect=lambda _w: None)
+    det._running = True
+    det.feed(object())
+    assert det._feed_errors == 1
+
+    class _FailingBackend:
+        def protect(self, data: bytes) -> bytes:
+            return data
+
+        def unprotect(self, data: bytes) -> bytes:
+            raise ValueError("bad dpapi payload")
+
+    vault = tmp_path / "secrets.json"
+    vault.write_text('{"api_key": "' + base64.b64encode(b"cipher-xyz").decode() + '"}', encoding="utf-8")
+    store = SecretStore(vault, backend=_FailingBackend())
+    with caplog.at_level(logging.WARNING, logger="core.secret_store"):
+        assert store.get("api_key") is None
+    assert any("api_key" in rec.message and "cipher-xyz" not in rec.message for rec in caplog.records)

@@ -3,7 +3,6 @@ import sqlite3
 import pytest
 
 from agents.game_player_agent import GamePlayerAgent
-from core.game_input import GameInput
 from core.game_loop import GameLoop, decide_action
 from core.game_vision import GameObstacle, GameState
 

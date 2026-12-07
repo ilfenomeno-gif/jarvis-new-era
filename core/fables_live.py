@@ -9,7 +9,6 @@ from datetime import UTC, datetime
 
 from core.internal_workflow import InternalWorkflowStore
 
-
 BrowserAction = Callable[[dict], str]
 _REQUEST_TERMS = re.compile(
     r"\b(?:request|invitation|invite|pending|accepted|accept|richiesta|invito|"

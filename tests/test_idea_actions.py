@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -148,7 +148,7 @@ def test_remind_rejects_invalid_date(monkeypatch):
 def test_remind_relative_dates_keep_local_wall_clock():
     from actions._idea_common import parse_reminder_when
 
-    now = datetime(2026, 11, 20, 10, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 20, 10, tzinfo=UTC)
     local_now = now.astimezone()
 
     tomorrow = datetime.fromisoformat(parse_reminder_when("tomorrow", now))

@@ -6,7 +6,7 @@ import pytest
 
 from actions import viewer_3d
 from core.viewer3d import build_call
-from tests.test_viewer3d import _Ui, _poll_state, needs_local_gpu_stack
+from tests.test_viewer3d import _poll_state, _Ui, needs_local_gpu_stack
 
 
 def test_cad_model_names_and_listing(tmp_path):
@@ -64,6 +64,7 @@ def test_tool_hovered_part_and_list_models():
 
 def test_download_cad_models_verifies_signature_and_checksum(tmp_path):
     import hashlib
+
     from core.cad_models import download_cad_models
     good = b"glTF" + b"0" * 20
     catalog = {
@@ -104,6 +105,7 @@ def test_real_page_cad_engine_explodes_and_hover_reaches_python():
         pytest.skip("run: python -m core.registry_cli download-cad-models")
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt6.QtWidgets import QApplication
+
     import ui as ui_module
 
     app = QApplication.instance() or QApplication(sys.argv)

@@ -202,6 +202,7 @@ def test_live_tool_dispatch_tracks_single_generation_without_confirmation(monkey
 
 def test_action_files_expose_the_four_tools():
     from pathlib import Path
+
     from core.action_loader import discover_actions
     names = discover_actions(Path(__file__).resolve().parent.parent / "actions", logger=lambda m: None).names()
     assert {"search_3d_model", "task_runner_start", "task_runner_status",
@@ -290,8 +291,23 @@ def test_strict_runner_rejects_unkeyed_confirmation_interface(monkeypatch):
     assert shown == [] and log == [] and r.status == "awaiting_confirmation"
 
 
+def test_keyed_confirmation_cannot_auto_approve_without_hud(monkeypatch):
+    from core import confirm
+
+    monkeypatch.setenv("JARVIS_AUTO_APPROVE", "1")
+    monkeypatch.setattr(confirm, "_show_cb", None)
+    monkeypatch.setattr(confirm, "_hide_cb", None)
+    monkeypatch.setattr(confirm, "_keyed_bind", False)
+    log = []
+    runner = _strict_runner(log)
+    runner.start("test", [{"tool": "generate_3d_model", "args": {"prompt": "apple"}}])
+    assert "not available" in runner.confirm().lower()
+    assert runner.status == "awaiting_confirmation" and log == []
+
+
 def test_strict_runner_only_executes_after_keyed_hud_approval(monkeypatch):
     import threading
+
     from core import confirm
 
     shown, done, log = [], threading.Event(), []
@@ -320,6 +336,298 @@ def test_strict_runner_only_executes_after_keyed_hud_approval(monkeypatch):
     assert log == [("generate_3d_model", {"prompt": "apple"})]
 
 
+def _window_batch_runner(log, context_provider=lambda: "test-active-window"):
+    from core.action_loader import ActionRecord
+
+    def record(name, risk):
+        def handler(parameters, **_kwargs):
+            log.append((name, dict(parameters)))
+            return "Done"
+        return ActionRecord(name=name, handler=handler, valid=True, risk_class=risk)
+
+    registry = ActionRegistry({
+        name: record(name, risk)
+        for name, risk in (
+            ("arrange_windows", "write"),
+            ("move_window_to_monitor", "write"),
+            ("terminal_run", "destructive"),
+        )
+    }, lambda _message: None)
+    return TaskRunner(
+        registry, run_async=False, require_hud_approval=True,
+        context_provider=context_provider,
+    )
+
+
+def _bind_batch_hud(monkeypatch):
+    import threading
+
+    from core import confirm
+
+    shown, finished = [], threading.Event()
+    monkeypatch.setattr(confirm, "_pending", None)
+    monkeypatch.setattr(confirm, "_show_cb", None)
+    monkeypatch.setattr(confirm, "_hide_cb", None)
+    monkeypatch.setattr(confirm, "_log_cb", None)
+    monkeypatch.setattr(confirm, "_keyed_bind", False)
+    confirm.bind(
+        lambda *args: shown.append(args), lambda *_: None,
+        lambda _message: finished.set(), keyed=True,
+    )
+    return shown, finished
+
+
+def _window_batch_plan():
+    return [
+        {"tool": "arrange_windows", "args": {"layout": "grid"}},
+        {"tool": "move_window_to_monitor", "args": {"window_title": "Editor", "monitor_index": 1}},
+    ]
+
+
+def test_window_batch_runs_only_after_one_keyed_hud_approval(monkeypatch):
+    from core import confirm
+
+    shown, finished = _bind_batch_hud(monkeypatch)
+    monkeypatch.setenv("JARVIS_AUTO_APPROVE", "1")
+    log = []
+    runner = _window_batch_runner(log)
+    runner.start("Organizza finestre", _window_batch_plan(), batch_confirmation=True)
+    assert "[CONFIRMATION_PENDING]" in runner.confirm()
+    assert log == []
+    assert "arrange_windows" in shown[0][2] and "move_window_to_monitor" in shown[0][2]
+    finished.clear()
+    confirm.resolve(True, key=shown[0][0])
+    assert finished.wait(2)
+    assert runner.status == "done"
+    assert [name for name, _ in log] == ["arrange_windows", "move_window_to_monitor"]
+    assert len(shown) == 1
+
+
+def test_window_batch_is_available_through_start_tool(monkeypatch):
+    from actions.task_runner_start import task_runner_start
+    from core import confirm, task_runner
+
+    shown, finished = _bind_batch_hud(monkeypatch)
+    log = []
+    runner = _window_batch_runner(log)
+    monkeypatch.setattr(task_runner, "_RUNNER", runner)
+    result = task_runner_start({
+        "objective": "Organizza finestre",
+        "steps": _window_batch_plan(),
+        "batch_confirmation": True,
+    })
+    assert "task_runner_confirm" in result
+    assert "[CONFIRMATION_PENDING]" in runner.confirm()
+    finished.clear()
+    confirm.resolve(True, key=shown[0][0])
+    assert finished.wait(2)
+    assert runner.status == "done" and len(log) == 2
+
+
+def test_window_batch_executes_real_window_action_handlers(monkeypatch):
+    from actions import arrange_windows, move_window_to_monitor, task_runner_start
+    from core import confirm, task_runner
+    from core.action_loader import ActionRecord
+
+    shown, finished = _bind_batch_hud(monkeypatch)
+    operations = []
+
+    def fake_monitor(_operation, **kwargs):
+        operations.append(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr(arrange_windows, "call_monitor", fake_monitor)
+    monkeypatch.setattr(move_window_to_monitor, "call_monitor", fake_monitor)
+    registry = ActionRegistry({
+        module.TOOL["name"]: ActionRecord(
+            name=module.TOOL["name"], handler=module.run,
+            valid=True, risk_class=module.TOOL["risk_class"],
+        )
+        for module in (arrange_windows, move_window_to_monitor)
+    }, lambda _message: None)
+    runner = TaskRunner(
+        registry, run_async=False, require_hud_approval=True,
+        context_provider=lambda: "test-active-window",
+    )
+    monkeypatch.setattr(task_runner, "_RUNNER", runner)
+    task_runner_start.task_runner_start({
+        "objective": "Organizza finestre",
+        "steps": _window_batch_plan(),
+        "batch_confirmation": True,
+    })
+    runner.confirm()
+    assert operations == []
+    finished.clear()
+    confirm.resolve(True, key=shown[0][0])
+    assert finished.wait(2)
+    assert runner.status == "done"
+    assert operations == [
+        {"layout": "grid", "monitor_index": None},
+        {"window_title": "Editor", "monitor_index": 1},
+    ]
+
+
+def test_window_batch_denial_runs_no_actions(monkeypatch):
+    from core import confirm
+
+    shown, _finished = _bind_batch_hud(monkeypatch)
+    log = []
+    runner = _window_batch_runner(log)
+    runner.start("Organizza finestre", _window_batch_plan(), batch_confirmation=True)
+    runner.confirm()
+    confirm.resolve(False, key=shown[0][0])
+    assert runner.status == "cancelled" and log == []
+
+
+def test_window_batch_splits_when_details_would_not_fit_hud(monkeypatch):
+    from core import confirm
+
+    shown, finished = _bind_batch_hud(monkeypatch)
+    log = []
+    runner = _window_batch_runner(log)
+    plan = _window_batch_plan()
+    plan[1]["args"]["window_title"] = "x" * 150
+    runner.start("Organizza finestre", plan, batch_confirmation=True)
+    runner.confirm()
+    assert "move_window_to_monitor" not in shown[0][2]
+    finished.clear()
+    confirm.resolve(True, key=shown[0][0])
+    assert finished.wait(2)
+    assert runner.status == "awaiting_confirmation"
+    assert [name for name, _ in log] == ["arrange_windows"]
+
+
+def test_window_batch_rejects_mutated_future_action(monkeypatch):
+    from core import confirm
+
+    shown, finished = _bind_batch_hud(monkeypatch)
+    log = []
+    runner = _window_batch_runner(log)
+    runner.start("Organizza finestre", _window_batch_plan(), batch_confirmation=True)
+    runner.confirm()
+    runner.steps[1]["args"]["monitor_index"] = 2
+    finished.clear()
+    confirm.resolve(True, key=shown[0][0])
+    assert finished.wait(2)
+    assert log == [] and runner.status == "awaiting_confirmation"
+
+
+def test_window_batch_stops_on_context_change(monkeypatch):
+    from core import confirm
+
+    shown, finished = _bind_batch_hud(monkeypatch)
+    log = []
+    context = ["same"]
+    runner = _window_batch_runner(log, lambda: context[0])
+    original = runner._registry._actions["arrange_windows"].handler
+
+    def change_context(parameters, **kwargs):
+        result = original(parameters, **kwargs)
+        context[0] = "changed"
+        return result
+
+    runner._registry._actions["arrange_windows"].handler = change_context
+    runner.start("Organizza finestre", _window_batch_plan(), batch_confirmation=True)
+    runner.confirm()
+    finished.clear()
+    confirm.resolve(True, key=shown[0][0])
+    assert finished.wait(2)
+    assert runner.status == "failed"
+    assert [name for name, _ in log] == ["arrange_windows"]
+
+
+def test_window_batch_stops_if_window_action_reports_failure(monkeypatch):
+    from core import confirm
+
+    shown, finished = _bind_batch_hud(monkeypatch)
+    log = []
+    runner = _window_batch_runner(log)
+    runner._registry._actions["arrange_windows"].handler = (
+        lambda parameters, **_kwargs: {"ok": False, "error": "Monitor unavailable"}
+    )
+    runner.start("Organizza finestre", _window_batch_plan(), batch_confirmation=True)
+    runner.confirm()
+    finished.clear()
+    confirm.resolve(True, key=shown[0][0])
+    assert finished.wait(2)
+    assert runner.status == "failed"
+    assert "Monitor unavailable" in runner.status_text()
+    assert log == []
+
+
+def test_window_batch_stops_if_execution_audit_fails(monkeypatch):
+    from core import confirm
+
+    shown, finished = _bind_batch_hud(monkeypatch)
+    log = []
+    runner = _window_batch_runner(log)
+    original = runner._audit.record_confirmation
+
+    def audit(**kwargs):
+        if kwargs["decision"] == "execution_started":
+            raise OSError("audit unavailable")
+        return original(**kwargs)
+
+    monkeypatch.setattr(runner._audit, "record_confirmation", audit)
+    runner.start("Organizza finestre", _window_batch_plan(), batch_confirmation=True)
+    runner.confirm()
+    finished.clear()
+    confirm.resolve(True, key=shown[0][0])
+    assert finished.wait(2)
+    assert runner.status == "failed"
+    assert "check whether the action ran" in runner.status_text()
+    assert log == []
+
+
+def test_window_batch_rechecks_future_step_after_first_action(monkeypatch):
+    from core import confirm
+
+    shown, finished = _bind_batch_hud(monkeypatch)
+    log = []
+    runner = _window_batch_runner(log)
+    original = runner._registry._actions["arrange_windows"].handler
+
+    def mutate_future_step(parameters, **kwargs):
+        result = original(parameters, **kwargs)
+        runner.steps[1]["args"]["monitor_index"] = 2
+        return result
+
+    runner._registry._actions["arrange_windows"].handler = mutate_future_step
+    runner.start("Organizza finestre", _window_batch_plan(), batch_confirmation=True)
+    runner.confirm()
+    finished.clear()
+    confirm.resolve(True, key=shown[0][0])
+    assert finished.wait(2)
+    assert runner.status == "failed"
+    assert [name for name, _ in log] == ["arrange_windows"]
+
+
+def test_window_batch_leaves_destructive_step_for_separate_confirmation(monkeypatch):
+    from core import confirm
+
+    shown, finished = _bind_batch_hud(monkeypatch)
+    log = []
+    runner = _window_batch_runner(log)
+    runner.start("Test", _window_batch_plan() + [
+        {"tool": "terminal_run", "args": {"command": "status"}},
+    ], batch_confirmation=True)
+    runner.confirm()
+    finished.clear()
+    confirm.resolve(True, key=shown[0][0])
+    assert finished.wait(2)
+    assert runner.status == "awaiting_confirmation"
+    assert [name for name, _ in log] == ["arrange_windows", "move_window_to_monitor"]
+    assert "terminal_run" not in shown[0][2]
+
+
+def test_batch_confirmation_refuses_non_keyed_mode():
+    r = runner([])
+    assert "requires keyed HUD approval" in r.start(
+        "Test", [{"tool": "viewer_3d"}], batch_confirmation=True,
+    )
+    assert r.status == "idle"
+
+
 def test_strict_runner_denial_or_expiry_has_no_effect(monkeypatch):
     from core import confirm
 
@@ -346,6 +654,7 @@ def test_strict_runner_denial_or_expiry_has_no_effect(monkeypatch):
 
 def test_strict_runner_rejects_mutated_step_and_stale_confirmation(monkeypatch):
     import threading
+
     from core import confirm
 
     shown, log, finished = [], [], threading.Event()
@@ -398,6 +707,7 @@ def test_strict_direct_write_and_fallback_cannot_bypass_hud(monkeypatch):
 def test_strict_checkpoint_excludes_task_arguments_and_results(monkeypatch, tmp_path):
     import json
     import threading
+
     from core import confirm
 
     shown, finished, log = [], threading.Event(), []
@@ -440,6 +750,7 @@ def test_strict_runner_rejects_sensitive_arguments_before_checkpoint(tmp_path):
 def test_strict_approval_details_fit_the_actual_hud_boundary(monkeypatch, tmp_path):
     import json
     from types import SimpleNamespace
+
     import ui
     from core import confirm
 
@@ -492,6 +803,7 @@ def test_strict_checkpoint_write_error_is_logged(monkeypatch, tmp_path, caplog):
 
 def test_strict_runner_rechecks_after_hud_before_execution(monkeypatch):
     import threading
+
     from core import confirm
 
     shown, finished, log = [], threading.Event(), []

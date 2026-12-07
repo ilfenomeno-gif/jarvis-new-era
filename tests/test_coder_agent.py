@@ -4,17 +4,17 @@ import time
 
 import pytest
 
+from core.cancel_signal import CancelSignal, CommandCancelled
 from core.coder_agent import (
+    OVERLOADED_MESSAGE,
     CoderAgent,
     CoderServiceOverloaded,
     DockerSandbox,
     ExecutionResult,
     LocalMathSandbox,
-    OVERLOADED_MESSAGE,
     SandboxError,
     SandboxUnavailable,
 )
-from core.cancel_signal import CancelSignal, CommandCancelled
 
 
 class FakeSandbox:
@@ -44,9 +44,9 @@ def test_generation_retries_overload_then_uses_explicit_fallback(monkeypatch):
     sandbox = FakeSandbox([ExecutionResult(0, "2", "")])
     agent = CoderAgent(generate=generate, fallback_generate=secondary, sandbox=sandbox)
     assert agent.solve("print two") == "print(2)"
-    assert len(primary) == 5
+    assert len(primary) == 2
     assert fallback == [primary[0]]
-    assert delays == [1, 2, 4, 8]
+    assert delays == [1]
     assert sandbox.code == ["print(2)"]
 
 
@@ -71,8 +71,8 @@ def test_generation_exhaustion_raises_clean_error_without_executing_code(
     with pytest.raises(CoderServiceOverloaded, match="momentaneamente sovraccarico") as exc:
         agent.solve("problem")
     assert str(exc.value) == OVERLOADED_MESSAGE
-    assert len(calls) == (6 if with_fallback else 5)
-    assert delays == [1, 2, 4, 8]
+    assert len(calls) == 3
+    assert delays == ([1] if with_fallback else [1, 2])
     assert not sandbox.code
     assert "sovraccarichi" in caplog.text
 
@@ -92,10 +92,11 @@ def test_non_overload_does_not_retry_or_use_fallback(monkeypatch):
         agent.solve("problem")
 
 
-def test_gemini_coder_uses_gemma_only_after_four_retries(monkeypatch):
+def test_gemini_coder_uses_gemma_within_two_recoveries(monkeypatch):
+    from types import SimpleNamespace
+
     from agents import coder_agent as module
     from core import coder_agent as core
-    from types import SimpleNamespace
 
     calls, delays = [], []
     monkeypatch.setattr(core.time, "sleep", delays.append)
@@ -112,9 +113,9 @@ def test_gemini_coder_uses_gemma_only_after_four_retries(monkeypatch):
 
     monkeypatch.setattr(module, "_get_model", Model)
     assert module.run_coder("test", "", "") == "print(2)"
-    assert [name for name, _ in calls] == ["gemini-flash-latest"] * 5 + ["gemma-4-26b-a4b-it"]
+    assert [name for name, _ in calls] == ["gemini-flash-latest"] * 2 + ["gemma-4-26b-a4b-it"]
     assert len({prompt for _, prompt in calls}) == 1
-    assert delays == [1, 2, 4, 8]
+    assert delays == [1]
 
 
 def test_gemini_coder_reports_clean_error_when_both_models_overloaded(monkeypatch):
@@ -134,7 +135,7 @@ def test_gemini_coder_reports_clean_error_when_both_models_overloaded(monkeypatc
 
     monkeypatch.setattr(module, "_get_model", Model)
     assert module.run_coder("test", "", "") == OVERLOADED_MESSAGE
-    assert calls == ["gemini-flash-latest"] * 5 + ["gemma-4-26b-a4b-it"]
+    assert calls == ["gemini-flash-latest"] * 2 + ["gemma-4-26b-a4b-it"]
 
 
 def test_retries_with_error_and_returns_successful_code():

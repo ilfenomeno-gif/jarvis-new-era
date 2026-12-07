@@ -257,6 +257,7 @@ def test_configured_page_reader_rejects_invalid_options(config, message):
 
 def test_kokoro_reader_stops_active_playback(monkeypatch):
     import numpy as np
+
     import core.tts as tts
 
     playback_started = threading.Event()
@@ -292,6 +293,7 @@ def test_kokoro_reader_stops_active_playback(monkeypatch):
 
 def test_sounddevice_playback_monitor_stops_on_cancellation(monkeypatch):
     import numpy as np
+
     import core.tts as tts
 
     playing = threading.Event()

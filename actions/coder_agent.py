@@ -7,7 +7,7 @@ FEATURE_FLAG = "JARVIS_MULTI_AGENT"
 
 def coder_agent(parameters: dict, player=None, cancel_signal=None) -> str:
     require_enabled()
-    from core.coder_agent import CoderAgent, CoderServiceOverloaded, OVERLOADED_MESSAGE
+    from core.coder_agent import OVERLOADED_MESSAGE, CoderAgent, CoderServiceOverloaded
 
     if player is None:
         raise RuntimeError("Interfaccia locale non disponibile per mostrare il codice")

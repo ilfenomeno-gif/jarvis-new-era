@@ -111,6 +111,18 @@ def isolate_ui_layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JARVIS_UI_LAYOUT", str(tmp_path / "profile" / "ui_layout.json"))
 
 
+@pytest.fixture(autouse=True)
+def reset_ui_theme_palette():
+    def _reset() -> None:
+        theme_mod = sys.modules.get("ui_components.theme")
+        if theme_mod is not None and hasattr(theme_mod, "reset_ui_accent"):
+            theme_mod.reset_ui_accent()
+
+    _reset()
+    yield
+    _reset()
+
+
 @pytest.fixture
 def fake_clock() -> FakeClock:
     return FakeClock()

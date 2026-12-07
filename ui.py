@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from PyQt6.QtTest import QTest
+
     from gemini_chat_window import GeminiChatPanel, GeminiChatWindow
     from gev_chat import GevJarvisChat
 
@@ -28,46 +29,99 @@ else:
     _WIN_HIDE: dict = {}
 
 from PyQt6.QtCore import (
-    QEasingCurve, QMimeData, QObject, QPoint, QPointF, QRectF, QSize, Qt,
+    QEasingCurve,
+    QMimeData,
+    QObject,
+    QPoint,
+    QPointF,
     QPropertyAnimation,
-    QSettings, QThread, QTimer, QUrl, pyqtSignal, pyqtSlot,
+    QRectF,
+    QSettings,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    QUrl,
+    pyqtSignal,
+    pyqtSlot,
 )
 from PyQt6.QtGui import (
-    QBrush, QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QFont,
-    QFontDatabase, QKeySequence, QLinearGradient, QPainter, QPainterPath,
-    QPen, QPixmap, QRadialGradient, QShortcut,
+    QBrush,
+    QColor,
+    QDesktopServices,
+    QDragEnterEvent,
+    QDropEvent,
+    QFont,
+    QFontDatabase,
+    QKeySequence,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QRadialGradient,
+    QShortcut,
 )
-from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDockWidget,
-    QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
-    QMenu, QMessageBox, QPlainTextEdit, QPushButton,
-    QScrollArea, QSizePolicy, QSplitter, QStackedWidget, QTabWidget, QTextEdit,
-    QToolButton,
-    QVBoxLayout, QWidget, QProgressBar,
-)
+from PyQt6.QtWebChannel import QWebChannel
 from PyQt6.QtWebEngineCore import QWebEnginePage, QWebEngineScript, QWebEngineSettings
 from PyQt6.QtWebEngineWidgets import QWebEngineView
-from PyQt6.QtWebChannel import QWebChannel
-from core.browser_interaction import normalize_link_text, normalize_web_key
-from core.animations import ScanlineOverlay, start_pulsing_glow
-from core.ui_panels import (
-    DOCKS, LAYOUT_VERSION, PanelState, layout_anomalies, layout_path, load_layout, resolve,
-    save_layout, wants_chat,
+from PyQt6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDockWidget,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSplitter,
+    QStackedWidget,
+    QTabWidget,
+    QTextEdit,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
 )
-from core.page_reader import PageSpeechWorker
-from core.browser_url import normalize_http_url
-from core.hud_animator import HudAnimator, STATE_NAMES
-from core.oauth_flow import GOOGLE_CLIENT_ID_ERROR, is_google_client_id_valid
+
+from core.animations import ScanlineOverlay, start_pulsing_glow
 from core.browser_automation import BrowserAutomation
+from core.browser_interaction import normalize_link_text, normalize_web_key
+from core.browser_url import normalize_http_url
 from core.gev_chrome import open_chrome_url
+from core.hud_animator import STATE_NAMES, HudAnimator
+from core.oauth_flow import GOOGLE_CLIENT_ID_ERROR, is_google_client_id_valid
+from core.page_reader import PageSpeechWorker
+from core.ui_panels import (
+    DOCKS,
+    LAYOUT_VERSION,
+    PanelState,
+    layout_anomalies,
+    layout_path,
+    load_layout,
+    resolve,
+    save_layout,
+    wants_chat,
+)
 from ui_components.hud_host import (
-    _GEVWebEnginePage,
-    _HudBrowserPage,
     _IRIS_AUTO_ENTRY_SCRIPT,
-    _SafeBrowserPage,
-    _ViewerPage,
     ViewerBridge,
     _configure_iris_page,
+    _GEVWebEnginePage,
+    _HudBrowserPage,
+    _SafeBrowserPage,
+    _ViewerPage,
 )
 
 _GEV_URL = "http://127.0.0.1:4173/?ui=panels"
@@ -151,16 +205,15 @@ _OS = platform.system()  # "Windows" | "Darwin" | "Linux"
 
 from core.hw_metrics import HardwareMetricsService as _SysMetrics
 from ui_components.theme import (
-    C,
-    DEFAULT_UI_COLOR,
     _HUE_LINKED,
     _PALETTE_DEFAULTS,
+    DEFAULT_UI_COLOR,
+    C,
     apply_ui_accent,
     current_palette,
     qcol,
     retheme_all_widgets,
 )
-
 
 _metrics: _SysMetrics | None = None
 _metrics_lock = threading.Lock()
@@ -322,8 +375,9 @@ class HudCanvas(QWidget):
 
     def _load_face(self, path: str):
         try:
-            from PIL import Image, ImageDraw
             import io
+
+            from PIL import Image, ImageDraw
             img = Image.open(path).convert("RGBA")
             sz  = min(img.size)
             img = img.resize((sz, sz), Image.LANCZOS)
@@ -3131,6 +3185,7 @@ class MainWindow(QMainWindow):
         """
         try:
             import math
+
             import PIL.Image
             import PIL.ImageDraw
             import PIL.ImageFilter
@@ -3232,7 +3287,7 @@ class MainWindow(QMainWindow):
         """
         # ── Option 1: pywin32 (pure Python COM, zero subprocess) ──────────
         try:
-            from win32com.client import Dispatch   # type: ignore
+            from win32com.client import Dispatch  # type: ignore
             sh = Dispatch("WScript.Shell")
             sc = sh.CreateShortCut(lnk)
             sc.TargetPath       = target
@@ -4088,6 +4143,7 @@ class MainWindow(QMainWindow):
     def _on_widget(self, spec: dict) -> None:
         """Slot — runs on Qt main thread. Dispatches widget specs to renderers."""
         import time as _t
+
         from core.widget_registry import registry
         from core.widget_renderers import ToastRenderer  # noqa: F401 — ensure registered
 
@@ -5301,8 +5357,8 @@ class JarvisUI:
             area:     'content' | 'overlay' | 'toast'
             priority: Higher = preferred when space is limited
         """
-        from core.widget_registry import registry
         import core.widget_renderers  # ensure renderers are registered  # noqa: F401
+        from core.widget_registry import registry
         spec = {
             "id": id, "type": type, "title": title,
             "payload": payload, "ttl": ttl, "area": area, "priority": priority,

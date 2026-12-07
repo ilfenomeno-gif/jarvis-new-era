@@ -96,7 +96,7 @@ def is_backend_available(backend: str) -> tuple[bool, str]:
             )
         except AttributeError:
             return True, "unverified: balance check unsupported by installed Tripo SDK"
-        except (asyncio.TimeoutError, TimeoutError):
+        except TimeoutError:
             return False, "Tripo balance check timed out"
         except Exception as exc:
             _LOG.info("Tripo balance preflight failed (%s)", type(exc).__name__)
@@ -219,7 +219,7 @@ def generate_model(prompt, key: str, models_dir: Path | None = None,
         client_factory = lambda k: tripo3d.TripoClient(api_key=k)  # noqa: E731
     try:
         return asyncio.run(_generate(prompt, key, models_dir, client_factory, timeout))
-    except (asyncio.TimeoutError, TimeoutError):
+    except TimeoutError:
         raise RuntimeError("Tripo generation timed out") from None
     except RuntimeError:
         raise

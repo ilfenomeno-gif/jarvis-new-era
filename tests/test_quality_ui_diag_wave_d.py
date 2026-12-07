@@ -6,8 +6,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pytest
-
 
 def test_hud_bridge_push_visemes_and_say_publishes_viseme_frames():
     from core.hud_bridge import HudBridge
@@ -81,6 +79,55 @@ def test_diagnostics_non_destructive_checks_read_only_and_secret_free(
     assert rc == 0
     assert "[OK] SQLite Health" in captured
     assert "sk-topsecret-never-print" not in captured
+
+
+def test_diagnostics_checks_runtime_dbs_wal_size_and_all_ports(tmp_path, monkeypatch):
+    import diagnostics
+
+    agent_db = tmp_path / "data" / "agent_os.db"
+    agent_db.parent.mkdir(parents=True)
+    with sqlite3.connect(agent_db) as conn:
+        conn.execute("CREATE TABLE t (x INTEGER)")
+
+    n8n_db = tmp_path / "n8n-data" / ".n8n" / "database.sqlite"
+    n8n_db.parent.mkdir(parents=True)
+    with sqlite3.connect(n8n_db) as conn:
+        conn.execute("CREATE TABLE t (x INTEGER)")
+    wal_file = Path(f"{n8n_db}-wal")
+    wal_file.write_bytes(b"\x00" * (3 * 1024 * 1024))
+    wal_mtime = wal_file.stat().st_mtime_ns
+    n8n_mtime = n8n_db.stat().st_mtime_ns
+
+    wf_db = tmp_path / "state" / "workflows.sqlite3"
+    wf_db.parent.mkdir(parents=True)
+    with sqlite3.connect(wf_db) as conn:
+        conn.execute("CREATE TABLE t (x INTEGER)")
+    monkeypatch.setenv("JARVIS_WORKFLOW_DB", str(wf_db))
+
+    summary = diagnostics.check_sqlite_health(tmp_path)
+    assert "agent_os.db:ok" in summary
+    assert "database.sqlite:ok(wal=3.0MB)" in summary
+    assert "workflows.sqlite3:ok" in summary
+    assert wal_file.stat().st_mtime_ns == wal_mtime
+    assert n8n_db.stat().st_mtime_ns == n8n_mtime
+
+    class _DummySock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def settimeout(self, _timeout):
+            pass
+
+        def connect_ex(self, _addr):
+            return 1
+
+    monkeypatch.setattr(diagnostics.socket, "socket", lambda *_a, **_k: _DummySock())
+    ports_out = diagnostics.check_local_ports()
+    for port in (8000, 8001, 8765, 8766, 8767, 8768, 4173):
+        assert f"{port}:free" in ports_out
 
 
 def test_ci_workflows_and_requirements_alignment():

@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -7,7 +7,7 @@ from core.scheduler import Scheduler
 
 
 def test_reminder_persisted_reloaded_and_fired_once(tmp_path):
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     path = tmp_path / "scheduled_tasks.json"
     scheduler = Scheduler(path)
     task = scheduler.add("reminder", "bere", "once", delay_minutes=10, now=now)
@@ -37,7 +37,7 @@ def test_daily_and_interval_reschedule(tmp_path):
 
 
 def test_failed_dispatch_remains_persisted(tmp_path):
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     path = tmp_path / "tasks.json"
     scheduler = Scheduler(path)
     task = scheduler.add("reminder", "bere", "once", delay_minutes=1, now=now)
@@ -62,6 +62,7 @@ def test_invalid_tasks_rejected(tmp_path):
 
 def test_briefing_combines_weather_news_and_tasks(monkeypatch):
     import json
+
     from actions import morning_briefing, web_search
     from memory import memory_manager
 
@@ -92,6 +93,7 @@ def test_briefing_combines_weather_news_and_tasks(monkeypatch):
 
 def test_briefing_marks_missing_and_unselected_sources(monkeypatch):
     import json
+
     from actions import morning_briefing
     from memory import memory_manager
 
@@ -111,6 +113,7 @@ def test_briefing_marks_missing_and_unselected_sources(monkeypatch):
 
 def test_briefing_fetches_only_selected_sources(monkeypatch):
     import json
+
     from actions import morning_briefing, web_search
     from memory import memory_manager
 
@@ -136,6 +139,7 @@ def test_briefing_fetches_only_selected_sources(monkeypatch):
 
 def test_briefing_requires_flag_consent_and_an_explicit_source(monkeypatch):
     import json
+
     from actions import morning_briefing
 
     monkeypatch.delenv(morning_briefing.FEATURE_FLAG, raising=False)
@@ -201,6 +205,7 @@ def test_scheduled_briefing_requires_consent_and_persists_selected_sources(
 
 def test_scheduled_reminder_reaches_ui_and_voice():
     import threading
+
     from main import JarvisLive
 
     done = threading.Event()
@@ -226,7 +231,7 @@ def test_scheduled_reminder_reaches_ui_and_voice():
 def test_background_scheduler_processes_due_task(tmp_path):
     import threading
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     path = tmp_path / "tasks.json"
     scheduler = Scheduler(path)
     scheduler.add("reminder", "bere", "once", delay_minutes=1, now=now - timedelta(minutes=2))
@@ -243,6 +248,7 @@ def test_background_scheduler_processes_due_task(tmp_path):
 
 def test_new_actions_are_discoverable_and_routed(monkeypatch):
     from pathlib import Path
+
     from core.action_loader import discover_actions
     from core.tool_router import ToolRouter
 

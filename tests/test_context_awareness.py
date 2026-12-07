@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import threading
 import ctypes
 import sys
-from datetime import datetime, timezone
+import threading
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 from actions import check_context
@@ -20,9 +20,10 @@ def test_busy_context_reflects_live_provider():
 
 
 def test_active_window_falls_back_to_win32_and_keeps_process_details(monkeypatch, caplog):
-    from core import context_awareness
     import psutil
     import win32process
+
+    from core import context_awareness
 
     def unavailable():
         raise ctypes.ArgumentError("window unavailable")
@@ -37,8 +38,9 @@ def test_active_window_falls_back_to_win32_and_keeps_process_details(monkeypatch
 
 
 def test_active_window_fallback_failure_is_silent(monkeypatch, caplog):
-    from core import context_awareness
     import pywintypes
+
+    from core import context_awareness
 
     monkeypatch.setitem(sys.modules, "pygetwindow", SimpleNamespace(getActiveWindow=lambda: None))
     def fail():
@@ -123,8 +125,8 @@ def test_voice_action_returns_only_safe_projection(monkeypatch):
 
 
 def test_provider_system_message_uses_current_context(monkeypatch):
-    from providers import engine_pipeline
     from core import context_awareness
+    from providers import engine_pipeline
 
     class FakeContext:
         def prompt_context(self):
@@ -179,7 +181,7 @@ def test_calendar_refreshes_on_401_and_finds_current_event(monkeypatch):
     responses = iter([Response(401), Response(200)])
     monkeypatch.setattr(jarvis_runtime, "get_runtime", lambda: SimpleNamespace(connectors=Connector()))
     monkeypatch.setattr(context_awareness.requests, "get", lambda *_args, **_kwargs: next(responses))
-    result = context_awareness._calendar(datetime(2026, 1, 1, 10, 30, tzinfo=timezone.utc))
+    result = context_awareness._calendar(datetime(2026, 1, 1, 10, 30, tzinfo=UTC))
     assert result == {"status": "ongoing", "title": "Privato", "minutes": 0}
     assert calls == [False, True]
 

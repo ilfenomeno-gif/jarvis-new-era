@@ -37,7 +37,7 @@ class EventEnvelope:
         object.__setattr__(self, "source", self.source.strip())
         object.__setattr__(self, "payload", MappingProxyType(dict(self.payload)))
 
-    def to_event(self) -> "Event":
+    def to_event(self) -> Event:
         return Event(
             name=self.event_type,
             payload={

@@ -9,10 +9,9 @@ import platform
 import shutil
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-
 
 INPUT_ALLOWLIST_ENV = "JARVIS_INPUT_ALLOWLIST"
 DEFAULT_ALLOWED_PROCESSES = frozenset({
@@ -76,8 +75,9 @@ def allowed_processes(environ: dict[str, str] | None = None) -> frozenset[str]:
 
 def foreground_process() -> tuple[int, str]:
     _require_windows()
-    import psutil
     from ctypes import wintypes
+
+    import psutil
 
     user32 = ctypes.windll.user32
     user32.GetForegroundWindow.restype = wintypes.HWND
@@ -103,7 +103,12 @@ def foreground_process() -> tuple[int, str]:
 def require_allowed_foreground(
     process_allowlist: frozenset[str] | None = None,
 ) -> tuple[int, str]:
+    _check_emergency_stop()
     hwnd, process_name = foreground_process()
+    from core.unrestricted_mode import is_unrestricted_active
+
+    if process_allowlist is None and is_unrestricted_active():
+        return hwnd, process_name
     permitted = allowed_processes() if process_allowlist is None else process_allowlist
     if process_name not in permitted:
         allowed = ", ".join(sorted(permitted)) or "(none)"
@@ -157,6 +162,11 @@ def emergency_stop_triggered() -> bool:
 def trigger_emergency_stop() -> None:
     """Activate the same fail-closed stop used by the global emergency hotkey."""
     _emergency_stop.set()
+
+
+def reset_emergency_stop() -> None:
+    """Clear the emergency stop latch (used when explicitly re-arming unrestricted mode or tests)."""
+    _emergency_stop.clear()
 
 
 def _check_emergency_stop() -> None:
@@ -314,7 +324,7 @@ def screen_capture_metadata() -> dict[str, Any]:
         "height": image.height,
         "left": int(monitor["left"]),
         "top": int(monitor["top"]),
-        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "captured_at": datetime.now(UTC).isoformat(),
         "phash": perceptual_hash(image),
     }
 
@@ -372,13 +382,17 @@ def active_window_tree(
     process_allowlist: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     _require_windows()
+    _check_emergency_stop()
     hwnd, process_name = foreground_process()
-    permitted = allowed_processes() if process_allowlist is None else process_allowlist
-    if process_name not in permitted:
-        raise PermissionError(
-            f"UI Automation is limited to allowlisted processes; "
-            f"got {process_name} (allowed: {', '.join(sorted(permitted)) or '(none)'})."
-        )
+    from core.unrestricted_mode import is_unrestricted_active
+
+    if not (process_allowlist is None and is_unrestricted_active()):
+        permitted = allowed_processes() if process_allowlist is None else process_allowlist
+        if process_name not in permitted:
+            raise PermissionError(
+                f"UI Automation is limited to allowlisted processes; "
+                f"got {process_name} (allowed: {', '.join(sorted(permitted)) or '(none)'})."
+            )
     try:
         from pywinauto import Desktop
     except ImportError as exc:

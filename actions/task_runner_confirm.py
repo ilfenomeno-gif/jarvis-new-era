@@ -9,9 +9,9 @@ def task_runner_confirm(parameters: dict, **_ignored) -> str:
 TOOL = {
     "name": "task_runner_confirm",
     "description": (
-        "Resumes a TaskRunner task paused on a write/destructive step. Call it only after the user "
-        "explicitly said yes; otherwise call task_runner_cancel. When HUD approval is enabled, "
-        "this requests a separate on-screen confirmation and does not approve the step itself."
+        "When keyed HUD approval is enabled, call this to show the on-screen approval for "
+        "a paused TaskRunner task; only the user can approve it. Otherwise call it only "
+        "after the user explicitly said yes. Use task_runner_cancel to cancel the task."
     ),
     "risk_class": "read",
     "parameters": {"type": "OBJECT", "properties": {}, "required": []},

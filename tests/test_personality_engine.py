@@ -101,6 +101,7 @@ def test_check_context_summarizes_tone_without_instructions_or_private_data(monk
 )
 def test_window_categories_use_local_classification(monkeypatch, process, title, expected):
     import sys
+
     from core.context_awareness import _window
 
     monkeypatch.setitem(sys.modules, "pygetwindow", SimpleNamespace(
@@ -118,6 +119,7 @@ def test_window_categories_use_local_classification(monkeypatch, process, title,
 
 def test_piper_uses_configured_speed_and_multiplier(monkeypatch):
     import sys
+
     from providers.tts_piper import PiperTTS
 
     configs = []
@@ -160,6 +162,7 @@ def test_pipeline_passes_speed_only_to_supported_tts(monkeypatch):
 
 def test_pipeline_speaks_with_non_introspectable_tts(monkeypatch):
     import inspect
+
     from providers.engine_pipeline import PipelineEngine
 
     class TTS:

@@ -44,6 +44,7 @@ def test_limits_thread_and_rejects_sensitive_data(tmp_path):
 def test_model_actions_do_not_expose_clipboard_content(monkeypatch, tmp_path):
     import sys
     from types import SimpleNamespace
+
     import actions._clipboard_actions as actions
 
     history = ClipboardIntelligence(path=tmp_path / "history.json", writer=lambda _: None)

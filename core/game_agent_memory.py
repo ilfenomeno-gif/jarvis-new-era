@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 from typing import Any
 
-
 _DISTANCE_RANK = {"far": 0, "mid": 1, "near": 2}
 _LANES = ("left", "center", "right")
 

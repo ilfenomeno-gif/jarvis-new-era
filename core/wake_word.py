@@ -18,6 +18,7 @@ selected with JARVIS_WAKE_WORD_MODEL and labeled with JARVIS_WAKE_WORD_PHRASE.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import queue
 import subprocess
@@ -193,6 +194,8 @@ class WakeWordDetector:
         self._running = False
         self._model = None
         self._ready = False
+        self._feed_errors = 0
+        self._dropped_frames = 0
         self._models = {WAKE_MODEL: "jarvis"}
         if IRIS_WAKE_MODEL:
             if Path(IRIS_WAKE_MODEL).stem.casefold() == Path(WAKE_MODEL).stem.casefold():
@@ -234,10 +237,8 @@ class WakeWordDetector:
     def stop(self) -> None:
         self._running = False
         # unblock the thread if it's waiting on the queue
-        try:
+        with contextlib.suppress(queue.Full):
             self._queue.put_nowait(None)
-        except Exception:
-            pass
         self._model = None
         self._ready = False
 
@@ -255,9 +256,9 @@ class WakeWordDetector:
             data = frame_int16[:, 0].copy() if getattr(frame_int16, "ndim", 1) > 1 else frame_int16.copy()
             self._queue.put_nowait(data)
         except queue.Full:
-            pass
+            self._dropped_frames += 1
         except Exception:
-            pass
+            self._feed_errors += 1
 
     def _loop(self) -> None:
         import numpy as np
@@ -286,8 +287,6 @@ class WakeWordDetector:
                 self._logger(f"Wake word: inference error — {e}")
 
     def _drain(self) -> None:
-        try:
+        with contextlib.suppress(queue.Empty):
             while True:
                 self._queue.get_nowait()
-        except Exception:
-            pass

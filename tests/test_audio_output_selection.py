@@ -108,6 +108,7 @@ def test_wasapi_probe_enables_rate_conversion(windows_audio, monkeypatch):
 
 def test_tts_uses_selected_output_and_wasapi_settings(monkeypatch):
     import numpy as np
+
     from core import tts
 
     calls = []
@@ -129,6 +130,7 @@ def test_tts_uses_selected_output_and_wasapi_settings(monkeypatch):
 
 def test_tts_wait_failure_reports_windows_error(monkeypatch, capsys):
     import numpy as np
+
     from core import tts
 
     monkeypatch.setattr(tts, "get_output_device", lambda: "")
@@ -146,6 +148,7 @@ def test_tts_wait_failure_reports_windows_error(monkeypatch, capsys):
 
 def test_vision_output_uses_selected_device(monkeypatch):
     import asyncio
+
     from actions import screen_processor
 
     calls = []

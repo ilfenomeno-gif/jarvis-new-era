@@ -1,4 +1,3 @@
-from pathlib import Path
 
 from actions import app_launcher
 from core.terminal_guard import TerminalGuard

@@ -6,7 +6,6 @@ import math
 import re
 from typing import Any
 
-
 _ACTIONS = {"edit_mode", "panel", "label", "board", "camera", "scene", "html"}
 _PANELS = {"header", "left", "info", "bar"}
 _ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}\Z")

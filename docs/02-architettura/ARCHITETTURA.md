@@ -112,8 +112,16 @@ direttamente il bus. Il bus è destinato a un singolo event loop.
 
 Comandi: «fai una ricerca approfondita su …», «delega al ricercatore …» e
 «scrivi ed esegui uno script per …» e «coordina gli agenti per …». L'ultimo
-può avviare ricerche web e script isolati in base al piano del modello; i
-sotto-task sono indipendenti e non condividono automaticamente i risultati.
+può avviare ricerche web e script isolati in base al piano del modello.
+I passaggi dichiarati dipendenti ricevono i risultati dei prerequisiti; se un
+prerequisito fallisce, i dipendenti vengono saltati e l'errore è visibile.
+Analista, debugger e critico usano il modello locale per esaminare il contesto
+disponibile, senza eseguire nuovi test: il critico segnala anche le informazioni
+mancanti. Il codice del coder resta nella UI e non è automaticamente disponibile
+alla revisione. Per questi tre ruoli senza azioni sul dispositivo è consentito
+un nuovo tentativo in caso di errore di connessione; il limite generale è due
+recuperi. Non si ritenta dopo timeout, perché il lavoro sottostante potrebbe
+ancora essere in corso, né si ritentano automaticamente ricerca o coder.
 I progressi appaiono nel log della UI.
 La ricerca invia l'argomento al motore di ricerca e scarica fino a cinque
 fonti pubbliche: non includere informazioni riservate nella richiesta. I
@@ -136,15 +144,57 @@ della sandbox; i comandi Docker generici rimangono bloccati.
 Codice e output sono mostrati nella UI locale, non restituiti al modello
 conversazionale. Le risorse del container e il tempo sono limitati; gli script
 che necessitano di rete, file host o librerie aggiuntive non sono supportati.
-In caso di errore 429/503 il coder ritenta quattro volte con pause di 1, 2,
-4 e 8 secondi. Il coder multi-agente locale non invia automaticamente il
+In caso di errore 429/503 il coder usa al massimo due recuperi: senza fallback
+ritenta due volte, con fallback ritenta una volta il modello primario e usa
+il secondo recupero per il fallback configurato. Il coder multi-agente locale non invia automaticamente il
 prompt al cloud: un fallback diverso deve essere configurato esplicitamente.
 Il coder Gemini già esistente prova invece `gemma-4-26b-a4b-it` dopo i
-quattro retry; entrambi i modelli sono servizi cloud.
+retry previsti dal limite; entrambi i modelli sono servizi cloud.
+
+### Memoria contestuale, alias e regole
+
+Per i messaggi testuali, JARVIS richiama fino a tre fatti persistenti associati
+alle parole significative delle chiavi. Il richiamo è lessicale, non una
+comprensione semantica completa; si disattiva con `JARVIS_CONTEXTUAL_MEMORY=0`.
+I fatti sono presentati come dati, non istruzioni, e possono essere inviati al
+modello configurato, anche cloud. Nella voce Live resta disponibile
+`recall_memory` per consultare i fatti su richiesta.
+
+La memoria oscura i pattern di credenziali riconoscibili e i valori associati
+a chiavi sensibili. Anche i dati precedenti sono filtrati in lettura; il file
+esistente viene riscritto solo al successivo salvataggio. I filtri non
+identificano ogni possibile segreto: non inserire credenziali nella memoria.
+
+Una associazione esplicita, per esempio «associa appunti progetto al file
+`C:\...`», può essere salvata tramite `remember_target_alias` senza aprire la
+risorsa. Servono entrambi i nomi nel messaggio corrente: app già trovata,
+gioco Steam/Epic installato, file esistente o URL HTTP(S) senza query né frammento. Al riutilizzo si
+riverificano destinazioni e guardrail; gli avvii di app mantengono le
+conferme previste. I giochi sono verificati tramite i manifest di installazione;
+non si memorizzano protocolli arbitrari.
+
+Il percorso `JARVIS_POLICY_PATH`, se impostato, seleziona il file delle
+regole; altrimenti viene usato il file canonico in
+`Downloads\Mark-LII-main\Mark-LII-main\regole e vincoli` quando presente,
+oppure quello del progetto. La scelta avviene all'avvio, il file viene letto
+prima di ogni strumento e la copia non selezionata non viene modificata.
+Se la cartella dell'installazione canonica esiste ma manca il suo file delle
+regole, l'avvio e gli strumenti sono bloccati invece di ripiegare sull'altra copia.
+`propose_rule_update` permette solo di aggiungere una riga riportata
+integralmente dall'utente, mostrando testo e percorso nel pannello di
+conferma. Anche con auto-approvazione attiva serve la conferma HUD; se il
+file cambia nel frattempo, l'aggiunta viene annullata. Dopo l'approvazione
+serve riavviare la sessione per aggiornare il prompt.
+
+Se un'app è stata avviata almeno tre volte nel contesto di sviluppo, dopo
+cinque minuti in un editor di codice può essere proposta una sola volta al
+giorno per processo. Il suggerimento non avvia nulla e rispetta pausa, focus,
+stato occupato e cooldown. Impostare `JARVIS_PROACTIVE_HABITS=0` per
+disabilitarlo.
 
 ### [FASE 1 COMPLETATA] Conferma HUD per azioni write/destructive
 
-`JARVIS_TASK_HUD_APPROVAL` è **OFF per default**; quando vale `1`, le azioni
+`JARVIS_TASK_HUD_APPROVAL` è **ON per default**; quando vale `1`, le azioni
 `write` e `destructive` passano da conferma HUD keyed sia nel TaskRunner sia
 nei dispatch diretti di ActionRegistry. Il tool `computer_control`, dichiarato
 nel dispatcher principale, usa lo stesso gate. `kill_process` e
@@ -162,6 +212,15 @@ secondi. Audit JSONL registra richiesta, decisione ed esecuzione con
 argomenti o contenuti delle note. Nei checkpoint TaskRunner restano solo
 identità, stato e nomi dei passi, non obiettivi, argomenti o risultati; non è
 implementato il recupero del piano dopo un riavvio.
+
+Per sequenze esplicite di `arrange_windows`, `move_window_to_monitor` e
+`restore_layout`, `task_runner_start` può usare `batch_confirmation=true`:
+un'unica conferma HUD keyed mostra azioni e argomenti consecutivi entro il
+limite del banner. Il piano e il contesto vengono ricontrollati; cambiamenti
+o errori interrompono l'esecuzione. Gli altri strumenti, inclusi comandi di
+sistema e operazioni distruttive, restano soggetti alle rispettive conferme.
+Le richieste HUD keyed non vengono approvate automaticamente, anche se
+`JARVIS_AUTO_APPROVE` è attivo.
 
 Verifica mockata:
 

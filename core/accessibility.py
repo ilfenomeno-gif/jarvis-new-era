@@ -10,9 +10,9 @@ from __future__ import annotations
 import ctypes
 import os
 import threading
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Callable, Mapping, Protocol
-
+from typing import Protocol
 
 ACCESSIBILITY_HOTKEYS_ENV = "JARVIS_ACCESSIBILITY_HOTKEYS"
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -202,8 +202,9 @@ class AccessibilityController:
             return False
         self.speak(f"Cerco l'elemento {target} sullo schermo.")
         try:
-            from actions.screen_processor import find_text
             import pyautogui
+
+            from actions.screen_processor import find_text
 
             match = find_text(target)
             if match is None:

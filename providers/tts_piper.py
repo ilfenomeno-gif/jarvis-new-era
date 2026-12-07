@@ -42,15 +42,18 @@ IT FOLLOWS THE LANGUAGE BEING SPOKEN, WITHOUT GUESSING AT IT
 from __future__ import annotations
 
 import asyncio
-import json
+import logging
 import threading
 import time
+from collections.abc import AsyncIterator
 from importlib.util import find_spec
 from pathlib import Path
-from typing import AsyncIterator, Optional
 
 from . import audio
 from .base import DEFAULT_CAPS, Field
+
+_log = logging.getLogger(__name__)
+
 
 def _voice_dir() -> Path:
     """Where downloaded voices live.
@@ -73,8 +76,8 @@ def _voice_dir() -> Path:
         probe.write_text("", encoding="utf-8")
         probe.unlink()
         return here
-    except Exception:
-        pass
+    except OSError as exc:
+        _log.debug("Piper local voices dir %s not writable: %s", here, type(exc).__name__)
 
     import os
     import platform
@@ -91,8 +94,8 @@ def _voice_dir() -> Path:
     fallback = root / "MarkAssistant" / "piper-voices"
     try:
         fallback.mkdir(parents=True, exist_ok=True)
-    except Exception:
-        pass
+    except OSError as exc:
+        _log.debug("Piper fallback voices dir %s failed: %s", fallback, type(exc).__name__)
     return fallback
 
 
@@ -105,7 +108,7 @@ _CATALOG_URL = ("https://huggingface.co/rhasspy/piper-voices/resolve/main/"
 # model reports its own rate and that is what gets used - assuming 22050 would
 # play a 16 kHz voice nine percent slow and sound like a worse model rather than
 # a bug.
-_catalog: Optional[dict] = None
+_catalog: dict | None = None
 _catalog_lock = threading.Lock()
 _voices: dict = {}          # model path -> loaded PiperVoice
 _voice_lock = threading.Lock()
@@ -162,8 +165,8 @@ def prefetch(on_ready=None) -> None:
         if on_ready:
             try:
                 on_ready()
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.warning("Piper prefetch on_ready callback failed: %s", type(exc).__name__)
 
     threading.Thread(target=work, daemon=True).start()
 

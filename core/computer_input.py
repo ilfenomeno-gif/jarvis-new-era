@@ -6,7 +6,7 @@ import math
 import random
 import re
 import time
-from typing import Callable
+from collections.abc import Callable
 
 InputDispatcher = Callable[[str, tuple[object, ...]], None]
 RandomDelay = Callable[[float, float], float]

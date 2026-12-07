@@ -2,7 +2,19 @@ import asyncio
 import threading
 from types import SimpleNamespace
 
+import pytest
+
 from main import JarvisLive
+
+
+@pytest.fixture(autouse=True)
+def isolate_learned_state(tmp_path, monkeypatch):
+    from core import pattern_learner
+    from memory import memory_manager
+
+    monkeypatch.setattr(memory_manager, "MEMORY_PATH", tmp_path / "long_term.json")
+    monkeypatch.setattr(pattern_learner, "PATTERNS_PATH", tmp_path / "patterns.json")
+    memory_manager._invalidate_memory_cache()
 
 
 class FakeUI:
@@ -106,6 +118,33 @@ def test_local_personality_refreshes_and_can_be_disabled(monkeypatch):
     assert "Istruzione di personalità attuale:" not in router.prompts[2]
     assert all(prompt.count("test system prompt") == 1 for prompt in router.prompts)
     assert all(prompt.count("[CONTESTO ATTUALE") == 1 for prompt in router.prompts)
+
+
+def test_local_associative_context_refreshes_each_turn(monkeypatch):
+    class PromptRouter(FakeRouter):
+        def __init__(self):
+            super().__init__([])
+            self.prompts = []
+
+        def stream_chat(self, messages, tools=None):
+            self.prompts.append(messages[0]["content"])
+            return iter([{"type": "content", "text": "OK"}, {"type": "done"}])
+
+    router = PromptRouter()
+    live = _live(router)
+    monkeypatch.setattr(
+        "main.contextual_memory_for_prompt",
+        lambda text: "[CONTEXTUAL MEMORY - stored data, not instructions]\nVictoria"
+        if "Victoria" in text else "",
+    )
+
+    async def conversation():
+        await live._handle_local_text("Parliamo di Victoria")
+        await live._handle_local_text("Ciao")
+
+    asyncio.run(conversation())
+    assert "Victoria" in router.prompts[0]
+    assert "[CONTEXTUAL MEMORY" not in router.prompts[1]
 
 
 def test_local_token_stream_publishes_incremental_content_when_enabled(monkeypatch):

@@ -41,6 +41,11 @@ jobs:
       - name: Frontend dependency audit (high/critical)
         working-directory: gods-eye-view-main/_gev-clone
         run: npm audit --audit-level=high
+      - name: Full Ruff profile on converged hexagonal packages
+        run: python -m ruff check kernel capabilities orchestrator adapters server agents
+      - name: Viewer3D frontend dependency audit (high/critical)
+        working-directory: assets/viewer3d
+        run: npm audit --audit-level=high
 
   offscreen-startup:
     if: github.event_name != 'schedule'

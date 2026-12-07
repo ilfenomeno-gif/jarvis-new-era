@@ -1,8 +1,8 @@
 import json
 from pathlib import Path
 
-from pptx import Presentation
 import pytest
+from pptx import Presentation
 
 from actions import deck_pipeline as deck_action
 from core.deck_pipeline import run_pipeline

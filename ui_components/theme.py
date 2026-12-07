@@ -77,6 +77,12 @@ def apply_ui_accent(accent_hex: str) -> bool:
     return True
 
 
+def reset_ui_accent() -> None:
+    """Restore all hue-linked palette tokens on C to their exact defaults."""
+    for key, hex_val in _PALETTE_DEFAULTS.items():
+        setattr(C, key, hex_val)
+
+
 def current_palette() -> dict[str, str]:
     """Return an immediate copy of the hue-linked colors on C."""
     return {k: getattr(C, k) for k in _HUE_LINKED}

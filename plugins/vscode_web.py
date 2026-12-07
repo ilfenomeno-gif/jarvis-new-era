@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from actions.browser_control import browser_control
 
-
 _CODE_SERVER_URL = "http://127.0.0.1:8080"
 
 PLUGIN = {

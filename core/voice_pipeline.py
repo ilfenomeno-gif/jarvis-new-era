@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 _DEFAULT_PROFILE_PATH = Path(__file__).resolve().parent.parent / "memory" / "voice_profile.json"
 _BYTES_PER_MS_24K = 48  # 24,000 Hz * 2 bytes (int16 mono) / 1000 ms
+_MAX_TARGET_LATENCY_MS = 1000
+_SOFT_REPRIME_MS = 96
 
 
 def _clamp_int(val: Any, lo: int, hi: int, default: int) -> int:
@@ -41,7 +44,7 @@ class VoiceProfileStore:
                 data = json.loads(self._path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
                     self.target_latency_ms = _clamp_int(
-                        data.get("target_latency_ms"), 80, 320, self.target_latency_ms
+                        data.get("target_latency_ms"), 80, _MAX_TARGET_LATENCY_MS, self.target_latency_ms
                     )
                     self.echo_tail_ms = _clamp_int(
                         data.get("echo_tail_ms"), 200, 550, self.echo_tail_ms
@@ -57,7 +60,7 @@ class VoiceProfileStore:
         with self._lock:
             if underruns > 0:
                 self.total_underruns += int(underruns)
-                self.target_latency_ms = min(320, self.target_latency_ms + 20)
+                self.target_latency_ms = min(_MAX_TARGET_LATENCY_MS, self.target_latency_ms + 100)
             elif peak_latency_ms > 0 and self.target_latency_ms > 90:
                 self.target_latency_ms = max(90, self.target_latency_ms - 5)
             return self.target_latency_ms
@@ -91,14 +94,16 @@ class AdaptiveJitterBuffer:
         self._data_ready = threading.Event()
         self._buf = bytearray()
         self._carry = b""
-        self._target_latency_ms = _clamp_int(target_latency_ms, 80, 320, 180)
-        self._max_bytes = max(chunk_bytes * 2, int(max_buffer_ms * _BYTES_PER_MS_24K))
+        self._target_latency_ms = _clamp_int(target_latency_ms, 80, _MAX_TARGET_LATENCY_MS, 180)
+        max_bytes = max(chunk_bytes * 2, int(max_buffer_ms * _BYTES_PER_MS_24K))
+        self._max_bytes = max_bytes - max_bytes % 2
         self._chunk_bytes = max(1024, int(chunk_bytes) - (int(chunk_bytes) % 2))
         self._primed = False
+        self._soft_reprime = False
         self._turn_done = False
+        self._generation = 0
         self.turn_underruns = 0
         self.peak_bytes = 0
-        self.dropped_overflow_bytes = 0
 
     @property
     def target_latency_ms(self) -> int:
@@ -107,27 +112,32 @@ class AdaptiveJitterBuffer:
 
     def set_target_latency_ms(self, ms: int) -> None:
         with self._lock:
-            self._target_latency_ms = _clamp_int(ms, 80, 320, self._target_latency_ms)
+            self._target_latency_ms = _clamp_int(ms, 80, _MAX_TARGET_LATENCY_MS, self._target_latency_ms)
 
-    def put(self, pcm_bytes: bytes) -> None:
-        if not pcm_bytes:
-            return
+    @property
+    def generation(self) -> int:
         with self._lock:
+            return self._generation
+
+    def put(self, pcm_bytes: bytes) -> int:
+        """Append what fits and return the number of input bytes accepted."""
+        if not pcm_bytes:
+            return 0
+        with self._lock:
+            accepted = min(len(pcm_bytes), self._max_bytes - len(self._buf) - len(self._carry))
+            if not accepted:
+                return 0
             if self._carry:
                 self._buf.extend(self._carry)
                 self._carry = b""
-            self._buf.extend(pcm_bytes)
+            self._buf.extend(pcm_bytes[:accepted])
             if len(self._buf) % 2:
                 self._carry = bytes((self._buf.pop(),))
-            if len(self._buf) > self._max_bytes:
-                excess = len(self._buf) - self._max_bytes
-                excess -= excess % 2
-                if excess > 0:
-                    del self._buf[:excess]
-                    self.dropped_overflow_bytes += excess
             if len(self._buf) > self.peak_bytes:
                 self.peak_bytes = len(self._buf)
-            self._data_ready.set()
+            if self._buf:
+                self._data_ready.set()
+            return accepted
 
     def mark_turn_done(self, done: bool = True) -> None:
         with self._lock:
@@ -141,7 +151,9 @@ class AdaptiveJitterBuffer:
             self._buf.clear()
             self._carry = b""
             self._primed = False
+            self._soft_reprime = False
             self._turn_done = False
+            self._generation += 1
             self._data_ready.clear()
             return dropped
 
@@ -196,11 +208,17 @@ class AdaptiveJitterBuffer:
         with self._lock:
             avail = len(self._buf)
             target_bytes = self._target_latency_ms * _BYTES_PER_MS_24K
+            prime_threshold = (
+                min(target_bytes, _SOFT_REPRIME_MS * _BYTES_PER_MS_24K)
+                if self._soft_reprime
+                else target_bytes
+            )
             is_onset = not self._primed
 
             if not self._primed:
-                if avail >= target_bytes or (self._turn_done and avail >= 2):
+                if avail >= prime_threshold or (self._turn_done and avail >= 2):
                     self._primed = True
+                    self._soft_reprime = False
                 else:
                     return b"\x00" * req, False, False
 
@@ -208,6 +226,7 @@ class AdaptiveJitterBuffer:
                 if not self._turn_done:
                     self.turn_underruns += 1
                     self._primed = False
+                    self._soft_reprime = True
                 self._data_ready.clear()
                 return b"\x00" * req, False, False
 
@@ -218,14 +237,24 @@ class AdaptiveJitterBuffer:
                     self._data_ready.clear()
                 return out, True, is_onset
 
-            # Partial buffer left: pad cleanly to exact req length
-            part = bytes(self._buf)
+            # Partial buffer left: fade out tail cleanly before zero-padding to avoid clicks
+            part = bytearray(self._buf)
             self._buf.clear()
             self._data_ready.clear()
             if not self._turn_done:
                 self.turn_underruns += 1
                 self._primed = False
-            return part + (b"\x00" * (req - len(part))), True, is_onset
+                self._soft_reprime = True
+                n_samples = len(part) // 2
+                fade = min(n_samples, 64)
+                if fade > 1:
+                    start_sample = n_samples - fade
+                    for idx in range(fade):
+                        byte_idx = (start_sample + idx) * 2
+                        sample = int.from_bytes(part[byte_idx : byte_idx + 2], "little", signed=True)
+                        scaled = int(sample * (fade - 1 - idx) / fade)
+                        part[byte_idx : byte_idx + 2] = scaled.to_bytes(2, "little", signed=True)
+            return bytes(part) + (b"\x00" * (req - len(part))), True, is_onset
 
     def finish_turn_metrics(self, profile: VoiceProfileStore | None = None) -> tuple[int, int]:
         """Reset turn counters and let VoiceProfileStore self-tune latency."""
@@ -235,6 +264,7 @@ class AdaptiveJitterBuffer:
             self.turn_underruns = 0
             self.peak_bytes = 0
             self._primed = False
+            self._soft_reprime = False
             self._turn_done = False
         if profile is not None:
             new_ms = profile.record_turn(underruns=underruns, peak_latency_ms=peak_ms)
@@ -252,9 +282,18 @@ class UiTelemetryDecoupler:
         self._last_level = -1.0
         self._lock = threading.Lock()
 
-    def push_level(self, ui: Any, level: float) -> bool:
+    def push_level(
+        self,
+        ui: Any,
+        level: float,
+        *,
+        dispatch: Callable[[Callable[[], None]], None] | None = None,
+    ) -> bool:
         now = time.monotonic()
         val = max(0.0, min(1.0, float(level)))
+        setter = getattr(ui, "set_audio_level", None)
+        if not callable(setter):
+            return False
         with self._lock:
             if (now - self._last_sent_at) < self._min_interval_s:
                 return False
@@ -262,9 +301,16 @@ class UiTelemetryDecoupler:
                 return False
             self._last_sent_at = now
             self._last_level = val
-        setter = getattr(ui, "set_audio_level", None)
-        if callable(setter):
+
+        def update_level() -> None:
             with suppress(Exception):
                 setter(val)
-                return True
-        return False
+
+        if dispatch is not None:
+            try:
+                dispatch(update_level)
+            except RuntimeError:
+                return False
+            return True
+        update_level()
+        return True

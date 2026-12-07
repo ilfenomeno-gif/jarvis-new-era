@@ -1,6 +1,6 @@
 import asyncio
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 from core.ambient_presence import AmbientPresence
@@ -39,7 +39,7 @@ def _due_store(tmp_path, now, text):
 
 def test_due_idea_is_emitted_once_within_24_hour_cooldown(monkeypatch, tmp_path):
     monkeypatch.setenv("JARVIS_IDEA_INCUBATOR", "1")
-    now = datetime(2026, 11, 20, 10, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 20, 10, tzinfo=UTC)
     wall_now = [now]
     store = IdeaIncubator(
         tmp_path / "ideas.json",
@@ -79,7 +79,7 @@ def test_focus_delivers_idea_only_to_local_ui(monkeypatch, tmp_path):
     from main import JarvisLive
 
     monkeypatch.setenv("JARVIS_IDEA_INCUBATOR", "1")
-    now = datetime(2026, 11, 20, 10, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 20, 10, tzinfo=UTC)
     store, _idea = _due_store(tmp_path, now, "Testo riservato dell'idea")
     context = Context(category="editor di codice")
     ambient = AmbientPresence(context)
@@ -126,7 +126,7 @@ def test_available_presence_speaks_generic_idea_reminder(monkeypatch, tmp_path):
     from main import JarvisLive
 
     monkeypatch.setenv("JARVIS_IDEA_INCUBATOR", "1")
-    now = datetime(2026, 11, 20, 10, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 20, 10, tzinfo=UTC)
     store, _idea = _due_store(tmp_path, now, "Testo non inviato al cloud")
     context = Context(category="relax")
     ambient = AmbientPresence(context)

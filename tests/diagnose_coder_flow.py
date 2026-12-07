@@ -50,13 +50,13 @@ def main_diagnosis() -> None:
     from contextlib import redirect_stdout
 
     trace("IMPORT: begin")
-    import actions.coder_agent as action
     import actions.code_helper as helper
-    import core.coder_agent as coder
+    import actions.coder_agent as action
     import core.action_loader as loader
+    import core.coder_agent as coder
     import core.confirm as confirm
-    from core.tool_router import ToolRouter
     import main
+    from core.tool_router import ToolRouter
 
     class TraceHandler(logging.Handler):
         def emit(self, record):

@@ -11,9 +11,7 @@ senza bisogno di un cron job o di un thread in background.
 
 from __future__ import annotations
 
-from pathlib import Path
-
-from plugins._plugin_utils import MEMORY_DIR, today_str, now_str, load_json, atomic_write_json
+from plugins._plugin_utils import MEMORY_DIR, atomic_write_json, load_json, now_str, today_str
 
 PLUGIN = {
     "name": "calorie_counter",

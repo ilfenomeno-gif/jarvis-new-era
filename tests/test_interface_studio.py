@@ -1,4 +1,3 @@
-import pytest
 
 from actions.interface_studio import TOOL, interface_studio
 

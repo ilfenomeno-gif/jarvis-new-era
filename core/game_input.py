@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import random
 import time
-from typing import Callable
+from collections.abc import Callable
 
 GameAction = str
 KeyDispatcher = Callable[[str], None]

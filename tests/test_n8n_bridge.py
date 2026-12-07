@@ -8,7 +8,6 @@ import json
 import pytest
 
 from actions import n8n_bridge as bridge
-from core import outcome
 
 
 class _FakeSecrets:

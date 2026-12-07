@@ -5,11 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any
 from urllib.parse import urlparse
 
 from core.fables_diagnoser import (
@@ -193,7 +194,7 @@ class FablesLiveExecutor:
     @staticmethod
     def _workflow_id(world: WorldModel, world_url: str) -> str:
         value = hashlib.sha256(
-            f"{world.id}\0{world_url}".encode("utf-8")
+            f"{world.id}\0{world_url}".encode()
         ).hexdigest()
         return f"fables_live_{value[:24]}"
 
@@ -313,7 +314,7 @@ class FablesLiveExecutor:
             )
 
         request_key = hashlib.sha256(
-            f"{request_page_url.strip()}\0{expected_world_url}\0{request_id}".encode("utf-8")
+            f"{request_page_url.strip()}\0{expected_world_url}\0{request_id}".encode()
         ).hexdigest()
         with self._connect() as connection:
             existing = connection.execute(

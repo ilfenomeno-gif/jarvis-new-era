@@ -7,9 +7,10 @@ browser automation, scraping, and unauthorized bots are intentionally absent.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Protocol
 
 from core.account_manager import AccountCredentials
 

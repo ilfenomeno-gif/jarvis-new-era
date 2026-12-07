@@ -19,7 +19,7 @@ try:
 except ImportError:  # pragma: no cover - psutil is always installed in desktop env
     psutil = None  # type: ignore[assignment]
 
-from PyQt6.QtCore import QPointF, QRect, QRectF, Qt, QThread, QTimer
+from PyQt6.QtCore import QPointF, QRect, QRectF, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QFont,
@@ -522,6 +522,8 @@ class NativeOrbitalCanvas(QWidget):
 class NativeJarvisHud(QWidget):
     """Hybrid-capable HUD: PyQt6 native chrome with optional HTML5 holographic center."""
 
+    _unrestrictedStatusSignal = pyqtSignal(dict)
+
     def __init__(
         self,
         *,
@@ -548,6 +550,8 @@ class NativeJarvisHud(QWidget):
         self._current_state = "LISTENING"
         self._chat_channel = "cockpit"
         self._last_chat_sig: dict[str, tuple[str, str]] = {}
+        self._unrestricted_unsub: Callable[[], None] | None = None
+        self._unrestrictedStatusSignal.connect(self.set_computer_status)
         enable_html = use_hybrid_html_center() if use_html_center is None else bool(use_html_center)
         self.html_center: HybridHtmlCenterView | None = None
 
@@ -616,6 +620,21 @@ class NativeJarvisHud(QWidget):
 
         # Mark-LVIII Single Tactical Header Bar
         self.m58_header = Mark58HeaderBar("JARVIS")
+        self.m58_header.unrestrictedToggled.connect(self._on_unrestricted_toggled)
+        self.m58_header.emergencyStopClicked.connect(self._on_emergency_stop_clicked)
+        try:
+            from core.unrestricted_mode import get_unrestricted_controller
+
+            ctrl = get_unrestricted_controller()
+            self.m58_header.set_computer_status(ctrl.state().to_dict())
+
+            def _relay_unrestricted_status(payload: dict[str, Any]) -> None:
+                with contextlib.suppress(RuntimeError):
+                    self._unrestrictedStatusSignal.emit(payload)
+
+            self._unrestricted_unsub = ctrl.register_status_listener(_relay_unrestricted_status)
+        except Exception:
+            self._unrestricted_unsub = None
         root.addWidget(self.m58_header)
         self._page_nav_buttons: dict[str, QPushButton] = {}
 
@@ -2081,6 +2100,42 @@ class NativeJarvisHud(QWidget):
         if self.html_center is not None:
             self.html_center.set_state(text)
 
+    def set_project_context(self, snapshot: dict[str, Any] | None) -> None:
+        if hasattr(self, "m58_header") and self.m58_header is not None:
+            self.m58_header.set_project_context(snapshot)
+
+    def set_computer_status(self, status: dict[str, Any] | None) -> None:
+        if hasattr(self, "m58_header") and self.m58_header is not None:
+            self.m58_header.set_computer_status(status)
+
+    def _on_unrestricted_toggled(self, enabled: bool) -> None:
+        try:
+            from core.unrestricted_mode import set_unrestricted
+
+            snap = set_unrestricted(bool(enabled), source="hud", persist=True)
+            if hasattr(self, "m58_header") and self.m58_header is not None:
+                self.m58_header.set_unrestricted_enabled(snap.enabled)
+            if hasattr(self, "_log_label") and self._log_label is not None:
+                self._log_label.setText(
+                    "Computer Use UNRESTRICTED ATTIVO · Kill-switch: Ctrl+Alt+Esc o STOP"
+                    if snap.enabled
+                    else "Computer Use in modalità standard protetta."
+                )
+        except Exception:
+            pass
+
+    def _on_emergency_stop_clicked(self) -> None:
+        try:
+            from core.unrestricted_mode import trigger_kill_switch
+
+            snap = trigger_kill_switch(reason="hud_stop_button")
+            if hasattr(self, "m58_header") and self.m58_header is not None:
+                self.m58_header.set_computer_status(snap.to_dict())
+            if hasattr(self, "_log_label") and self._log_label is not None:
+                self._log_label.setText("STOP EMERGENZA ATTIVATO · Computer Use arrestato.")
+        except Exception:
+            pass
+
     def set_plugins(self, items: list[dict[str, Any]] | list[str]) -> None:
         if not items:
             self._plugins_view.setPlainText("Nessun plugin attivo.")
@@ -2212,6 +2267,13 @@ class NativeJarvisHud(QWidget):
             self.open_system(None)
             self._log_label.setText("Iris · HUD attiva in primo piano.")
             return True
+        if action == "project_context":
+            self.set_project_context(kwargs.get("project") if isinstance(kwargs.get("project"), dict) else kwargs)
+            return True
+        if action in {"computer_status", "unrestricted_state"}:
+            payload = kwargs.get("status") if isinstance(kwargs.get("status"), dict) else kwargs
+            self.set_computer_status(payload)
+            return True
         if action in {"whiteboard", "study_board_open"}:
             self.set_active_page("whiteboard")
             return True
@@ -2299,6 +2361,11 @@ class NativeJarvisHud(QWidget):
 
     def stop_timers(self) -> None:
         self._stopped = True
+        unsub = getattr(self, "_unrestricted_unsub", None)
+        if callable(unsub):
+            with contextlib.suppress(Exception):
+                unsub()
+            self._unrestricted_unsub = None
         self._clock_timer.stop()
         self._tour_timer.stop()
         self._scenario_timer.stop()

@@ -37,6 +37,10 @@ ALLOWED = {
 STYLES = ("hologram", "blueprint", "realistic", "flat", "toon")
 HUD_STATES = frozenset({"idle", "listening", "thinking", "speaking", "error", "generating_3d"})
 MAX_PART_INFO = 200
+ALLOWED_EVENTS = frozenset(
+    {"modelLoaded", "modelRemoved", "activeModelChanged", "commandError", "screenshot"}
+)
+MAX_EVENT_BYTES = 64 * 1024
 
 MODELS_DIR = Path(__file__).resolve().parent.parent / "assets" / "viewer3d" / "models"
 SCREENSHOTS_DIR = Path.home() / "Pictures" / "JARVIS" / "3D"
@@ -196,6 +200,22 @@ def sanitize_hover(name, text) -> dict | None:
     if not isinstance(name, str) or not isinstance(text, str):
         return None
     return {"name": name.strip()[:60], "text": text.strip()[:300]}
+
+
+def parse_event(name: str, payload_json: str) -> tuple[str, dict] | None:
+    """Validate and decode a whitelisted QWebChannel event emitted by viewer.js."""
+    if not isinstance(name, str) or name not in ALLOWED_EVENTS or not isinstance(payload_json, str):
+        return None
+    max_len = ((MAX_SCREENSHOT_BYTES + 2) // 3) * 4 + 4096 if name == "screenshot" else MAX_EVENT_BYTES
+    if len(payload_json) > max_len:
+        return None
+    try:
+        payload = json.loads(payload_json)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return name, payload
 
 REGIONS = {
     "europe": (35.0, 72.0, -12.0, 40.0),

@@ -49,9 +49,10 @@ def test_avatar_off_by_default_on_by_face(qapp, tmp_path, monkeypatch):
 
 
 def test_declarative_skills_present():
-    from core.skills import SkillRegistry
-    from core.audit_log import AuditLog
     import tempfile
+
+    from core.audit_log import AuditLog
+    from core.skills import SkillRegistry
     tmp = Path(tempfile.mkdtemp())
     reg = SkillRegistry(Path("skills"), tmp / "state.json", AuditLog(tmp / "a.jsonl"))
     reg.load()

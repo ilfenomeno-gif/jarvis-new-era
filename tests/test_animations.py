@@ -16,7 +16,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication, QLabel, QWidget
 
 from core.animations import ScanlineOverlay, start_pulsing_glow
-from ui import HudCanvas, JarvisUI, MainWindow, _JARVIS_VISUAL_STATES
+from ui import _JARVIS_VISUAL_STATES, HudCanvas, JarvisUI, MainWindow
 
 
 @pytest.fixture

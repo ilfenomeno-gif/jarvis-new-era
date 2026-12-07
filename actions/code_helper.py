@@ -1,7 +1,6 @@
+import re
 import subprocess
 import sys
-import json
-import re
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -727,7 +726,7 @@ Be specific and actionable. If you see an error message, quote it exactly."""
         if cancel_signal is not None and cancel_signal.is_set():
             screenshot_path.unlink(missing_ok=True)
             return "Code helper operation cancelled."
-        print(f"[Code] ✅ Screen analysis complete")
+        print("[Code] ✅ Screen analysis complete")
 
         try:
             screenshot_path.unlink()

@@ -2,7 +2,6 @@ import re
 from html.parser import HTMLParser
 from pathlib import Path
 
-
 FIXTURES = Path(__file__).parent / "fixtures"
 
 

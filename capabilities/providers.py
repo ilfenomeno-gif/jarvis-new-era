@@ -6,8 +6,9 @@ on ``providers.*`` implementations.
 """
 from __future__ import annotations
 
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Optional, Protocol, Sequence
+from typing import Any, Protocol
 
 
 @dataclass
@@ -29,8 +30,8 @@ class ToolCall:
 
 @dataclass
 class ServerContent:
-    output_transcription: Optional[Transcription] = None
-    input_transcription: Optional[Transcription] = None
+    output_transcription: Transcription | None = None
+    input_transcription: Transcription | None = None
     turn_complete: bool = False
     interrupted: bool = False
 
@@ -39,31 +40,31 @@ class ServerContent:
 class Msg:
     """One event out of `Engine.receive()`, shaped like the SDK's own."""
 
-    data: Optional[bytes] = None
-    server_content: Optional[ServerContent] = None
-    tool_call: Optional[ToolCall] = None
+    data: bytes | None = None
+    server_content: ServerContent | None = None
+    tool_call: ToolCall | None = None
     session_resumption_update: Any = None
 
     @staticmethod
-    def audio(pcm: bytes) -> "Msg":
+    def audio(pcm: bytes) -> Msg:
         return Msg(data=pcm)
 
     @staticmethod
-    def said(text: str) -> "Msg":
+    def said(text: str) -> Msg:
         """What the assistant is saying — feeds the log AND the avatar's mouth."""
         return Msg(server_content=ServerContent(output_transcription=Transcription(text)))
 
     @staticmethod
-    def heard(text: str) -> "Msg":
+    def heard(text: str) -> Msg:
         """What the user said — feeds the log and the self-echo guard's clock."""
         return Msg(server_content=ServerContent(input_transcription=Transcription(text)))
 
     @staticmethod
-    def turn_end() -> "Msg":
+    def turn_end() -> Msg:
         return Msg(server_content=ServerContent(turn_complete=True))
 
     @staticmethod
-    def calls(items: Sequence[FunctionCall]) -> "Msg":
+    def calls(items: Sequence[FunctionCall]) -> Msg:
         return Msg(tool_call=ToolCall(list(items)))
 
 

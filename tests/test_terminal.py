@@ -1,8 +1,6 @@
 from pathlib import Path
 from types import SimpleNamespace
 
-import pytest
-
 from actions.terminal import (
     MAX_OUTPUT_LENGTH,
     TRUNCATION_MARKER,

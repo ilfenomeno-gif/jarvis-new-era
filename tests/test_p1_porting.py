@@ -124,8 +124,9 @@ def test_provider_defaults_and_missing_fields():
 
 # ── dashboard crypto ──────────────────────────────────────────────────────────
 def test_dashboard_key_derivation_and_gcm_roundtrip():
-    from dashboard.server import _derive_key, _decrypt
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    from dashboard.server import _decrypt, _derive_key
     key = _derive_key("TESTPAIR")
     assert len(key) == 32
     nonce = os.urandom(12)
@@ -134,8 +135,9 @@ def test_dashboard_key_derivation_and_gcm_roundtrip():
 
 
 def test_dashboard_gcm_rejects_tampered_ciphertext():
-    from dashboard.server import _derive_key, _decrypt
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    from dashboard.server import _decrypt, _derive_key
     key = _derive_key("TESTPAIR")
     nonce = os.urandom(12)
     raw = bytearray(nonce + AESGCM(key).encrypt(nonce, b"cmd", None))

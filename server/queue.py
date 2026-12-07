@@ -7,11 +7,12 @@ import logging
 import sqlite3
 import threading
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Literal
 
 from core.internal_workflow import default_database_path
 from core.sqlite_utils import open_sqlite

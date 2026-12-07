@@ -28,6 +28,7 @@ def test_italian_tts_normalization_strips_raw_urls_and_keeps_markdown_labels():
 ])
 def test_pipeline_sends_normalized_text_only_for_italian(language, expected):
     import asyncio
+
     from providers.engine_pipeline import PipelineEngine
 
     spoken = []
@@ -122,6 +123,7 @@ def test_wifi_italian_netsh_parses_ssid_not_bssid(monkeypatch):
 ])
 def test_close_app_checks_actual_process_name(monkeypatch, name, allowed):
     import sys
+
     from actions import computer_settings
     sent = []
     monkeypatch.setitem(sys.modules, "win32gui", SimpleNamespace(
@@ -141,8 +143,10 @@ def test_close_app_checks_actual_process_name(monkeypatch, name, allowed):
 
 
 def test_close_app_denies_unverifiable_process(monkeypatch):
-    import psutil
     import sys
+
+    import psutil
+
     from actions import computer_settings
     monkeypatch.setitem(sys.modules, "win32gui", SimpleNamespace(
         GetForegroundWindow=lambda: 77, IsWindow=lambda _: True))
@@ -156,9 +160,9 @@ def test_close_app_denies_unverifiable_process(monkeypatch):
 
 
 def test_private_local_voice_respects_silent_mode(monkeypatch):
+    from core import tts
     from main import JarvisLive
     from providers import audio, tts_system
-    from core import tts
 
     spoken = []
     played = []
@@ -179,6 +183,7 @@ def test_private_local_voice_respects_silent_mode(monkeypatch):
 def test_swap_places_both_windows(monkeypatch, layout):
     import os
     import sys
+
     from core import multi_monitor as module
 
     jarvis = {"hwnd": 11, "pid": os.getpid(), "left": 0, "top": 0, "width": 500, "height": 700}
@@ -204,6 +209,7 @@ def test_swap_places_both_windows(monkeypatch, layout):
 def test_swap_selects_largest_eligible_window_when_jarvis_is_active(monkeypatch):
     import os
     import sys
+
     from core import multi_monitor as module
 
     jarvis = {"hwnd": 11, "pid": os.getpid(), "left": 0, "top": 0, "width": 300, "height": 400}
@@ -227,6 +233,7 @@ def test_swap_selects_largest_eligible_window_when_jarvis_is_active(monkeypatch)
 def test_swap_restores_maximized_window_before_moving(monkeypatch):
     import os
     import sys
+
     from core import multi_monitor as module
 
     jarvis = {"hwnd": 11, "pid": os.getpid(), "left": 0, "top": 0, "width": 300, "height": 400}
@@ -251,6 +258,7 @@ def test_swap_restores_maximized_window_before_moving(monkeypatch):
 def test_swap_rolls_back_if_other_window_changes_owner(monkeypatch):
     import os
     import sys
+
     from core import multi_monitor as module
 
     jarvis = {"hwnd": 11, "pid": os.getpid(), "left": 0, "top": 0, "width": 500, "height": 700}
@@ -283,6 +291,7 @@ def test_window_swap_is_routed_for_user_requests(utterance):
 def test_close_app_confirmation_targets_original_window_not_hud(monkeypatch):
     import os
     import sys
+
     from actions import computer_settings
     from core import confirm, multi_monitor
 
@@ -318,6 +327,7 @@ def test_close_app_confirmation_targets_original_window_not_hud(monkeypatch):
 def test_close_app_refuses_jarvis_window(monkeypatch):
     import os
     import sys
+
     from actions import computer_settings
     from core import multi_monitor
 
@@ -333,6 +343,7 @@ def test_close_app_refuses_jarvis_window(monkeypatch):
 def test_close_app_real_confirmation_keeps_event_loop_running(monkeypatch):
     import asyncio
     import threading
+
     from actions import computer_settings
     from core import confirm
 

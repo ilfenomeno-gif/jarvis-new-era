@@ -110,6 +110,17 @@ def _group(name: str, keywords: str, tools: Iterable[str], prefixes: tuple = ())
 
 
 GROUPS: tuple[Group, ...] = (
+    _group(
+        "target_alias",
+        r"\b(?:chiama\w*|chiamer\w*|alias|soprannome|associa\w*|collega\w*|"
+        r"ricorda\w*|denomina\w*|associate|remember|nickname)\b",
+        {"remember_target_alias"},
+    ),
+    _group(
+        "rule_update",
+        r"\b(?:aggiungi|inserisci|salva|add|append)\b.*\b(?:regola|vincolo|rule|constraint)\b",
+        {"propose_rule_update"},
+    ),
     _group("agent_devops", r"\b(?:fixa|fix|risolvi|correggi)\b.*\bissue\b", {"fix_github_issue"}),
     _group("deep_research", r"\bricerca\s+approfondita\b", {"deep_research"}),
     _group("agent_coder", r"\b(?:scrivi|crea)\b.*\b(?:esegui|eseguire)\b.*\bscript\b",
@@ -135,7 +146,8 @@ GROUPS: tuple[Group, ...] = (
     _group("symbiosis_monitor", r"\b(?:monitor|scherm[oi]|finestr[ae]|layout|affianca|scambia|sostituisciti)\b|"
            r"\bsposta\s+jarvis\b.*\b(?:destra|sinistra)\b",
            {"get_active_monitor", "list_monitors", "move_window_to_monitor",
-            "arrange_windows", "save_layout", "restore_layout", "swap_active_window"}),
+            "arrange_windows", "save_layout", "restore_layout", "swap_active_window",
+            "task_runner_start", "task_runner_status", "task_runner_cancel", "task_runner_confirm"}),
     _group(
         "terminal_app_launch",
         r"\b(?:apri|aprimi|avvia|lancia|open|start)\b.*"
@@ -279,7 +291,7 @@ GROUPS: tuple[Group, ...] = (
             "accessibility_read_screen", "ada_computer_use", "automation_shortcuts",
             "computer_input", "computer_task", "computer_screenshot", "computer_click",
             "computer_type", "computer_move", "computer_key", "computer_stop",
-            "computer_use_loop", "screen_assistant"}),
+            "computer_use_loop", "screen_assistant", "unified_computer"}),
     _group("vision", r"ocr|uia|accessibilit|cattura|cambiamento sullo schermo|screen change|schermo|screen|camera|webcam|guarda|\bvedi|\blook|foto|immagine|screenshot|cosa c'?è",
            {"close_camera", "accessibility_read_screen",
             "computer_perception", "computer_read_screen", "computer_task",
@@ -292,7 +304,9 @@ GROUPS: tuple[Group, ...] = (
                 "debugger_agent", "browser_automation"}),
     _group("code", r"codice|\bcode\b|vscode|programm|script|\bbug|debug|python|funzion|repository|\brepo\b|\bgit\b|commit|svilupp|ricerc|research|\bcad\b|openscad|stampa 3d",
            {"vscode_agent", "vscode_control", "vscode_web", "code_helper", "dev_agent", "coder_agent", "debugger_agent", "file_processor",
-            "supervisor_agent", "research_agent", "ada_cad_printer", "llm_api_bridge", "terminal_assistant"}),
+            "supervisor_agent", "research_agent", "ada_cad_printer", "llm_api_bridge", "terminal_assistant", "project_brain"}),
+    _group("project_brain", r"\bproject\s*brain\b|\bprogetto\s+attivo\b|\bworkspace\b|\bpinna\b|\bunpin\b|\bbranch\b|\brollback\b",
+           {"project_brain"}),
     _group("home", r"\bluce\b|\bluci\b|lampad|\bpresa\b|termostat|\bcasa\b|smart|kasa|\blight",
            {"kasa_smart_home", "smart_device_control"}),
     _group("music", r"spotify|music|canzon|\bplay\b|pausa|brano|playlist|album",
@@ -307,7 +321,9 @@ GROUPS: tuple[Group, ...] = (
     _group("terminal_assistant", r"\b(?:trova|trovami|cerca|cercami)\s+(?:il\s+|un\s+|i\s+|dei\s+)?(?:file|eseguibil)|programma\s+python|script\s+python|eseguibile|where\.exe",
            {"terminal_assistant"}),
     _group("cua_driver", r"\bcua\b|\bcua[- ]driver\b|usa\s+(?:la\s+)?calcolatrice|calcolatrice|blocco\s+note|notepad|\bpaint\b|controlla\s+(?:l['’]\s*)?app|in\s+background|use\s+(?:the\s+)?calculator",
-           {"cua_driver", "agent_os"}),
+           {"cua_driver", "agent_os", "unified_computer"}),
+    _group("unified_computer", r"\bunrestricted\b|\bmodalit[aà]\s+illimitata\b|\briprendi\s+run\b|\bunified\s+computer\b|\bblender\b|\bobs\b|\bphotoshop\b",
+           {"unified_computer", "cua_driver"}),
     _group("game_launcher", r"\bgiochi?\b|\bgame\b|\bgames\b|\bsteam\b|\bepic\b|\bck3\b|crusader|steamapps|giocare|\bgioca\b|[\w ]+\.exe\b",
            {"game_launcher"}),
     _group("agent_os", r"agent\s*os|agente\s+os|memoria\s+(?:dei\s+)?task|riprendi\s+(?:il\s+)?task|policy\s+di\s+sicurezza",

@@ -9,6 +9,37 @@ import pytest
 from actions import browser_control as browser_control_module
 
 
+def test_native_browser_search_preserves_special_characters(monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+
+    opened = []
+    monkeypatch.setattr(browser_control_module._registry, "has", lambda _browser: False)
+    monkeypatch.setattr(
+        browser_control_module, "_open_native",
+        lambda url, _browser: opened.append(url) or "Opened browser",
+    )
+    browser_control_module.browser_control({
+        "action": "search", "query": "C++ & Python # guida",
+    })
+    assert parse_qs(urlsplit(opened[0]).query) == {"q": ["C++ & Python # guida"]}
+
+
+def test_automated_browser_search_preserves_special_characters():
+    import asyncio
+    from urllib.parse import parse_qs, urlsplit
+
+    urls = []
+    session = browser_control_module._BrowserSession("chrome")
+
+    async def go_to(url):
+        urls.append(url)
+        return "Opened"
+
+    session.go_to = go_to
+    asyncio.run(session.search("C++ & Python # guida"))
+    assert parse_qs(urlsplit(urls[0]).query) == {"q": ["C++ & Python # guida"]}
+
+
 @pytest.fixture
 def desktop_mocks(monkeypatch):
     calls = []

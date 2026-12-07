@@ -36,7 +36,7 @@ def run(parameters: dict, **kwargs) -> str:
 
     return confirm_request(
         key="ada_computer_use",
-        title=f"Autorizza Automazione Schermo",
+        title="Autorizza Automazione Schermo",
         detail=f"Ada sta per eseguire autonomamente: '{task}'. Confermare?",
         run=do_autonomous_run
     )

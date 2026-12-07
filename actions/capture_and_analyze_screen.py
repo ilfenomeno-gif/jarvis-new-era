@@ -242,9 +242,9 @@ def _run_isolated(parameters, player, *, worker=None, timeout=None):
 
 
 def _capture_and_analyze_screen(parameters: dict | None, player) -> str:
+    import httpx
     from google import genai
     from google.genai import types
-    import httpx
 
     from actions.screen_processor import (
         GEMINI_VISION_MODEL,
@@ -420,6 +420,17 @@ def _capture_and_analyze_screen(parameters: dict | None, player) -> str:
             if unavailable:
                 print(f"[Vision] Modello principale non disponibile; provo {GEMMA_VISION_MODEL}.")
                 time.sleep(4)
+                is_fallback = True
+                continue
+            not_found = (
+                str(status) in {"404", "NOT_FOUND"}
+                or getattr(exc, "status", None) == "NOT_FOUND"
+                or (isinstance(error_details, dict) and error_details.get("status") == "NOT_FOUND")
+                or "NOT_FOUND" in details.upper()
+                or bool(re.search(r"\b404\b", details))
+            )
+            if not_found and not is_fallback:
+                print(f"[Vision] Modello {model} non trovato (404); provo {GEMMA_VISION_MODEL}.")
                 is_fallback = True
                 continue
             if transient:

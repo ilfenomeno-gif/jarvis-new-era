@@ -704,10 +704,34 @@ const pointer = new THREE.Vector2();
 const hover = { x: 0, y: 0, pending: false, last: 0, rays: 0, name: "", text: "" };
 const RAY_INTERVAL_MS = 50;
 
-// Hover events reach Python through QWebChannel (see ViewerBridge in ui.py).
+// Hover and lifecycle events reach Python through QWebChannel (see ViewerBridge in ui_components/hud_host.py).
 let bridge = null;
+const pendingEvents = [];
+const MAX_PENDING_EVENTS = 32;
+function emitEvent(name, payload) {
+  let serialized = "{}";
+  try {
+    serialized = JSON.stringify(payload && typeof payload === "object" ? payload : {});
+  } catch (_err) {
+    serialized = "{}";
+  }
+  if (bridge && typeof bridge.onEvent === "function") {
+    bridge.onEvent(String(name), serialized);
+    return;
+  }
+  if (pendingEvents.length >= MAX_PENDING_EVENTS) pendingEvents.shift();
+  pendingEvents.push([String(name), serialized]);
+}
 if (window.qt && window.qt.webChannelTransport && typeof QWebChannel !== "undefined") {
-  new QWebChannel(window.qt.webChannelTransport, (channel) => { bridge = channel.objects.bridge || null; });
+  new QWebChannel(window.qt.webChannelTransport, (channel) => {
+    bridge = channel.objects.bridge || null;
+    if (bridge && typeof bridge.onEvent === "function") {
+      while (pendingEvents.length) {
+        const [evName, evJson] = pendingEvents.shift();
+        bridge.onEvent(evName, evJson);
+      }
+    }
+  });
 }
 function emitHover(name, text) {
   if (bridge) bridge.onHover(String(name), String(text));
@@ -1048,6 +1072,18 @@ window.jarvisViewer = {
   setControls(active) {
     state.controlsOn = !!active;
     syncControls();
+  },
+  onEvent(name, payload) {
+    emitEvent(name, payload);
+  },
+  screenshot() {
+    if (!renderer) {
+      emitEvent("commandError", { command: "screenshot", message: "WebGL renderer is not available" });
+      return;
+    }
+    renderClippedScene();
+    const dataUrl = renderer.domElement.toDataURL("image/png");
+    emitEvent("screenshot", { dataUrl });
   },
   getState() {
     return {

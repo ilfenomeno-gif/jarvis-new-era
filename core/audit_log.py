@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 _SENSITIVE_MARKERS = ("token", "secret", "password", "authorization", "api_key", "apikey")
@@ -56,7 +56,7 @@ class AuditLog:
         if decision not in {
             "request", "approved", "denied", "expired", "unavailable",
             "rejected", "context_changed", "execution_started", "executed",
-            "execution_failed",
+            "execution_failed", "unrestricted_auto",
         }:
             raise ValueError("Invalid confirmation decision")
         entry = {
@@ -64,7 +64,7 @@ class AuditLog:
             "step_id": step_id,
             "action": action,
             "decision": decision,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(UTC).isoformat(),
             "context_hash": context_hash,
         }
         with self._lock:

@@ -2,6 +2,7 @@
 
 Steps are {"tool", "args"} (optionally "fallback": another step, used when the tool fails).
 `read` actions run back to back; `write` and `destructive` steps pause for confirmation.
+An optional keyed approval can cover a bounded group of window-layout actions.
 An optional keyed HUD gate makes the user's approval independent of the model.
 """
 from __future__ import annotations
@@ -20,6 +21,9 @@ from pathlib import Path
 from core.audit_log import AuditLog
 
 MAX_STEPS = 12
+_BATCH_WINDOW_ACTIONS = frozenset({
+    "arrange_windows", "move_window_to_monitor", "restore_layout",
+})
 _RISK_ORDER = {"read": 0, "write": 1, "destructive": 2}
 _LOG = logging.getLogger(__name__)
 _AUDIT_PATH = Path(__file__).resolve().parent.parent / "config" / "audit.jsonl"
@@ -62,6 +66,10 @@ class TaskRunner:
         self._approved_details: str | None = None
         self._approved_context_hash: str | None = None
         self._approved_window_hash: str | None = None
+        self._batch_confirmation = False
+        self._approved_batch: dict[int, str] = {}
+        self._batch_context_hash: str | None = None
+        self._batch_window_hash: str | None = None
 
     def _save(self) -> None:
         """Atomically serialise the task so it can be inspected/resumed after a crash."""
@@ -87,10 +95,14 @@ class TaskRunner:
                     _LOG.error("TaskRunner checkpoint write failed (%s)", type(exc).__name__)
 
     # ---- public API -------------------------------------------------
-    def start(self, objective: str, steps=None) -> str:
+    def start(self, objective: str, steps=None, *, batch_confirmation: bool = False) -> str:
         with self._lock:
             if self.status in ("running", "awaiting_confirmation"):
                 return "A task is already active. Use task_runner_status, or task_runner_cancel first."
+            if not isinstance(batch_confirmation, bool):
+                return "Invalid plan: batch_confirmation must be a boolean."
+            if batch_confirmation and not self._require_hud_approval:
+                return "Invalid plan: batch confirmation requires keyed HUD approval."
             plan = steps if steps else plan_for(objective)
             try:
                 plan = self._normalise(plan)
@@ -101,6 +113,7 @@ class TaskRunner:
                         "(a list of {tool, args}) or run the tools one by one.")
             self._reset()
             self.objective, self.steps, self.status = objective, plan, "running"
+            self._batch_confirmation = batch_confirmation
             self._run_id = uuid.uuid4().hex
             run_id = self._run_id
             self._save()
@@ -160,8 +173,17 @@ class TaskRunner:
             title = f"Approve task step: {action}"
             rejection_reason = None
             try:
-                approved = self._approval_details(step)
+                batch = self._approval_batch(index)
+                if len(batch) > 1:
+                    approved = json.dumps(
+                        {"steps": [json.loads(detail) for detail in batch.values()]},
+                        ensure_ascii=False, sort_keys=True,
+                    )
+                    title = "Approve window layout steps"
+                else:
+                    approved = self._approval_details(step)
             except ValueError as exc:
+                batch = {}
                 approved = ""
                 rejection_reason = str(exc)
             context_hash = hashlib.sha256(
@@ -217,16 +239,24 @@ class TaskRunner:
                 if (self._run_id != run_id or self.status != "awaiting_confirmation"
                         or self.index != index):
                     return "Task changed; no action was executed."
+                if any(i >= len(self.steps) for i in batch):
+                    return "Task changed; no action was executed."
                 try:
-                    current = self._approval_details(self.steps[index])
+                    current_batch = {
+                        i: self._approval_details(self.steps[i]) for i in batch
+                    }
                 except ValueError:
                     return "Task changed; no action was executed."
-                if current != approved:
+                if current_batch != batch:
                     return "Task changed; no action was executed."
                 self.steps[index]["confirmed"] = True
-                self._approved_details = approved
+                self._approved_details = batch[index]
                 self._approved_context_hash = context_hash
                 self._approved_window_hash = context_at_request
+                if len(batch) > 1:
+                    self._approved_batch = batch
+                    self._batch_context_hash = context_hash
+                    self._batch_window_hash = context_at_request
                 self.status = "running"
                 self._save()
             self._go(run_id)
@@ -256,11 +286,31 @@ class TaskRunner:
             )
         return response
 
+    def _approval_batch(self, index: int) -> dict[int, str]:
+        from core.confirm import HUD_DETAIL_LIMIT
+
+        step = self.steps[index]
+        details = self._approval_details(step)
+        batch = {index: details}
+        if not self._batch_confirmation or step["risk"] != "write" or step["tool"] not in _BATCH_WINDOW_ACTIONS:
+            return batch
+        for i in range(index + 1, len(self.steps)):
+            following = self.steps[i]
+            if following["risk"] != "write" or following["tool"] not in _BATCH_WINDOW_ACTIONS:
+                break
+            detail = self._approval_details(following)
+            candidate = [json.loads(item) for item in (*batch.values(), detail)]
+            if len(json.dumps({"steps": candidate}, ensure_ascii=False, sort_keys=True)) > HUD_DETAIL_LIMIT:
+                break
+            batch[i] = detail
+        return batch
+
     def cancel(self) -> str:
         with self._lock:
             if self.status not in ("running", "awaiting_confirmation"):
                 return "No active task to cancel."
             self._run_id = None  # invalidates any thread still working on this run
+            self._approved_batch.clear()
             self.status = "cancelled"
             for step in self.steps[self.index:]:
                 if step["state"] in ("pending", "awaiting_confirmation"):
@@ -283,8 +333,16 @@ class TaskRunner:
                 lines.append(f"{i}. {step['tool']} [{step['state']}]{detail}")
             if self.status == "awaiting_confirmation":
                 step = self.steps[self.index]
-                lines.append(f"Waiting for the user's OK before running {step['tool']} ({step['risk']}). "
-                             "Ask them, then call task_runner_confirm (or task_runner_cancel).")
+                if self._require_hud_approval:
+                    lines.append(
+                        f"Call task_runner_confirm to show the keyed HUD approval for "
+                        f"{step['tool']} ({step['risk']}); the user must approve it on the HUD."
+                    )
+                else:
+                    lines.append(
+                        f"Waiting for the user's OK before running {step['tool']} ({step['risk']}). "
+                        "Ask them, then call task_runner_confirm (or task_runner_cancel)."
+                    )
             return "\n".join(lines)
 
     def snapshot(self) -> dict[str, int | str]:
@@ -394,6 +452,16 @@ class TaskRunner:
                         step["state"], step["result"], self.status = "failed", str(exc), "failed"
                         self._save()
                         return
+                    if self.index in self._approved_batch:
+                        if details != self._approved_batch[self.index]:
+                            step["state"], step["result"], self.status = "failed", "Approved step changed.", "failed"
+                            self._approved_batch.clear()
+                            self._save()
+                            return
+                        step["confirmed"] = True
+                        self._approved_details = details
+                        self._approved_context_hash = self._batch_context_hash
+                        self._approved_window_hash = self._batch_window_hash
                     if step["confirmed"] and details != self._approved_details:
                         step["state"], step["result"], self.status = "failed", "Approved step changed.", "failed"
                         self._save()
@@ -406,14 +474,24 @@ class TaskRunner:
                     return
                 step["state"] = "running"
                 self._save()
-            self._run_step(step, run_id, candidate)
+            try:
+                self._run_step(step, run_id, candidate)
+            except (OSError, ValueError) as exc:
+                _LOG.exception("Task step could not be recorded or executed")
+                step["state"] = "failed"
+                step["result"] = (
+                    f"Task step failed ({type(exc).__name__}); "
+                    "check whether the action ran before retrying."
+                )
             with self._lock:
                 if self._run_id != run_id:
                     return
                 if step["state"] == "failed":
+                    self._approved_batch.clear()
                     self.status = "failed"
                     self._save()
                     return
+                self._approved_batch.pop(self.index, None)
                 self.index += 1
                 self._approved_details = None
                 self._approved_context_hash = None
@@ -451,28 +529,28 @@ class TaskRunner:
                 )
             try:
                 if is_approved_write:
-                    result = str(self._registry.run_after_approval(
+                    outcome = self._registry.run_after_approval(
                         candidate["tool"], args, self._ctx(),
-                    ))
-                else:
-                    result = str(self._registry.run(candidate["tool"], args, self._ctx()))
-            except Exception as exc:
-                if is_approved_write:
-                    self._audit.record_confirmation(
-                        task_id=run_id, step_id=str(self.index), action=candidate["tool"],
-                        decision="execution_failed",
-                        context_hash=self._approved_context_hash or "",
                     )
+                else:
+                    outcome = self._registry.run(candidate["tool"], args, self._ctx())
+            except Exception as exc:
+                failed = True
                 result = f"Tool '{candidate['tool']}' failed: {exc}"
             else:
-                if is_approved_write:
-                    self._audit.record_confirmation(
-                        task_id=run_id, step_id=str(self.index), action=candidate["tool"],
-                        decision="executed",
-                        context_hash=self._approved_context_hash or "",
-                    )
+                result = str(outcome)
+                failed = (
+                    (isinstance(outcome, dict) and outcome.get("ok") is False)
+                    or result.startswith(_FAIL_PREFIXES)
+                )
+            if is_approved_write:
+                self._audit.record_confirmation(
+                    task_id=run_id, step_id=str(self.index), action=candidate["tool"],
+                    decision="execution_failed" if failed else "executed",
+                    context_hash=self._approved_context_hash or "",
+                )
             step["result"] = result
-            if not result.startswith(_FAIL_PREFIXES):
+            if not failed:
                 step["state"] = "done"
                 return
         step["state"] = "failed"

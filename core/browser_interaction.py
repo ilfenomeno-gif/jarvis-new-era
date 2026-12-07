@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
-
 
 _KEY_ALIASES = {
     "up": "ArrowUp",

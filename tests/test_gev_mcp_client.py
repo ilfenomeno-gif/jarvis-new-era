@@ -13,14 +13,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core import plugin_loader
 from core.plugin_loader import PluginRecord, PluginRegistry
+from plugins import gev_plugin
 from plugins._gev_mcp_client import (
     McpClientError,
     McpStdioClient,
     to_gemini_schema,
     tool_result_text,
 )
-from plugins import gev_plugin
-
 
 _END = object()
 

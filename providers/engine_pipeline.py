@@ -47,7 +47,8 @@ import json
 import re
 import sys
 import time
-from typing import Any, AsyncIterator, Optional
+from collections.abc import AsyncIterator
+from typing import Any
 
 from opentelemetry import trace
 from opentelemetry.trace import Tracer
@@ -142,15 +143,15 @@ class PipelineEngine:
         # main.py already built for the Live session — same prompt, same tools,
         # same identity, same memory. Nothing is composed twice.
         self._system = ""
-        self._tools: Optional[list] = None
+        self._tools: list | None = None
         self._declarations: list = []
         if config is not None:
             self._read_config(config)
 
         self._history: list[dict] = []
         self._queue: asyncio.Queue = asyncio.Queue()
-        self._gen: Optional[asyncio.Task] = None
-        self._speaking_task: Optional[asyncio.Task] = None
+        self._gen: asyncio.Task | None = None
+        self._speaking_task: asyncio.Task | None = None
         self._speak_cancel_evt = asyncio.Event()
         self._closed = False
         # Tool calls handed out and not yet answered. A model that emits two
@@ -242,7 +243,16 @@ class PipelineEngine:
         if context:
             system = system + "\n\nStato più recente:\n" + context
         msgs = [{"role": "system", "content": system}] if system else []
-        return msgs + self._trimmed()
+        trimmed = self._trimmed()
+        timing = getattr(self, "_timing", None)
+        if timing is not None:
+            timing["prompt"] = (
+                f"[PROMPT] system={len(system)} context={len(context or '')} "
+                f"personality={len(personality or '')} "
+                f"history={sum(len(str(m.get('content', ''))) for m in trimmed)}"
+                f" msgs={len(trimmed)}"
+            )
+        return msgs + trimmed
 
     def _trimmed(self) -> list[dict]:
         """The tail of the conversation that fits the budget.
@@ -770,6 +780,8 @@ class PipelineEngine:
             return f"[Pipeline]   {label:<7}{(secs or 0):>7.2f}s  {bar:<30}  {detail}"
 
         lines = ["[Pipeline] -- turn " + "-" * 52]
+        if t.get("prompt"):
+            lines.append("[Pipeline]   " + t["prompt"])
         total = 0.0
         if "stt" in t:
             total += t["stt"]
@@ -844,8 +856,8 @@ class PipelineEngine:
             kept = [p["text"] for p in content if p.get("type") == "text"]
             dropped = len(content) - len(kept)
             if dropped:
-                kept.append(f"[an image was attached; this model cannot see "
-                            f"images, so it was not included]")
+                kept.append("[an image was attached; this model cannot see "
+                            "images, so it was not included]")
             return "\n".join(kept)
         return content
 
@@ -1277,7 +1289,7 @@ def _stringify(value: Any) -> str:
         return str(value)
 
 
-def _parse_prompt_call(text: str, known: set[str]) -> Optional[FunctionCall]:
+def _parse_prompt_call(text: str, known: set[str]) -> FunctionCall | None:
     """A tool call out of a prompt-mode model's reply.
 
     The model was asked for {"tool": ..., "args": {...}} and nothing else, and
@@ -1304,6 +1316,7 @@ def _parse_prompt_call(text: str, known: set[str]) -> Optional[FunctionCall]:
 def _make(cfg: dict) -> PipelineEngine:
     """Built from the ids stored in the panel, resolved through the registry."""
     from memory.config_manager import get_provider_config
+
     from . import registry
 
     def part(slot: str):

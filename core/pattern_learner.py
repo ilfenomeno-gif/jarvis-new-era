@@ -7,7 +7,7 @@ import os
 import re
 import tempfile
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 PATTERNS_PATH = Path(__file__).resolve().parent.parent / "memory" / "learned_patterns.json"
@@ -21,6 +21,8 @@ HINT_HEADER = "[LEARNED PREFERENCES]\n"
 
 _lock = threading.RLock()
 _CONTEXTS = {
+    "coding": re.compile(r"\b(programmazion\w*|programm\w*|svilupp\w*|codice|coding|developer|code)\b", re.I),
+    "gaming": re.compile(r"\b(gioco|giochi|gaming|videogioch\w*|steam|epic)\b", re.I),
     "auto": re.compile(r"\b(auto|macchina|macchine|automobile|automobili|car|cars|vehicle|vehicles)\b", re.I),
     "sedia": re.compile(r"\b(sedia|sedie|chair|chairs)\b", re.I),
     "mela": re.compile(r"\b(mela|mele|apple|apples)\b", re.I),
@@ -195,7 +197,7 @@ def extract_patterns(observations: list[dict] | dict) -> list[dict]:
     with _lock:
         patterns = _load_patterns()
         by_id = {pattern["id"]: pattern for pattern in patterns}
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        now = datetime.now(UTC).isoformat(timespec="seconds")
         updated = []
         for pattern_type, context, observation in normalized:
             pattern_id = _pattern_id(pattern_type, context, observation)

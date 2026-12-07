@@ -2,7 +2,6 @@
 Plugin: ADA CAD Printer — genera script CAD (OpenSCAD) e prepara modelli per la stampa 3D.
 """
 import os
-import subprocess
 from pathlib import Path
 
 PLUGIN = {

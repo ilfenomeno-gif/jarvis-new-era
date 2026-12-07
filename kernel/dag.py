@@ -112,8 +112,19 @@ class DAGTaskEngine:
         async def _run_node(node: DAGNode) -> Any:
             dep_results = {dep: results[dep] for dep in node.deps}
             async with semaphore:
-                outcome = node.fn(dep_results)
-                coro = outcome if inspect.isawaitable(outcome) else asyncio.to_thread(lambda: outcome)
+                if inspect.iscoroutinefunction(node.fn) or inspect.iscoroutinefunction(
+                    type(node.fn).__call__
+                ):
+                    coro = node.fn(dep_results)
+                else:
+
+                    async def _invoke_sync() -> Any:
+                        outcome = await asyncio.to_thread(node.fn, dep_results)
+                        if inspect.isawaitable(outcome):
+                            return await outcome
+                        return outcome
+
+                    coro = _invoke_sync()
                 if node.timeout_seconds is not None:
                     return await asyncio.wait_for(coro, timeout=node.timeout_seconds)
                 return await coro

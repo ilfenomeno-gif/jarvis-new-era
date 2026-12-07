@@ -6,7 +6,8 @@ import pytest
 from PIL import Image
 
 from actions import generate_3d_model as tool
-from core import image_input, local_3d_gen as gen
+from core import image_input
+from core import local_3d_gen as gen
 from tests.glb_helper import make_glb
 from tests.test_local_3d_gen import READY, line
 

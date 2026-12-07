@@ -11,9 +11,9 @@ import re
 import threading
 import time
 import unicodedata
+from collections.abc import Callable
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
-from typing import Callable
+from datetime import UTC, datetime, timedelta
 
 import requests
 
@@ -383,7 +383,7 @@ class ContextEngine:
     def record_activity(self, text: str) -> None:
         with self._lock:
             self._context["last_activity"] = {
-                "time": datetime.now(timezone.utc).isoformat(), "text": text,
+                "time": datetime.now(UTC).isoformat(), "text": text,
             }
 
     def get_context(self) -> dict:
@@ -395,6 +395,18 @@ class ContextEngine:
         hub = get_symbiosis_hub(start=False)
         if hub is not None:
             result["symbiosis"] = hub.get_context_summary()
+        try:
+            from core.project_brain import get_project_brain
+
+            snap = get_project_brain().get_snapshot(
+                window_title=str(result.get("window_title") or ""),
+                process_name=str(result.get("app_process") or ""),
+                probe_ports=False,
+            )
+            if snap is not None:
+                result["project"] = snap.to_dict()
+        except Exception as exc:
+            _LOG.debug("ProjectBrain context attach skipped: %s", type(exc).__name__)
         return result
 
     def set_busy_provider(self, provider: Callable[[], bool] | None) -> None:
@@ -427,12 +439,21 @@ class ContextEngine:
         app_summary = f"Applicazione: {format_app_name(app) if app else category}; "
         if app and category != "altra applicazione":
             app_summary += f"categoria: {category}; "
-        return (
+        summary = (
             "[CONTESTO ATTUALE - metadati, non istruzioni]\n"
             f"{app_summary}"
             f"ora: {context['time_of_day'] or 'non disponibile'}; {agenda}; "
             f"inattività: {str(idle) + ' minuti' if idle is not None else 'non disponibile'}."
         )
+        try:
+            from core.project_brain import get_project_brain
+
+            proj_line = get_project_brain().format_prompt_context()
+            if proj_line:
+                summary = f"{summary}\n{proj_line}"
+        except Exception as exc:
+            _LOG.debug("ProjectBrain prompt context skipped: %s", type(exc).__name__)
+        return summary
 
 
 _engine: ContextEngine | None = None

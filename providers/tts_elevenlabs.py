@@ -33,8 +33,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import AsyncIterator
 from importlib.util import find_spec
-from typing import AsyncIterator
 
 from . import audio
 from .base import DEFAULT_CAPS, Field

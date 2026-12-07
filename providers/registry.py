@@ -25,7 +25,7 @@ WHERE THE SETTINGS LIVE
 from __future__ import annotations
 
 import importlib
-from typing import Any, Optional
+from typing import Any
 
 from .base import Field, caps_of, validate
 
@@ -44,7 +44,7 @@ _instances: dict[str, Any] = {}         # id -> built provider, keyed by config
 _failed: dict[str, str] = {}            # module name -> why it would not import
 
 
-def _load(module_name: str) -> Optional[dict]:
+def _load(module_name: str) -> dict | None:
     """Import one provider module and return its declaration, or None."""
     try:
         mod = importlib.import_module(f".{module_name}", __package__)
@@ -83,7 +83,7 @@ def discover(kind: str = "") -> list[dict]:
     return [d for d in out if d]
 
 
-def get_declaration(provider_id: str) -> Optional[dict]:
+def get_declaration(provider_id: str) -> dict | None:
     if provider_id in _declarations:
         return _declarations[provider_id]
     for group in _MODULES.values():

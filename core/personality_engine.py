@@ -1,9 +1,9 @@
 """Adaptive style derived only from locally classified context."""
 from __future__ import annotations
 
-import os
 import json
 import logging
+import os
 
 
 class PersonalityEngine:

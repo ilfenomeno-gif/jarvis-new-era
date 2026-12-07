@@ -9,8 +9,8 @@ import re
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 STATE_NAMES = frozenset(
     {"idle", "listening", "thinking", "speaking", "error", "generating_3d"}

@@ -178,6 +178,7 @@ def test_terminal_assistant_read_actions_skip_hud_approval(monkeypatch, tmp_path
 
 def test_create_python_resolves_desktop_alias_and_explains_empty_code(tmp_path, monkeypatch):
     import json
+
     from actions import terminal_assistant as ta
     from core import terminal_helper as th
 

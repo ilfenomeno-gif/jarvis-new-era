@@ -277,6 +277,7 @@ def test_main_capability_request_prefers_world_url_over_fables_homepage(
     monkeypatch,
 ):
     import sqlite3
+
     import main
 
     database = tmp_path / "world-url.sqlite3"

@@ -36,6 +36,11 @@ _HISTORY_QUERY_WORDS = re.compile(
     r"quando è avvenut[oa])\b",
     re.I,
 )
+_WEB_RESEARCH_WORDS = re.compile(
+    r"\b(?:notizie|informazioni|informazione|info|novit[àa]|"
+    r"ricerca|research|news|information|web|internet)\b",
+    re.I,
+)
 
 
 def classify_geo_history_intent(query: str) -> str:
@@ -84,11 +89,20 @@ def _save_association(target: str, category: str, launcher: str = "") -> None:
 
 def remember_explicit_intent(request: str, target: str) -> None:
     """Persist only an explicit user category, never a model guess."""
-    if not target:
+    if not target or target.casefold() not in (request or "").casefold():
         return
-    if _GAME_WORDS.search(request or ""):
-        _save_association(target, "game", "steam" if re.search(r"\bsteam\b", request, re.I) else "launcher")
-    elif _FILE_WORDS.search(request or ""):
+    game = bool(_GAME_WORDS.search(request or ""))
+    file = bool(_FILE_WORDS.search(request or ""))
+    if game and file:
+        return
+    if game:
+        launcher = (
+            "steam" if re.search(r"\bsteam\b", request, re.I)
+            else "epic" if re.search(r"\bepic\b", request, re.I)
+            else "launcher"
+        )
+        _save_association(target, "game", launcher)
+    elif file:
         _save_association(target, "file")
 
 
@@ -110,7 +124,13 @@ def classify_target(target: str, request: str = "") -> IntentDecision:
     )
     path_like = bool(Path(target).suffix) or any(token in target for token in ("\\", "/", ":"))
 
-    if explicit_game or remembered == "game" or exact_game:
+    if explicit_game and explicit_file:
+        return IntentDecision("ambiguous", target, clarification=(
+            f"Signore, intende il gioco '{target}' tramite Steam/Epic oppure un file locale?"
+        ))
+    if explicit_file:
+        return IntentDecision("file", target)
+    if explicit_game or remembered == "game" or (not remembered and exact_game):
         requested_launcher = (
             "steam" if re.search(r"\bsteam\b", request, re.I)
             else "epic" if re.search(r"\bepic\b", request, re.I)
@@ -120,9 +140,9 @@ def classify_target(target: str, request: str = "") -> IntentDecision:
             "game", target,
             requested_launcher or launcher or ("steam" if exact_game else "launcher"),
         )
-    if explicit_file or remembered == "file" or path_like:
+    if remembered == "file" or path_like:
         return IntentDecision("file", target)
-    if partial_game or (explicit_game and explicit_file):
+    if partial_game:
         return IntentDecision("ambiguous", target, clarification=(
             f"Signore, intende il gioco '{target}' tramite Steam/Epic oppure un file locale?"
         ))
@@ -131,6 +151,8 @@ def classify_target(target: str, request: str = "") -> IntentDecision:
 
 def route_tool(name: str, args: dict, request: str = "") -> IntentDecision | None:
     """Return a blocking decision only when a target must be clarified."""
+    if name == "web_search" and _WEB_RESEARCH_WORDS.search(request):
+        return None
     target = (args.get("game_name") or args.get("app_name") or args.get("name")
               or args.get("file_path") or args.get("query")
               or args.get("instruction") or "").strip()
@@ -140,7 +162,7 @@ def route_tool(name: str, args: dict, request: str = "") -> IntentDecision | Non
         (name for name in (*known_appids.keys(), *_GAME_ALIASES) if name in request_key),
         "",
     )
-    if request_game and name in {"file_processor", "file_controller", "web_search"}:
+    if request_game and not _FILE_WORDS.search(request) and name in {"file_processor", "file_controller", "web_search"}:
         target = request_game
     if not target:
         return None

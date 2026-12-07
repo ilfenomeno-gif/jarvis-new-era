@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from actions import code_helper as helper
-from core.coder_agent import ExecutionResult, OVERLOADED_MESSAGE
+from core.coder_agent import OVERLOADED_MESSAGE, ExecutionResult
 
 PHRASE = "scrivi ed esegui uno script Python che calcola i numeri primi fino a 100"
 CODE = "print([n for n in range(2, 101) if all(n % d for d in range(2, n))])"

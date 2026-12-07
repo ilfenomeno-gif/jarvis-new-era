@@ -63,11 +63,28 @@ Altri piani in `03-piani-e-implementazione/impl/`: `COMPUTER-USE-001.md`, `HARNE
 
 ## 4. `[AUDIT]` — `04-analisi-e-audit/`
 
-Analisi completa multi-ruolo del `2026-12-02` basata sul codice reale e sui 29 prompt specialistici di `my-prompt-library`:
+### Analisi Corrente (`2026-12-06`, `feat/goal-complete-audit-remediation` @ `6a8b05c`) — `analisi-tappeto-2026-12-06/`
+
+Analisi a tappeto multi-prospettiva + `/reverse-engineer-anything` (REA) + `/plan` + `/goal` + Brainstorming `R3` basata su codice/artefatti live del `2026-12-06` e su `my-prompt-library` (`3,259` record CSV, template `.prompt.yml` e skill):
 
 | Documento | Ruolo / Contenuto |
 |---|---|
-| [00_MASTER_REPORT_JARVIS_ANALISI_TAPPETO.md](./04-analisi-e-audit/analisi-tappeto-2026-12-02/00_MASTER_REPORT_JARVIS_ANALISI_TAPPETO.md) | **Sintesi Master**, scorecard, Top 15 criticità, piano in 4 orizzonti |
+| [00_MASTER_REPORT_2026-12-06.md](./04-analisi-e-audit/analisi-tappeto-2026-12-06/00_MASTER_REPORT_2026-12-06.md) | **Sintesi Master**, verdetto readiness (`CONDITIONAL-GO` / `NO-GO`), scorecard `2026-12-06`, Top 18 criticità deduplicate (`CRIT-2026-01..18`), matrice prompt/prospettive, sintesi 20 sottosistemi, REA, `/plan`, `/goal`, `R3` e `DA VALIDARE LIVE` |
+| [00_TELEMETRIA_E_REA_2026-12-06.md](./04-analisi-e-audit/analisi-tappeto-2026-12-06/00_TELEMETRIA_E_REA_2026-12-06.md) | Telemetria ground-truth (`689` `.py`, `pytest`, `831` Ruff, `compileall`, `diagnostics.py`, cicli `[3163]`, hotspot `[3194]`, bloat `[3235]`) & Ledger `/reverse-engineer-anything` (`EV-M0-01..07`, `UNK-M0-01..07`) |
+| [01_DIAGNOSTICO_FORENSE.md](./04-analisi-e-audit/analisi-tappeto-2026-12-06/01_DIAGNOSTICO_FORENSE.md) | Prospettiva **Diagnostic file**: censimento dei 20 sottosistemi, nuovi moduli post-`f8626e1` (`MultifunctionalBrain`, `Mark-LVIII`, `Lab IDE`, `audio_io`, `diagnostic_agent`, `cua_driver`) e drift doc/config |
+| [02_DEBUGGER_RCA.md](./04-analisi-e-audit/analisi-tappeto-2026-12-06/02_DEBUGGER_RCA.md) | Prospettiva **Debugger**: triage `875` exception smells (`181` `silent_except_pass`), riproduzione bleed `test_gemini_chat_ui.py` e 15 Root Cause Analysis (`BUG-01..BUG-15`) |
+| [03_OTTIMIZZATORE_PERFORMANCE.md](./04-analisi-e-audit/analisi-tappeto-2026-12-06/03_OTTIMIZZATORE_PERFORMANCE.md) | Prospettiva **Optimizer**: audio callback RT, pressione GUI Qt (`psutil`/WebEngine), `11` azioni eager, decomposizione God Files (`main.py`, `ui.py`), dead code e bonifica bloat (`OPT-01..OPT-13`) |
+| [04_ANALIZZATORE_SICUREZZA_QUALITA.md](./04-analisi-e-audit/analisi-tappeto-2026-12-06/04_ANALIZZATORE_SICUREZZA_QUALITA.md) | Prospettiva **Analyzer**: vulnerabilità (`SEC-01..SEC-10`), test/CI/5-stack UI/dipendenze (`QUAL-01..QUAL-11`), structured logging, OTel e **Bus Factor = 1** |
+| [05_PIANIFICATORE_E_IMPLEMENTATORE.md](./04-analisi-e-audit/analisi-tappeto-2026-12-06/05_PIANIFICATORE_E_IMPLEMENTATORE.md) | Prospettive **Planner + Implementer + `/plan`**: valutazione `[524]`, As-Is vs Target, monorepo cleanup `[3206]`, roadmap `H1–H4`, playbook **`IMPL-201..IMPL-215`** e sync `copilot_prompt.md` (`F1→F8`) |
+| [06_VISIONARIO_CRITICO_GOAL_BRAINSTORM.md](./04-analisi-e-audit/analisi-tappeto-2026-12-06/06_VISIONARIO_CRITICO_GOAL_BRAINSTORM.md) | Prospettive **Visionary + Constructive Critic + `/goal` + Brainstorming `R3`**: blueprint JARVIS VIII, Steelman + Devil's Advocate (`CRITIC-01..11`), Goal-Tree (`G1..G5`), e 10 lenti inedite `R3` |
+
+### Baseline Storica Precedente (`2026-12-02`, `main` @ `1de9761` & Wave A–F @ `f8626e1`) — `analisi-tappeto-2026-12-02/`
+
+Analisi multi-ruolo precedente (`2026-12-02`) conservata come riferimento storico / prior baseline dei 29 prompt specialistici e della remediation Wave A–F:
+
+| Documento | Ruolo / Contenuto |
+|---|---|
+| [00_MASTER_REPORT_JARVIS_ANALISI_TAPPETO.md](./04-analisi-e-audit/analisi-tappeto-2026-12-02/00_MASTER_REPORT_JARVIS_ANALISI_TAPPETO.md) | **Sintesi Master (prior baseline)**, scorecard, Top 15 criticità, piano in 4 orizzonti |
 | [00_TELEMETRIA_GROUND_TRUTH.md](./04-analisi-e-audit/analisi-tappeto-2026-12-02/00_TELEMETRIA_GROUND_TRUTH.md) | Telemetria AST, LOC, `pytest`, `ruff`, `git log` |
 | [01_DIAGNOSTICO_FORENSE.md](./04-analisi-e-audit/analisi-tappeto-2026-12-02/01_DIAGNOSTICO_FORENSE.md) | Mappa di 25 sottosistemi, wiring e drift documentale |
 | [02_DEBUGGER_RCA.md](./04-analisi-e-audit/analisi-tappeto-2026-12-02/02_DEBUGGER_RCA.md) | Root Cause Analysis su 24 bug e `silent_except_pass` |

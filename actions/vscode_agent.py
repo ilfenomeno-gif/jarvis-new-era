@@ -5,7 +5,6 @@ from __future__ import annotations
 import shutil
 import subprocess
 
-
 PLUGIN = {
     "name": "vscode_agent",
     "description": (

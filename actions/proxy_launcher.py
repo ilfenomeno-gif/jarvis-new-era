@@ -1,7 +1,7 @@
+import json
 import subprocess
 import sys
-import json
-from pathlib import Path
+
 
 def _get_python_exe() -> str:
     exe = sys.executable

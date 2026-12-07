@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from core.ambient_presence import AmbientPresence, AVAILABLE, AWAY, BUSY, FOCUS
+from core.ambient_presence import AVAILABLE, AWAY, BUSY, FOCUS, AmbientPresence
 from core.proactive_engine import ProactiveEngine, ProactiveEvent
 
 
@@ -215,8 +215,8 @@ def test_ui_delivery_consumes_cooldown():
 
 
 def test_silent_command_suppresses_audio_in_same_live_message(monkeypatch):
-    import main
     import core.voice_transport
+    import main
 
     content = SimpleNamespace(
         input_transcription=SimpleNamespace(text="Jarvis, modalità silenziosa"),

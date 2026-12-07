@@ -2,7 +2,7 @@
 import json
 import subprocess
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -162,14 +162,14 @@ def test_expired_cache_entry_is_regenerated(tmp_path, monkeypatch):
     key = gen._cache_key("a chair", "triposr")
     _, metadata_path = gen._cache_paths(key)
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    metadata["created_at"] = (datetime.now(timezone.utc) - timedelta(days=31)).isoformat()
+    metadata["created_at"] = (datetime.now(UTC) - timedelta(days=31)).isoformat()
     metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
 
     runner = make_runner()
     gen.generate_local("a chair", models_dir, runner)
     assert any("--prompt" in cmd for cmd in runner.calls)
     refreshed = json.loads(metadata_path.read_text(encoding="utf-8"))
-    assert datetime.fromisoformat(refreshed["created_at"]) > datetime.now(timezone.utc) - timedelta(days=1)
+    assert datetime.fromisoformat(refreshed["created_at"]) > datetime.now(UTC) - timedelta(days=1)
 
 
 def test_cache_size_limit_skips_cache_without_failing_generation(tmp_path, monkeypatch):
@@ -281,6 +281,7 @@ def test_marching_cubes_fallback_matches_torchmcubes_convention():
     trimesh = pytest.importorskip("trimesh")
     pytest.importorskip("skimage")
     import sys
+
     from core import local_3d_worker as worker
     saved = sys.modules.pop("torchmcubes", None)
     try:

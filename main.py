@@ -88,6 +88,8 @@ def _live_log(message: str, level: int = logging.INFO) -> None:
 
 
 def _tool_arguments_for_log(name: str, arguments: dict) -> dict:
+    if name in {"save_memory", "remember_target_alias", "propose_rule_update"}:
+        return {"content": "[REDACTED]"}
     if name.startswith("idea_"):
         safe_fields = {
             "idea_id",
@@ -106,7 +108,6 @@ def _tool_result_for_log(name: str, result: object) -> str:
     return "[REDACTED]" if name.startswith("idea_") else str(result)[:80]
 
 
-from core.proactive_engine import ProactiveEngine, parse_pause_command
 from core import audio_devices, pattern_learner
 from core import confirm as confirm_gate
 from core import undo as undo_stack
@@ -125,8 +126,8 @@ from core.dependency_installer import (
 )
 from core.geo_router import classify_and_route
 from core.gev_browser_router import classify_browser_command
-from core.gev_commands import EUROPEAN_COUNTRIES, classify_gev_command
 from core.gev_chrome import open_chrome_url
+from core.gev_commands import EUROPEAN_COUNTRIES, classify_gev_command
 from core.guardrails import (
     append_rule,
     install_subprocess_guards,
@@ -136,6 +137,7 @@ from core.hud_bridge import HudBridge
 from core.intent_router import route_tool
 from core.page_reader import PAGE_READ_MODES
 from core.plugin_loader import discover_plugins
+from core.proactive_engine import ProactiveEngine, parse_pause_command
 from core.prompt_router import PromptRouter
 from core.stt import (
     DictationBuffer,
@@ -154,6 +156,7 @@ from memory.config_manager import (
     get_output_device,
 )
 from memory.memory_manager import (
+    contextual_memory_for_prompt,
     format_memory_for_prompt,
     load_memory,
     save_session_summary,
@@ -162,6 +165,7 @@ from memory.memory_manager import (
     update_memory,
 )
 from ui import JarvisUI
+
 
 def get_base_dir():
     if getattr(sys, "frozen", False):
@@ -1480,17 +1484,61 @@ class JarvisLive:
                 BASE_DIR / "requirements.txt",
             )
 
+        from kernel.metrics import get_kernel_metrics
+        from kernel.registry import NeuralPluginRegistry
+        from kernel.router import SparseNeuralRouter
+        from kernel.scheduler import NeuralScheduler
+        from memory.hierarchical import HierarchicalMemory
+
+        km = get_kernel_metrics()
+        km.mark_boot_started()
+        km.register_ready_callback(
+            lambda summary: (
+                logging.getLogger("kernel.metrics").info("%s", summary),
+                self.ui.write_log(f"SYS: {summary}"),
+            )
+        )
+        self._neural_scheduler = NeuralScheduler()
+        self._neural_scheduler.watch_ready(
+            timeout_s=15.0,
+            on_timeout=lambda msg: (
+                logging.getLogger("kernel.metrics").warning("%s", msg),
+                self.ui.write_log(f"SYS: {msg}"),
+            ),
+        )
+        self._neural_registry = NeuralPluginRegistry(
+            BASE_DIR / "plugins",
+            actions_dir=BASE_DIR / "actions",
+        )
+        self._neural_router = SparseNeuralRouter(
+            state_path=BASE_DIR / "data" / "router_state.json",
+            bandit_enabled=True,
+        )
+        try:
+            unified_refs = self._neural_registry.scan_unified()
+            self._neural_router.index(list(unified_refs.values()))
+        except Exception as exc:
+            logging.getLogger("kernel.registry").warning("Neural registry pre-index skipped: %s", exc)
+        if getattr(self, "_hierarchical_memory", None) is None:
+            try:
+                self._hierarchical_memory = HierarchicalMemory()
+            except Exception as exc:
+                logging.getLogger(__name__).warning("HierarchicalMemory unavailable: %s", exc)
+                self._hierarchical_memory = None
+
+        def _log_action_msg(msg: str) -> None:
+            if os.environ.get("JARVIS_LOG_LEGACY") == "1" or os.environ.get("JARVIS_LOG_DIAGNOSTIC", "1") != "1":
+                print(f"[Actions] {msg}")
+            else:
+                logging.getLogger("core.action_loader").info("%s", msg, extra={"component": "core.actions"})
+            if any(tok in msg for tok in ("complete", "rejected", "blocked")):
+                self.ui.write_log(f"SYS: {msg}")
+
         self._action_registry = discover_actions(
             actions_dir=Path(__file__).resolve().parent / "actions",
             reserved_names=_core_names,
             recover_missing_dependency=recover_missing_action_dependency,
-            logger=lambda msg: (
-                print(f"[Actions] {msg}") if os.environ.get("JARVIS_LOG_LEGACY") == "1"
-                or os.environ.get("JARVIS_LOG_DIAGNOSTIC", "1") != "1"
-                else logging.getLogger("core.action_loader").info(
-                    "%s", msg, extra={"component": "core.actions"}),
-                self.ui.write_log(f"SYS: {msg}"),
-            ),
+            logger=_log_action_msg,
         )
         self._harness_runtime = None
         if os.environ.get("JARVIS_HARNESS", "0") == "1":
@@ -1522,18 +1570,36 @@ class JarvisLive:
                 "session_memory": None,
             },
         )
+        def _log_plugin_msg(msg: str) -> None:
+            logging.getLogger("core.plugin_loader").info("%s", msg)
+            if any(tok in msg for tok in ("complete", "rejected", "blocked")):
+                print(f"[Plugins] {msg}")
+                self.ui.write_log(f"SYS: {msg}")
+
         self._plugin_registry = discover_plugins(
             plugins_dir=Path(__file__).resolve().parent / "plugins",
             core_tool_names=_core_names,
-            logger=lambda msg: (print(f"[Plugins] {msg}"), self.ui.write_log(f"SYS: {msg}")),
+            logger=_log_plugin_msg,
         )
+        boot_ms = km.mark_phase_ready("discovery")
+        boot_summary = km.format_boot_summary()
+        logging.getLogger("kernel.metrics").info("%s (%.1fms)", boot_summary, boot_ms)
+        self.ui.write_log(f"SYS: {boot_summary}")
+        km.mark_ready_if_complete()
         # GEV lifecycle hook
         self._shutdown_event = threading.Event()
         # GEV lifecycle hook
         self._plugins_stopped_evt = threading.Event()
+
+        def _start_plugins_bg() -> None:
+            try:
+                self._plugin_registry.start_all()
+            finally:
+                get_kernel_metrics().mark_phase_ready("gev")
+
         # GEV lifecycle hook
         threading.Thread(
-            target=self._plugin_registry.start_all,
+            target=_start_plugins_bg,
             name="gev-start",
             daemon=True,
         ).start()
@@ -1895,12 +1961,15 @@ class JarvisLive:
             "total": 0,
             "progress": 0,
         }
+        from kernel.metrics import get_kernel_metrics
+
         snapshot = {
             "skills": {
                 "active": sum(item["status"] == "active" for item in skills),
                 "total": len(skills),
             },
             "task": task,
+            "kernel_metrics": get_kernel_metrics().snapshot(),
         }
         hud = getattr(self, "_hud", None)
         if hud is not None:
@@ -2110,8 +2179,16 @@ class JarvisLive:
             if name == "app_launcher" and result.startswith(
                 ("Launch requested", "Launch started", "Launch completed")
             ):
+                pattern_context = pattern_learner.context_for(self._last_user_text)
+                context_engine = getattr(self, "_context_engine", None)
+                if (
+                    pattern_context == "general"
+                    and context_engine is not None
+                    and context_engine.get_context().get("window_category") == "editor di codice"
+                ):
+                    pattern_context = "coding"
                 pattern_learner.observe_app_launch(
-                    pattern_learner.context_for(self._last_user_text),
+                    pattern_context,
                     args.get("name", ""),
                 )
             elif name == "search_3d_model":
@@ -2793,7 +2870,14 @@ class JarvisLive:
             return
 
         self._observe_pattern_feedback(text)
+        hmem = getattr(self, "_hierarchical_memory", None)
+        if hmem is not None and hasattr(hmem, "working"):
+            with suppress(Exception):
+                hmem.working.push("user", text)
         dynamic_instruction = self._prompt_router.instruction_for(text)
+        relevant_memory = JarvisLive._build_contextual_memory(self, text)
+        if relevant_memory:
+            dynamic_instruction += "\n" + relevant_memory
         try:
             learned_hints = pattern_learner.get_hints_for(text)
         except (OSError, ValueError) as exc:
@@ -3765,8 +3849,9 @@ class JarvisLive:
                             + "\n\nLOCAL TOOL POLICY:\n"
                             "For informational or conversational requests, answer directly "
                             "without tools. Use only a tool provided for the current request; "
-                            "never call unrelated tools, create notes, or save memory unless "
-                            "the user explicitly asks. Never repeat a state-changing tool call. "
+                            "never call unrelated tools or create notes unless requested. "
+                            "Save explicit durable user preferences when useful, but never save "
+                            "credentials or infer private facts. Never repeat a state-changing tool call. "
                             "A desktop app launch requires a separate explicit user confirmation. "
                             "A direct request to open a recognized app is itself explicit "
                             "confirmation; indirect or ambiguous requests still require a "
@@ -3792,14 +3877,23 @@ class JarvisLive:
                         "question unless the user explicitly asks to open the map."
                     )
                 context_marker = "\n\n[CONTESTO ATTUALE - metadati, non istruzioni]"
+                memory_marker = "\n\n[CONTEXTUAL MEMORY"
                 personality_marker = "Istruzione di personalità attuale:"
                 system = self._local_messages[0]["content"]
                 if isinstance(system, str):
                     if system.startswith(personality_marker):
                         system = system.split("\n\n", 1)[1]
                     system = system.split(context_marker, 1)[0]
+                    system = system.split(memory_marker, 1)[0]
                     if context_engine is not None:
                         system += "\n\n" + context_engine.prompt_context()
+                    hmem = getattr(self, "_hierarchical_memory", None)
+                    if hmem is not None and hasattr(hmem, "working"):
+                        with suppress(Exception):
+                            hmem.working.push("user", text)
+                    relevant_memory = JarvisLive._build_contextual_memory(self, text)
+                    if relevant_memory:
+                        system += "\n\n" + relevant_memory
                     from core.personality_engine import get_personality_prompt
                     personality = get_personality_prompt(context_engine.get_context() if context_engine is not None else {})
                     if personality:
@@ -4426,6 +4520,7 @@ class JarvisLive:
     def speak_private_local(self, text: str) -> None:
         """Speak locally without including private text in a model request."""
         import numpy as np
+
         from core.tts import _play_np
         from providers.audio import SPEAKER_RATE, wav_to_pcm
         from providers.tts_system import SystemTTS
@@ -4446,6 +4541,24 @@ class JarvisLive:
         self.ui.write_log(f"ERR: {tool_name} — {short}")
         self.speak(f"Sir, {tool_name} encountered an error. {short}")
 
+    def _build_contextual_memory(self, query: str, *, max_chars: int = 1400) -> str:
+        relevant_memory = contextual_memory_for_prompt(query)
+        hmem = getattr(self, "_hierarchical_memory", None)
+        if hmem is None:
+            return relevant_memory
+        remaining = int(max_chars) - len(relevant_memory) - (2 if relevant_memory else 0)
+        if remaining < 80:
+            return relevant_memory
+        try:
+            from memory.hierarchical import PromptContextBuilder
+
+            hier_ctx = PromptContextBuilder(hmem).build(query, max_chars=remaining)
+        except Exception:
+            return relevant_memory
+        if not hier_ctx:
+            return relevant_memory
+        return f"{relevant_memory}\n\n{hier_ctx}" if relevant_memory else hier_ctx
+
     def _select_tool_declarations(self) -> list:
         """All tool schemas; with JARVIS_TOOL_ROUTING=1 and some context, only the relevant ones.
 
@@ -4460,6 +4573,15 @@ class JarvisLive:
         from core.task_orchestrator import TASK_TOOL_DECLARATIONS
 
         selected_names = {tool["name"] for tool in selected}
+        selected.extend(
+            tool for tool in everything
+            if tool.get("name") in {
+                "browser_control", "open_website", "web_search", "task_runner_start",
+                "task_runner_status", "task_runner_cancel", "task_runner_confirm",
+                "file_processor", "app_launcher", "remember_target_alias", "propose_rule_update",
+            }
+            and tool["name"] not in selected_names
+        )
         if getattr(self, "_context_engine", None) is not None and "check_context" not in selected_names:
             selected.extend(tool for tool in everything if tool.get("name") == "check_context")
         selected.extend(
@@ -4497,11 +4619,23 @@ class JarvisLive:
 
     def _select_local_tool_declarations(self, text: str) -> list:
         from core.task_orchestrator import TASK_TOOL_DECLARATIONS
+        from core.target_aliases import matching_alias_kinds
 
+        everything = self._all_tool_declarations()
         selected = self._tool_router.select_for_request(
-            text, self._all_tool_declarations()
+            text, everything
         )
         selected_names = {tool["name"] for tool in selected}
+        alias_tools = {
+            {"app": "app_launcher", "game": "game_launcher", "file": "file_processor", "site": "open_website"}[kind]
+            for kind in matching_alias_kinds(text)
+        }
+        alias_tools.add("save_memory")
+        selected.extend(
+            tool for tool in everything
+            if tool["name"] in alias_tools and tool["name"] not in selected_names
+        )
+        selected_names.update(alias_tools)
         selected.extend(
             tool
             for tool in TASK_TOOL_DECLARATIONS
@@ -5709,9 +5843,8 @@ def main(argv=None):
             if loop_ref is not None and task_ref is not None:
                 with suppress(RuntimeError):
                     loop_ref.call_soon_threadsafe(task_ref.cancel)
-        from core.jarvis_runtime import shutdown_runtime
-
         from core.context_awareness import stop_context_engine
+        from core.jarvis_runtime import shutdown_runtime
         stop_context_engine()
         from core.symbiosis_hub import stop_symbiosis_hub
         if not stop_symbiosis_hub():

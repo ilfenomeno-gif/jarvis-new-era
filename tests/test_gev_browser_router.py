@@ -42,6 +42,7 @@ def test_conversational_text_is_not_mistaken_for_browser_command():
 
 def test_history_request_does_not_open_or_route_to_gev(monkeypatch):
     import asyncio
+
     import main
 
     gev_calls = []
@@ -136,7 +137,6 @@ def test_explicit_browser_search_opens_default_chrome_without_live_session(
     monkeypatch,
 ):
     import main
-
     from main import JarvisLive
 
     completed = Event()

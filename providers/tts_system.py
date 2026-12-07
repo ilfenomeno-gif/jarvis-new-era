@@ -58,10 +58,9 @@ import platform
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
-from typing import AsyncIterator, Optional
+from collections.abc import AsyncIterator
 
 from . import audio
 from .base import DEFAULT_CAPS, Field
@@ -86,7 +85,7 @@ _NO_WINDOW = 0x08000000 if _SYS == "Windows" else 0
 
 
 def _run(args: list[str], timeout: float = 60.0,
-         stdin_data: Optional[bytes] = None) -> subprocess.CompletedProcess:
+         stdin_data: bytes | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(
         args,
         input=stdin_data,
@@ -97,7 +96,7 @@ def _run(args: list[str], timeout: float = 60.0,
     )
 
 
-def _powershell() -> Optional[str]:
+def _powershell() -> str | None:
     """PowerShell 7 if it is there, Windows PowerShell otherwise."""
     return shutil.which("pwsh") or shutil.which("powershell")
 
@@ -118,7 +117,7 @@ def _powershell() -> Optional[str]:
 # The installed voices do not change while the app is running, so this is
 # answered once. `refresh=True` exists for somebody who has just installed a
 # voice and does not want to restart.
-_voice_cache: Optional[list] = None
+_voice_cache: list | None = None
 _voice_lock = threading.Lock()
 
 

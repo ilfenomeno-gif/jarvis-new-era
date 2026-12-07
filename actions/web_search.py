@@ -1,10 +1,10 @@
 #web_search.py
-from datetime import UTC, datetime
 import json
 import re
 import sys
 import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -86,7 +86,7 @@ def _get_api_key() -> str:
     except Exception:
         pass
     try:
-        with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
+        with open(API_CONFIG_PATH, encoding="utf-8") as f:
             key = json.load(f).get("gemini_api_key", "")
             if key:
                 return str(key)
@@ -378,6 +378,7 @@ def _gemini_headlines(n: int = 5) -> tuple[list[str], str]:
     Returns (headline_list, raw_text_for_display).
     """
     import re
+
     from google import genai
 
     client = genai.Client(api_key=_get_api_key())

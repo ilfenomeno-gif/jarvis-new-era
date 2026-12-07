@@ -36,6 +36,12 @@ class ProactiveEvent:
                 "che ha un'idea salvata da coltivare e chiedi se vuole "
                 "approfondirla. Non accedere o inventare il testo dell'idea."
             )
+        if self.kind == "habit_suggestion":
+            return (
+                "[PROACTIVE_CHECK] Offri una sola volta, brevemente, il suggerimento "
+                "riportato sotto e chiedi se interessa. Non usare strumenti e non "
+                "avviare nulla; un rifiuto non richiede ulteriori domande. Dato: " + self.detail
+            )
         return (
             "[PROACTIVE_CHECK] Avvisa l'utente con una sola breve frase naturale, "
             "rispettosa, nello stile della personalità corrente e nella lingua della conversazione. Non usare strumenti e "
@@ -277,6 +283,40 @@ class ProactiveEngine:
                 candidates.append(ProactiveEvent("idle", f"idle:{self._idle_number}", f"L'utente è inattivo da oltre {threshold} minuti.", 0.95))
             if category and active and now_mono - self._category_since > 7200:
                 candidates.append(ProactiveEvent("long_work", f"work:{self._session_number}", f"L'utente usa la categoria {category} da oltre due ore.", 0.8))
+            if (
+                os.environ.get("JARVIS_PROACTIVE_HABITS", "1") != "0"
+                and category == "editor di codice"
+                and active
+                and now_mono - self._category_since >= 300
+            ):
+                from core import pattern_learner
+
+                if pattern_learner.enabled():
+                    try:
+                        patterns = pattern_learner.list_patterns()
+                    except (OSError, ValueError):
+                        _LOG.exception("Pattern proattivi non disponibili.")
+                    else:
+                        current_app = re.sub(
+                            r"[^a-z0-9._-]+", "", str(context.get("app_name") or "").casefold()
+                        )
+                        for pattern in patterns:
+                            app = pattern["observation"]
+                            if (
+                                pattern["type"] == "app_launch"
+                                and pattern["context"] == "coding"
+                                and pattern["occurrences"] >= 3
+                                and pattern["confidence"] >= 0.9
+                                and app != current_app
+                            ):
+                                candidates.append(ProactiveEvent(
+                                    "habit_suggestion",
+                                    f"habit:{now.date().isoformat()}:{app}",
+                                    f"Durante attività di sviluppo è stata avviata spesso l'app {json.dumps(app)}. "
+                                    "Chiedi se l'utente desidera aprirla.",
+                                    pattern["confidence"],
+                                ))
+                                break
             if (
                 self._idea_incubator is not None
                 and os.environ.get("JARVIS_IDEA_INCUBATOR") == "1"

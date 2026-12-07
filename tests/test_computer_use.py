@@ -1,7 +1,7 @@
 import asyncio
-from pathlib import Path
 import sys
 import threading
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest

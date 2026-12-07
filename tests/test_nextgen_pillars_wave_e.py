@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 
 import pytest
 
@@ -189,3 +188,36 @@ def test_skill_registry_blocks_and_audits_review_required_skills(tmp_path):
 
     log_lines = (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
     assert '"outcome": "blocked"' in log_lines
+
+
+def test_dag_task_engine_runs_sync_nodes_in_parallel_and_enforces_timeout():
+    import time
+
+    from kernel.dag import DAGExecutionError
+
+    dag = DAGTaskEngine()
+
+    def slow_sync_a(_d):
+        time.sleep(0.08)
+        return "A"
+
+    def slow_sync_b(_d):
+        time.sleep(0.08)
+        return "B"
+
+    dag.add_node("a", slow_sync_a)
+    dag.add_node("b", slow_sync_b)
+    dag.add_node("c", lambda d: d["a"] + d["b"], deps=("a", "b"))
+
+    t0 = time.monotonic()
+    results = asyncio.run(dag.run(max_concurrency=2))
+    wall = time.monotonic() - t0
+    assert results == {"a": "A", "b": "B", "c": "AB"}
+    assert wall < 0.14
+
+    timed_out = DAGTaskEngine()
+    timed_out.add_node("slow", lambda _d: time.sleep(0.25), timeout_seconds=0.05)
+    with pytest.raises(DAGExecutionError) as exc_info:
+        asyncio.run(timed_out.run())
+    assert isinstance(exc_info.value.errors["slow"], TimeoutError)
+

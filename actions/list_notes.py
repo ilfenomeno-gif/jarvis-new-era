@@ -1,5 +1,6 @@
 """List or search categorized notes."""
-from core.notes_manager import list_notes as load_notes, search_notes
+from core.notes_manager import list_notes as load_notes
+from core.notes_manager import search_notes
 
 
 def list_notes(parameters: dict | None = None) -> str:

@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -57,7 +57,7 @@ def test_delete_returns_false_for_missing_idea(tmp_path):
 
 
 def test_due_for_reminder_observes_24_hour_cooldown(tmp_path):
-    now = datetime(2026, 11, 20, 10, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 20, 10, tzinfo=UTC)
     store = IdeaIncubator(tmp_path / "ideas.json", clock=lambda: now)
     idea = store.save("Idea da ricordare")
     store.update(idea["id"], remind_at=(now - timedelta(minutes=1)).isoformat())

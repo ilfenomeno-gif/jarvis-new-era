@@ -1,7 +1,8 @@
 import subprocess
-import json
 import sys
+
 from .supervisor_agent import _get_model
+
 
 def run_debugger(command: str, cwd: str) -> str:
     """

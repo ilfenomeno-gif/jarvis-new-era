@@ -7,8 +7,7 @@ No PyQt imports here — this module is UI-framework-agnostic by design.
 from __future__ import annotations
 
 import time
-from pathlib import Path
-from typing import Callable, Optional, Type
+from collections.abc import Callable
 
 # ── Constants ────────────────────────────────────────────────────────────────
 _MAX_TEXT_CHARS  = 4000
@@ -32,7 +31,7 @@ def _is_throttled(widget_id: str) -> bool:
 
 
 # ── Validator helpers ─────────────────────────────────────────────────────────
-def _require(payload: dict, key: str, expected_type: type, label: str) -> Optional[str]:
+def _require(payload: dict, key: str, expected_type: type, label: str) -> str | None:
     if key not in payload:
         return f"payload missing required field '{key}' for {label}"
     if not isinstance(payload[key], expected_type):
@@ -41,7 +40,7 @@ def _require(payload: dict, key: str, expected_type: type, label: str) -> Option
 
 
 # ── Built-in validators ───────────────────────────────────────────────────────
-def _validate_text(payload: dict) -> Optional[str]:
+def _validate_text(payload: dict) -> str | None:
     err = _require(payload, "text", str, "text widget")
     if err:
         return err
@@ -50,7 +49,7 @@ def _validate_text(payload: dict) -> Optional[str]:
     return None
 
 
-def _validate_progress(payload: dict) -> Optional[str]:
+def _validate_progress(payload: dict) -> str | None:
     err = _require(payload, "value", (int, float), "progress widget")
     if err:
         err = _require(payload, "value", int, "progress widget")
@@ -62,7 +61,7 @@ def _validate_progress(payload: dict) -> Optional[str]:
     return None
 
 
-def _validate_image(payload: dict) -> Optional[str]:
+def _validate_image(payload: dict) -> str | None:
     has_path  = "path" in payload
     has_bytes = "data" in payload
     if not has_path and not has_bytes:
@@ -87,7 +86,7 @@ def _validate_image(payload: dict) -> Optional[str]:
     return None
 
 
-def _validate_table(payload: dict) -> Optional[str]:
+def _validate_table(payload: dict) -> str | None:
     err = _require(payload, "headers", list, "table widget")
     if err:
         return err
@@ -99,7 +98,7 @@ def _validate_table(payload: dict) -> Optional[str]:
     return None
 
 
-def _validate_list(payload: dict) -> Optional[str]:
+def _validate_list(payload: dict) -> str | None:
     err = _require(payload, "items", list, "list widget")
     if err:
         return err
@@ -108,7 +107,7 @@ def _validate_list(payload: dict) -> Optional[str]:
     return None
 
 
-def _validate_toast(payload: dict) -> Optional[str]:
+def _validate_toast(payload: dict) -> str | None:
     err = _require(payload, "message", str, "toast widget")
     if err:
         return err
@@ -120,7 +119,7 @@ def _validate_toast(payload: dict) -> Optional[str]:
     return None
 
 
-def _validate_chart(payload: dict) -> Optional[str]:
+def _validate_chart(payload: dict) -> str | None:
     err = _require(payload, "series", list, "chart widget")
     if err:
         return err
@@ -131,7 +130,7 @@ def _validate_chart(payload: dict) -> Optional[str]:
     return None
 
 
-def _validate_gauge(payload: dict) -> Optional[str]:
+def _validate_gauge(payload: dict) -> str | None:
     for field in ("value", "min_val", "max_val"):
         err = _require(payload, field, (int, float), "gauge widget")
         if err:
@@ -144,7 +143,7 @@ def _validate_gauge(payload: dict) -> Optional[str]:
     return None
 
 
-def _validate_toggle_list(payload: dict) -> Optional[str]:
+def _validate_toggle_list(payload: dict) -> str | None:
     err = _require(payload, "items", list, "toggle_list widget")
     if err:
         return err
@@ -154,7 +153,7 @@ def _validate_toggle_list(payload: dict) -> Optional[str]:
     return None
 
 
-def _validate_countdown(payload: dict) -> Optional[str]:
+def _validate_countdown(payload: dict) -> str | None:
     err = _require(payload, "seconds", (int, float), "countdown widget")
     if err:
         return err
@@ -193,7 +192,7 @@ class WidgetRegistry:
         if type_name in self._types:
             self._types[type_name].renderer_cls = renderer_cls
 
-    def validate(self, spec: dict) -> Optional[str]:
+    def validate(self, spec: dict) -> str | None:
         """
         Validate a widget spec dict.
         Returns None on success, or an error string on failure.

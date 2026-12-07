@@ -94,6 +94,7 @@ def test_real_page_physics_pc_and_explode_interactions():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu --use-gl=angle --use-angle=swiftshader")
     from PyQt6.QtWidgets import QApplication
+
     import ui as ui_module
 
     app = QApplication.instance() or QApplication(sys.argv)
@@ -160,7 +161,9 @@ def test_real_page_physics_apple_drop():
     import shutil
     import tempfile
     from pathlib import Path
+
     from PyQt6.QtWidgets import QApplication
+
     import ui as ui_module
     from core.viewer3d import MODELS_DIR
 
@@ -203,6 +206,7 @@ def test_real_page_loads_and_receives_commands():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu --use-gl=angle --use-angle=swiftshader")
     from PyQt6.QtWidgets import QApplication
+
     import ui as ui_module
 
     app = QApplication.instance() or QApplication(sys.argv)
@@ -239,6 +243,7 @@ def test_real_page_loads_and_receives_commands():
 def test_empty_viewer_stays_closed_until_a_model_is_loaded():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt6.QtWidgets import QApplication
+
     import ui as ui_module
 
     app = QApplication.instance() or QApplication(sys.argv)
@@ -261,6 +266,7 @@ def test_empty_viewer_stays_closed_until_a_model_is_loaded():
 def test_real_page_model_events_restore_viewer_and_report_load_errors():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt6.QtWidgets import QApplication
+
     import ui as ui_module
 
     app = QApplication.instance() or QApplication(sys.argv)
@@ -377,6 +383,7 @@ def test_save_screenshot_rejects_invalid_data_url(tmp_path, data_url):
 
 def test_screenshot_event_completes_waiter_and_reports_saved_path(tmp_path, monkeypatch):
     import threading
+
     import core.viewer3d as viewer_core
     import ui as ui_module
 
@@ -395,7 +402,9 @@ def test_screenshot_event_completes_waiter_and_reports_saved_path(tmp_path, monk
 
 
 def test_parse_states_and_fetch_with_fake_opener():
-    import io, json
+    import io
+    import json
+
     from core import viewer3d as v
 
     payload = {"states": [
@@ -497,6 +506,7 @@ def _poll_state(app, win, until, timeout=40):
 def test_real_page_loads_glb_model():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt6.QtWidgets import QApplication
+
     import ui as ui_module
     from core.viewer3d import MODELS_DIR
     from tests.glb_helper import make_glb
@@ -528,6 +538,7 @@ def test_real_page_loads_glb_model():
 def test_real_page_clips_pc_cad_during_mouse_rotation():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt6.QtWidgets import QApplication
+
     import ui as ui_module
 
     app = QApplication.instance() or QApplication(sys.argv)
@@ -614,6 +625,7 @@ def test_real_page_realistic_pbr_teaching_and_generated_label():
     make_pc_cad()
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt6.QtWidgets import QApplication
+
     import ui as ui_module
 
     MODELS_DIR.mkdir(exist_ok=True)
@@ -666,6 +678,7 @@ def test_real_page_flat_and_toon_styles():
     make_pc_cad()
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt6.QtWidgets import QApplication
+
     import ui as ui_module
 
     app = QApplication.instance() or QApplication(sys.argv)
@@ -686,6 +699,7 @@ def test_real_page_flat_and_toon_styles():
 def test_real_page_explode_and_highlight():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt6.QtWidgets import QApplication
+
     import ui as ui_module
     from core.viewer3d import MODELS_DIR
     from tests.glb_helper import make_glb
@@ -732,6 +746,7 @@ def test_explode_highlight_validation():
 def test_real_page_hologram_shader_and_toggle():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt6.QtWidgets import QApplication
+
     import ui as ui_module
     from core.viewer3d import MODELS_DIR
     from tests.glb_helper import make_glb
@@ -802,6 +817,7 @@ def test_tool_style_part_info_and_list_parts(tmp_path, monkeypatch):
 def test_part_names_sanitised_like_three(tmp_path):
     import json
     import struct
+
     from core.viewer3d import part_names
 
     doc = json.dumps({"asset": {"version": "2.0"}, "nodes": [{"name": "Fan blade.01"}, {"name": "a[b]"}, {}]}).encode()
@@ -815,6 +831,7 @@ def test_part_names_sanitised_like_three(tmp_path):
 def test_real_page_blueprint_style_and_hover_tooltip():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt6.QtWidgets import QApplication
+
     import ui as ui_module
     from core.viewer3d import MODELS_DIR
     from tests.glb_helper import make_glb
@@ -909,6 +926,7 @@ VOICE_CASES = [
 @pytest.mark.parametrize("phrase,call,expected", VOICE_CASES, ids=[c[0] for c in VOICE_CASES])
 def test_simulated_llm_voice_commands_reach_the_viewer(phrase, call, expected):
     from pathlib import Path
+
     from core.tool_router import ToolRouter
     # 1. the router sends the viewer_3d schema to the LLM for this phrase
     declared = [{"name": "viewer_3d"}, {"name": "weather_report"}, {"name": "reminder"}]
@@ -947,6 +965,7 @@ def test_real_page_pc_cad_explodes():
     make_pc_cad()
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt6.QtWidgets import QApplication
+
     import ui as ui_module
 
     app = QApplication.instance() or QApplication(sys.argv)
@@ -967,4 +986,55 @@ def test_build_call_allows_screenshot():
     from core.viewer3d import build_call
 
     assert build_call("screenshot", []) == ("screenshot", "[]")
+
+
+def test_viewer_js_and_bundle_expose_all_allowed_methods_and_on_event():
+    import re
+    from pathlib import Path
+
+    from core.viewer3d import ALLOWED
+
+    viewer_dir = Path(__file__).resolve().parents[1] / "assets" / "viewer3d"
+    src_text = (viewer_dir / "src" / "viewer.js").read_text(encoding="utf-8")
+    bundle_text = (viewer_dir / "viewer.bundle.js").read_text(encoding="utf-8")
+
+    src_section = src_text[src_text.index("window.jarvisViewer"):]
+    bundle_section = bundle_text[bundle_text.index("window.jarvisViewer"):]
+
+    required_methods = (*ALLOWED.keys(), "onEvent")
+    for method in required_methods:
+        pattern = rf"\b{re.escape(method)}\s*\("
+        assert re.search(pattern, src_section), f"{method} missing from src/viewer.js"
+        assert re.search(pattern, bundle_section), f"{method} missing from viewer.bundle.js"
+
+
+def test_parse_event_and_viewer_bridge_on_event():
+    import json
+
+    from PyQt6.QtWidgets import QApplication
+
+    from core.viewer3d import MAX_EVENT_BYTES, parse_event
+    from ui_components.hud_host import ViewerBridge
+
+    QApplication.instance() or QApplication([])
+
+    assert parse_event("commandError", json.dumps({"command": "screenshot", "message": "boom"})) == (
+        "commandError",
+        {"command": "screenshot", "message": "boom"},
+    )
+    assert parse_event("screenshot", json.dumps({"dataUrl": "data:image/png;base64,abc"})) == (
+        "screenshot",
+        {"dataUrl": "data:image/png;base64,abc"},
+    )
+    assert parse_event("unknownEvent", "{}") is None
+    assert parse_event("commandError", "not-json") is None
+    assert parse_event("commandError", "[]") is None
+    assert parse_event("commandError", "x" * (MAX_EVENT_BYTES + 1)) is None
+
+    bridge = ViewerBridge()
+    received = []
+    bridge.viewerEvent.connect(lambda name, payload: received.append((name, payload)))
+    bridge.onEvent("commandError", json.dumps({"command": "screenshot", "message": "no gl"}))
+    bridge.onEvent("forbidden", "{}")
+    assert received == [("commandError", {"command": "screenshot", "message": "no gl"})]
 

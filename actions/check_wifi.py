@@ -4,7 +4,11 @@ import subprocess
 
 import sounddevice
 
-from core.network_security import NETWORK_MODULE_DISABLED, get_network_security_monitor, local_wifi_details
+from core.network_security import (
+    NETWORK_MODULE_DISABLED,
+    get_network_security_monitor,
+    local_wifi_details,
+)
 
 
 def check_wifi(parameters: dict, player=None) -> str:

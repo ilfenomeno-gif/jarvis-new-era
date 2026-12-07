@@ -11,9 +11,12 @@ from __future__ import annotations
 import ast
 import importlib.util
 import inspect
+import json
 import logging
+import os
 import re
 import sys
+import tomllib
 import traceback
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -21,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from core.guardrails import resolve_safe_path
+from kernel.metrics import get_kernel_metrics
 
 
 def get_plugin_enabled(name: str) -> bool:
@@ -390,12 +394,83 @@ def _validate_ast(path: Path) -> PluginRecord:
     )
 
 
-def discover_plugins(plugins_dir: Path, core_tool_names: set[str],
-                      logger: Callable[[str], None] = print) -> PluginRegistry:
+_DEFAULT_PLUGIN_CACHE = Path(__file__).resolve().parent.parent / "data" / "plugin_ast_cache.json"
+
+
+def _resolve_plugin_cache_path(cache_path: Path | None) -> Path | None:
+    if cache_path is not None:
+        return Path(cache_path)
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    return _DEFAULT_PLUGIN_CACHE
+
+
+def _read_plugin_cache(path: Path | None) -> dict[str, dict]:
+    if path is None or not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("entries"), dict):
+            return dict(data["entries"])
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _write_plugin_cache(path: Path | None, entries: dict[str, dict]) -> None:
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps({"version": 1, "entries": entries}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _validate_manifest_toml(manifest_path: Path) -> PluginRecord:
+    raw = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+    name = str(raw.get("name") or manifest_path.parent.name).strip()
+    if not _NAME_RE.match(name):
+        return PluginRecord(name=name or manifest_path.parent.name, file=str(manifest_path), error="Invalid plugin name.")
+    desc = str(raw.get("description") or "").strip()
+    if not desc:
+        caps = ", ".join(str(x) for x in (raw.get("capabilities") or ()))
+        desc = f"{name} ({caps})" if caps else f"Plugin {name}"
+    params = raw.get("parameters") if isinstance(raw.get("parameters"), dict) else dict(_DEFAULT_PARAMS)
+    if params.get("type") != "OBJECT":
+        params = dict(_DEFAULT_PARAMS)
+    entry = str(raw.get("entry") or "plugin:run").strip()
+    mod_part, _, _ = entry.partition(":")
+    entry_py = manifest_path.parent / f"{mod_part.replace('.', '/')}.py"
+    return PluginRecord(
+        name=name,
+        description=desc,
+        parameters=params,
+        file=str(entry_py if entry_py.is_file() else manifest_path),
+        valid=True,
+        error="",
+        sandboxed=bool(raw.get("sandboxed", True)),
+        _loaded=False,
+    )
+
+
+def discover_plugins(
+    plugins_dir: Path,
+    core_tool_names: set[str],
+    logger: Callable[[str], None] = print,
+    *,
+    cache_path: Path | None = None,
+) -> PluginRegistry:
     """
     Scans plugins_dir for *.py files (skips files starting with '_', e.g. __init__.py,
-    _template.py, and any shared-helper modules an author prefixes with '_').
-    Metadata is parsed statically via AST without importing plugin modules in-process.
+    _template.py, and any shared-helper modules an author prefixes with '_') as well as
+    <name>/manifest.toml directories. Metadata is cached on disk and parsed without
+    importing plugin modules in-process.
     """
     try:
         resolve_safe_path(plugins_dir, allow_plugin_dir=True)
@@ -403,17 +478,67 @@ def discover_plugins(plugins_dir: Path, core_tool_names: set[str],
         logger(f"Plugin discovery blocked: {exc}")
         return PluginRegistry({}, logger)
     plugins_dir.mkdir(parents=True, exist_ok=True)
+    resolved_cache = _resolve_plugin_cache_path(cache_path)
+    disk_cache = _read_plugin_cache(resolved_cache)
+    new_cache: dict[str, dict] = dict(disk_cache)
+    cache_hits = 0
+    cache_misses = 0
     valid: dict[str, PluginRecord] = {}
     all_records: list[PluginRecord] = []
 
-    files = sorted(plugins_dir.glob("*.py"), key=lambda p: p.name)  # deterministic order
-    for path in files:
-        if path.name.startswith("_"):
+    candidates: list[tuple[str, Path]] = []
+    for item in sorted(plugins_dir.iterdir(), key=lambda p: p.name):
+        if item.name.startswith(("_", ".")):
             continue
+        if item.is_dir():
+            if (item / "manifest.toml").is_file():
+                candidates.append(("toml", item / "manifest.toml"))
+            else:
+                candidates.append(("dir_no_manifest", item))
+        elif item.is_file() and item.suffix.lower() == ".py":
+            candidates.append(("py", item))
+
+    for kind, path in candidates:
+        cache_key = str(path.resolve())
         try:
-            if path.suffix.lower() != ".py":
+            st = path.stat()
+            cached = disk_cache.get(cache_key)
+            if (
+                isinstance(cached, dict)
+                and cached.get("mtime_ns") == st.st_mtime_ns
+                and cached.get("size") == st.st_size
+            ):
+                cache_hits += 1
+                if cached.get("skip"):
+                    continue
+                rec = PluginRecord(
+                    name=str(cached["name"]),
+                    description=str(cached.get("description") or ""),
+                    parameters=dict(cached.get("parameters") or _DEFAULT_PARAMS),
+                    file=str(cached.get("file") or path),
+                    valid=bool(cached.get("valid", False)),
+                    error=str(cached.get("error") or ""),
+                    sandboxed=bool(cached.get("sandboxed", True)),
+                    _loaded=False,
+                )
+            elif kind == "dir_no_manifest":
+                cache_misses += 1
+                new_cache[cache_key] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "skip": True}
                 continue
-            rec = _validate_ast(path)
+            else:
+                cache_misses += 1
+                rec = _validate_manifest_toml(path) if kind == "toml" else _validate_ast(path)
+                new_cache[cache_key] = {
+                    "mtime_ns": st.st_mtime_ns,
+                    "size": st.st_size,
+                    "name": rec.name,
+                    "description": rec.description,
+                    "parameters": rec.parameters,
+                    "file": rec.file,
+                    "valid": rec.valid,
+                    "error": rec.error,
+                    "sandboxed": rec.sandboxed,
+                }
 
             if rec.valid and rec.name in core_tool_names:
                 rec = PluginRecord(
@@ -443,6 +568,17 @@ def discover_plugins(plugins_dir: Path, core_tool_names: set[str],
             logger(f"Plugin loaded: {rec.name} ({path.name})")
         else:
             logger(f"Plugin rejected: {path.name} — {rec.error}")
+
+    if cache_misses > 0 or len(new_cache) != len(disk_cache):
+        _write_plugin_cache(resolved_cache, new_cache)
+
+    get_kernel_metrics().record_discovery(
+        kind="plugins",
+        discovered=len(valid),
+        imported_at_boot=sum(1 for r in valid.values() if r._loaded),
+        cache_hits=cache_hits,
+        cache_misses=cache_misses,
+    )
 
     registry = PluginRegistry(valid, logger, reserved_tool_names=core_tool_names)
     registry._all_records = all_records

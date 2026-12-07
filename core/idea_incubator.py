@@ -8,9 +8,9 @@ import tempfile
 import threading
 import unicodedata
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Callable
 
 _STATUSES = frozenset({"active", "archived", "done"})
 _EDITABLE_FIELDS = frozenset({"text", "category", "status", "remind_at"})

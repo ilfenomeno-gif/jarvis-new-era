@@ -12,7 +12,22 @@ from contextlib import contextmanager
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-POLICY_PATH = BASE_DIR / "regole e vincoli" / "regole e vincoli.md"
+_PROJECT_POLICY_PATH = BASE_DIR / "regole e vincoli" / "regole e vincoli.md"
+_USER_CANONICAL_POLICY = (
+    Path.home() / "Downloads" / "Mark-LII-main" / "Mark-LII-main"
+    / "regole e vincoli" / "regole e vincoli.md"
+)
+
+
+def _select_policy_path(configured: str, canonical: Path, project: Path) -> Path:
+    if configured.strip():
+        return Path(configured.strip()).expanduser().resolve()
+    return canonical if canonical.is_file() or canonical.parent.parent.is_dir() else project
+
+
+POLICY_PATH = _select_policy_path(
+    os.environ.get("JARVIS_POLICY_PATH", ""), _USER_CANONICAL_POLICY, _PROJECT_POLICY_PATH
+)
 
 _BLOCKED_COMMAND = re.compile(
     r"(?:\brm\b|\bdel\b|\berase\b|\brmdir\b|\brd\b|"
@@ -165,7 +180,7 @@ def require_policy_file() -> str:
     return POLICY_PATH.read_text(encoding="utf-8")
 
 
-def append_rule(rule: str, *, confirmed: bool = True) -> None:
+def append_rule(rule: str, *, confirmed: bool = False) -> None:
     """Persist a newly supplied rule in the canonical policy file when confirmed."""
     if not confirmed:
         raise PermissionError("Blocked: updating security policy rules requires explicit confirmation")

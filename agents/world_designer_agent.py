@@ -5,11 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any
 
 from core.fables_world import WorldModel
 from core.internal_workflow import default_database_path
@@ -152,7 +153,7 @@ class WorldDesignerAgent:
             state, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )
         fingerprint = hashlib.sha256(
-            f"{world.fingerprint}\0{state_json}".encode("utf-8")
+            f"{world.fingerprint}\0{state_json}".encode()
         ).hexdigest()
         record_id = f"world_{fingerprint[:24]}"
         timestamp = _now()

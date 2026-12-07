@@ -308,29 +308,74 @@ class Diagnostics:
         )
 
 
-def check_sqlite_health(root: Path = ROOT) -> str:
-    """Read-only SQLite integrity check across existing memory databases."""
+def _collect_sqlite_candidates(root: Path) -> list[Path]:
+    candidates: list[Path] = []
     memory_dir = root / "memory"
-    if not memory_dir.exists():
-        raise SkipDiagnostic("Cartella memory non presente.")
-    databases = sorted(memory_dir.glob("*.sqlite3"))
+    if memory_dir.is_dir():
+        candidates.extend(sorted(memory_dir.glob("*.sqlite3")))
+    for rel in (Path("data") / "agent_os.db", Path("n8n-data") / ".n8n" / "database.sqlite"):
+        path = root / rel
+        if path.is_file():
+            candidates.append(path)
+    if root.resolve() == ROOT.resolve() or os.environ.get("JARVIS_WORKFLOW_DB"):
+        from core.internal_workflow import default_database_path
+
+        wf_db = default_database_path()
+        if wf_db.is_file():
+            candidates.append(wf_db)
+
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for path in candidates:
+        resolved = path.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append(path)
+    return unique
+
+
+def check_sqlite_health(root: Path = ROOT) -> str:
+    """Read-only SQLite integrity check across existing memory and runtime databases."""
+    databases = _collect_sqlite_candidates(root)
     if not databases:
         raise SkipDiagnostic("Nessun database SQLite trovato.")
     checked: list[str] = []
     for db in databases:
-        conn = sqlite3.connect(f"file:{db.resolve().as_posix()}?mode=ro", uri=True)
         try:
-            row = conn.execute("PRAGMA quick_check").fetchone()
+            conn = sqlite3.connect(f"file:{db.resolve().as_posix()}?mode=ro", uri=True)
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).casefold()
+            if "readonly" in msg or "unable to open" in msg:
+                checked.append(f"{db.name}:skip(ro)")
+                continue
+            raise
+        try:
+            try:
+                row = conn.execute("PRAGMA quick_check").fetchone()
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).casefold()
+                if "readonly" in msg or "unable to open" in msg:
+                    checked.append(f"{db.name}:skip(ro)")
+                    continue
+                raise
             status = row[0] if row else "unknown"
             if status != "ok":
                 raise DiagnosticFailure(f"{db.name}: PRAGMA quick_check={status}")
+            wal_path = Path(f"{db}-wal")
+            if wal_path.is_file():
+                wal_size = wal_path.stat().st_size
+                if wal_size > 2 * 1024 * 1024:
+                    checked.append(f"{db.name}:ok(wal={wal_size / (1024 * 1024):.1f}MB)")
+                    continue
             checked.append(f"{db.name}:ok")
         finally:
             conn.close()
     return ", ".join(checked)
 
 
-def check_local_ports(ports: tuple[int, ...] = (8000, 8765, 8768, 4173)) -> str:
+def check_local_ports(
+    ports: tuple[int, ...] = (8000, 8001, 8765, 8766, 8767, 8768, 4173),
+) -> str:
     """Inspect whether known local Jarvis TCP ports are listening (non-mutating)."""
     states: list[str] = []
     for port in ports:

@@ -147,10 +147,12 @@ def test_turn_correlator_discards_timed_out_task():
 
 def test_iris_reveal_routing_native_hud_and_gev_ui_retry(monkeypatch):
     from types import SimpleNamespace
+
     from PyQt6.QtWidgets import QApplication
+
+    import ui
     from core.tool_router import ToolRouter
     from ui_components.native_hud import NativeJarvisHud
-    import ui
 
     decls = [
         {"name": "hud_control", "description": "d", "parameters": {"type": "OBJECT", "properties": {}}},
