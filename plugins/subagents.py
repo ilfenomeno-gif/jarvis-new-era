@@ -26,8 +26,10 @@ from pathlib import Path
 from plugins import _agent_llm
 from plugins.fs_sandbox import FsSandbox
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-ROLES_DIR = BASE_DIR / "prompts" / "agents"
+from core.paths import get_base_path, get_writable_path
+
+BASE_DIR = get_writable_path()
+ROLES_DIR = get_base_path() / "prompts" / "agents"
 
 _MAX_TOOL_STEPS = 6
 _MAX_TOOL_RESULT_CHARS = 6000

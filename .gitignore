@@ -52,3 +52,7 @@ desktop.ini
 
 third_party/stable-fast-3d/
 /tests/e2e/reports/
+
+# PyInstaller output
+dist/
+build/

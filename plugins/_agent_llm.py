@@ -20,7 +20,9 @@ import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+from core.paths import get_writable_path
+
+BASE_DIR = get_writable_path()
 CONFIG_PATH = BASE_DIR / "config" / "subagents.json"
 
 # DeepSeek: base URL and model names verified against https://api-docs.deepseek.com/

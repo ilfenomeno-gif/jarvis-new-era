@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -47,6 +48,16 @@ _ALLOWED_ENV_KEYS = (
 
 class SandboxError(RuntimeError):
     pass
+
+
+def _worker_python() -> str:
+    """Interpreter for sandbox workers; a frozen exe is not one (it would relaunch Jarvis)."""
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    found = os.environ.get("JARVIS_SANDBOX_PYTHON") or shutil.which("python")
+    if not found:
+        raise SandboxError("sandboxed plugins need Python on PATH (or JARVIS_SANDBOX_PYTHON) in the .exe build")
+    return found
 
 
 def _build_sandbox_env(project_root: Path = _PROJECT_ROOT) -> dict[str, str]:
@@ -198,7 +209,7 @@ def run_sandboxed(
 
     with trusted_internal_subprocess():
         proc = subprocess.Popen(
-            [python or sys.executable, str(_WORKER)],
+            [python or _worker_python(), str(_WORKER)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

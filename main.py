@@ -137,6 +137,7 @@ from core.hud_bridge import HudBridge
 from core.intent_router import route_tool
 from core.page_reader import PAGE_READ_MODES
 from core.plugin_loader import discover_plugins
+from core.paths import get_base_path
 from core.proactive_engine import ProactiveEngine, parse_pause_command
 from core.prompt_router import PromptRouter
 from core.stt import (
@@ -1597,7 +1598,7 @@ class JarvisLive:
                 self.ui.write_log(f"SYS: {msg}")
 
         self._plugin_registry = discover_plugins(
-            plugins_dir=Path(__file__).resolve().parent / "plugins",
+            plugins_dir=get_base_path() / "plugins",
             core_tool_names=_core_names,
             logger=_log_plugin_msg,
         )
@@ -5821,9 +5822,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--hud-port", type=int)
     parser.add_argument("--startup-smoke", action="store_true")
+    parser.add_argument("--check-plugins", action="store_true")
     runtime_options, _remaining_args = parser.parse_known_args(
         sys.argv[1:] if argv is None else argv
     )
+    if runtime_options.check_plugins:
+        # Packaging check: the bundled plugins dir is found and the plugins are discovered.
+        registry = discover_plugins(plugins_dir=get_base_path() / "plugins", core_tool_names=set())
+        print(f"JARVIS_PLUGINS_LOADED {len(registry._plugins)} dir={get_base_path() / 'plugins'}", flush=True)
+        return
     if runtime_options.hud_port is not None:
         if not 0 <= runtime_options.hud_port <= 65535:
             parser.error("--hud-port must be between 0 and 65535.")

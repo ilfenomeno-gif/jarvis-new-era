@@ -21,7 +21,9 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+from core.paths import get_writable_path
+
+BASE_DIR = get_writable_path()
 CONFIG_PATH = BASE_DIR / "config" / "fs_sandbox.json"
 DEFAULT_ROOT = BASE_DIR / "workspace"
 

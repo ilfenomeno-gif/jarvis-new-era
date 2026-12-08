@@ -88,3 +88,14 @@ Free-model limits (per OpenRouter docs, may change): about 20 requests/minute an
 
 Create `prompts/agents/<name>.md` with sections `## Task`, `## Constraints`, `## Output format`, `## Directives` and `## Tools`.
 `## Tools` is a bullet list of allowed tools (`web_research.search`, `web_research.fetch`, `fs_sandbox.mkdir|write_file|append_file|read_file|list_dir|move|copy`); anything not listed is denied. File access always goes through `fs_sandbox`.
+
+## Eseguibile Windows (PyInstaller)
+
+Build: `powershell -ExecutionPolicy Bypass -File build_exe.ps1` (usa `jarvis.spec`, modalita onedir) -> `dist\Jarvis\Jarvis.exe`.
+
+- Plugin, prompt e config di esempio sono inclusi nel bundle; `workspace/`, `config/subagents.json` e i log vengono creati accanto all'exe.
+- `config/api_keys.json` non e incluso: le chiavi vanno impostate come variabili d'ambiente.
+- Con Ollama, il servizio deve essere in esecuzione (`ollama serve`) con il modello scaricato.
+- I plugin sandboxed richiedono Python nel PATH o `JARVIS_SANDBOX_PYTHON`.
+- Verifica: `dist\Jarvis\Jarvis.exe --check-plugins`.
+

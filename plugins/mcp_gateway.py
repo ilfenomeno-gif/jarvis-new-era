@@ -15,7 +15,9 @@ from pathlib import Path
 
 from plugins._gev_mcp_client import McpClientError, McpStdioClient
 
-BASE_DIR = Path(__file__).resolve().parent.parent
+from core.paths import get_writable_path
+
+BASE_DIR = get_writable_path()
 CONFIG_PATH = BASE_DIR / "config" / "mcp_servers.json"
 _MAX_RESULT_CHARS = 6000
 
