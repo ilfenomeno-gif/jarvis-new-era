@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import os
+import random
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -37,6 +39,11 @@ PRESETS: dict[str, dict] = {
 }
 
 HttpFn = Callable[[str, str, dict, bytes | None, float], tuple[int, bytes]]
+
+_MAX_ATTEMPTS = 3  # first try + 2 retries, waits ~1s then ~2s
+_BACKOFF_BASE_S = 1.0
+_RETRY_STATUSES = {429, 503}
+_sleep = time.sleep  # indirection so tests can avoid real waiting
 
 
 class ProviderError(RuntimeError):
@@ -73,6 +80,20 @@ class OpenAICompatChat:
     def available(self) -> bool:
         return not self.api_key_env or bool(os.environ.get(self.api_key_env, "").strip())
 
+    def _post_with_retry(self, headers: dict, body: bytes) -> tuple[int, bytes]:
+        """Retry only transient statuses (429/503) with exponential backoff + jitter.
+
+        Why: Google documents retry with backoff for these; other 4xx are permanent
+        and must fail fast. Only the status code is surfaced, never headers or body.
+        """
+        status, raw = 0, b""
+        for attempt in range(_MAX_ATTEMPTS):
+            status, raw = self._http("POST", f"{self.base_url}/chat/completions", headers, body, self.timeout)
+            if status not in _RETRY_STATUSES or attempt == _MAX_ATTEMPTS - 1:
+                break
+            _sleep(_BACKOFF_BASE_S * (2**attempt) + random.uniform(0, 0.25))
+        return status, raw
+
     def chat(self, messages: list[dict], max_tokens: int = 2048) -> str:
         if not self.available:
             raise ProviderError(f"provider '{self.name}' is disabled: {self.api_key_env} is not set")
@@ -83,7 +104,7 @@ class OpenAICompatChat:
             {"model": self.model, "messages": messages, "max_tokens": max_tokens, "stream": False}
         ).encode("utf-8")
         try:
-            status, raw = self._http("POST", f"{self.base_url}/chat/completions", headers, body, self.timeout)
+            status, raw = self._post_with_retry(headers, body)
         except OSError as exc:
             raise ProviderError(f"provider '{self.name}' unreachable: {type(exc).__name__}") from exc
         if status != 200:

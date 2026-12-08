@@ -77,6 +77,53 @@ def test_supervisor_json_tool_call_over_gemini(tmp_path, monkeypatch):
     out = sup.delegate("implementer", "write", project="p")
     assert out["ok"] and (root / "p" / "a.txt").read_text() == "hi"
 
+def _sequence(statuses, calls):
+    ok = json.dumps({"choices": [{"message": {"content": "pong"}}]}).encode()
+
+    def http(method, url, headers, data, timeout):
+        calls.append(1)
+        status = statuses[min(len(calls) - 1, len(statuses) - 1)]
+        return status, ok if status == 200 else b"upstream busy"
+
+    return http
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    waited = []
+    monkeypatch.setattr(llm, "_sleep", waited.append)
+    monkeypatch.setenv("GEMINI_API_KEY", "g-secret-abcdefgh")
+    return waited
+
+
+def test_retry_on_503_then_success(sleeps):
+    calls = []
+    provider = llm.build_provider("gemini", {}, http=_sequence([503, 200], calls))
+    assert provider.chat([]) == "pong"
+    assert len(calls) == 2 and len(sleeps) == 1 and 1.0 <= sleeps[0] < 1.3
+
+
+def test_no_retry_on_400(sleeps):
+    calls = []
+    provider = llm.build_provider("gemini", {}, http=_sequence([400], calls))
+    with pytest.raises(llm.ProviderError, match="HTTP 400"):
+        provider.chat([])
+    assert len(calls) == 1 and sleeps == []
+
+
+def test_all_attempts_fail_with_clear_error(sleeps):
+    calls = []
+    provider = llm.build_provider("gemini", {}, http=_sequence([503], calls))
+    with pytest.raises(llm.ProviderError) as exc:
+        provider.chat([])
+    assert "HTTP 503" in str(exc.value) and "g-secret-abcdefgh" not in str(exc.value)
+    assert len(calls) == 3 and len(sleeps) == 2 and 2.0 <= sleeps[1] < 2.3
+
+
+def test_retry_on_429(sleeps):
+    calls = []
+    provider = llm.build_provider("gemini", {}, http=_sequence([429, 200], calls))
+    assert provider.chat([]) == "pong" and len(calls) == 2
 
 @pytest.mark.live
 def test_live_gemini():
