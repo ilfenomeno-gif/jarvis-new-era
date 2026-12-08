@@ -279,7 +279,7 @@ def test_unified_toolref_covers_plugins_and_actions_lazily(tmp_path) -> None:
     all_refs = reg.scan_unified()
     plugin_count = sum(1 for r in all_refs.values() if r.kind == "plugin")
     action_count = sum(1 for r in all_refs.values() if r.kind == "action")
-    assert plugin_count == 24
+    assert plugin_count == 25
     assert action_count >= 90
     assert reg.imported_names == set()
 
