@@ -1,0 +1,86 @@
+"""Gemini (OpenAI-compatible endpoint) as a sub-agent provider: mocked HTTP, live opt-in."""
+
+import json
+import os
+
+import pytest
+
+from plugins import _agent_llm as llm
+from plugins import subagents
+
+
+def _http(captured, status=200, payload=None):
+    body = payload if payload is not None else {"choices": [{"message": {"content": "pong"}}]}
+
+    def http(method, url, headers, data, timeout):
+        captured.update(url=url, headers=headers, body=json.loads(data))
+        return status, json.dumps(body).encode()
+
+    return http
+
+
+def test_disabled_without_key(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    assert llm.build_provider("gemini", {}) is None
+
+
+def test_request_shape(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "g-test-1234567890")
+    seen = {}
+    provider = llm.build_provider("gemini", {}, http=_http(seen))
+    assert provider.chat([{"role": "user", "content": "ping"}]) == "pong"
+    assert seen["url"] == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    assert seen["headers"]["Authorization"] == "Bearer g-test-1234567890"
+    assert seen["body"]["model"] == "gemini-4-hydrogen"
+
+
+def test_http_error_does_not_leak_key(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "g-secret-abcdefgh")
+    provider = llm.build_provider("gemini", {}, http=lambda *a: (403, b"g-secret-abcdefgh"))
+    with pytest.raises(llm.ProviderError) as exc:
+        provider.chat([])
+    assert "g-secret-abcdefgh" not in str(exc.value)
+
+
+def test_default_stays_deepseek_and_role_mapping(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "g-test-1234567890")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-1234567890")
+    seen = {}
+    factory = lambda n, c, model=None: llm.build_provider(n, c, http=_http(seen), model=model)  # noqa: E731
+    llm.provider_for_role("researcher", {}, factory).chat([])
+    assert seen["url"].startswith("https://api.deepseek.com")
+    config = {"roles": {"reviewer": {"provider": "gemini"}}}
+    llm.provider_for_role("reviewer", config, factory).chat([])
+    assert "generativelanguage.googleapis.com" in seen["url"]
+
+
+def test_supervisor_json_tool_call_over_gemini(tmp_path, monkeypatch):
+    """The supervisor reads tool calls as JSON text, so Gemini plain chat replies suffice."""
+    from plugins.fs_sandbox import FsSandbox
+
+    monkeypatch.setenv("GEMINI_API_KEY", "g-test-1234567890")
+    root = tmp_path / "workspace"
+    root.mkdir()
+    replies = [
+        {"choices": [{"message": {"content": json.dumps({"tool": "fs_sandbox.write_file", "args": {"path": "a.txt", "content": "hi"}})}}]},
+        {"choices": [{"message": {"content": "## Files\n- a.txt\n## Assumptions\n- none\n"}}]},
+    ]
+
+    def http(method, url, headers, data, timeout):
+        return 200, json.dumps(replies.pop(0)).encode()
+
+    sup = subagents.Supervisor(
+        sandbox=FsSandbox(allowed_roots=[str(root)], config_path=tmp_path / "none.json"),
+        config={"default_provider": "gemini"},
+        provider_factory=lambda n, c, model=None: llm.build_provider(n, c, http=http, model=model),
+    )
+    out = sup.delegate("implementer", "write", project="p")
+    assert out["ok"] and (root / "p" / "a.txt").read_text() == "hi"
+
+
+@pytest.mark.live
+def test_live_gemini():
+    if os.environ.get("JARVIS_LIVE_TESTS") != "1" or not os.environ.get("GEMINI_API_KEY"):
+        pytest.skip("needs JARVIS_LIVE_TESTS=1 and GEMINI_API_KEY")
+    provider = llm.build_provider("gemini", {})
+    assert provider.chat([{"role": "user", "content": "Reply with the word ok."}], max_tokens=64)

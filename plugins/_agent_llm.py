@@ -28,6 +28,12 @@ PRESETS: dict[str, dict] = {
         "model": "deepseek-flash",
         "api_key_env": "DEEPSEEK_API_KEY",
     },
+    # Gemini OpenAI-compatible endpoint: https://ai.google.dev/gemini-api/docs/openai
+    "gemini": {
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "model": "gemini-4-hydrogen",
+        "api_key_env": "GEMINI_API_KEY",
+    },
 }
 
 HttpFn = Callable[[str, str, dict, bytes | None, float], tuple[int, bytes]]

@@ -26,6 +26,8 @@ Open a new terminal afterwards: Windows only injects user variables into new pro
 
 Any OpenAI-compatible provider can be added under `providers` with `base_url`, `model`, `api_key_env`.
 
+Built-in presets: `deepseek` (default, `DEEPSEEK_API_KEY`) and `gemini` (`GEMINI_API_KEY`, model `gemini-4-hydrogen`, endpoint `https://generativelanguage.googleapis.com/v1beta/openai/`, [docs](https://ai.google.dev/gemini-api/docs/openai)). The code default stays DeepSeek; to use Gemini set `"default_provider": "gemini"` or map single roles, e.g. `"roles": {"reviewer": {"provider": "gemini"}}`. A provider whose key is missing is disabled, never an error at startup.
+
 `config/fs_sandbox.json` can only **add** blocked patterns or change limits/roots; the default root is `workspace/`.
 
 ## Usage
