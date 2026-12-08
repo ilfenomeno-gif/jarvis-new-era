@@ -1,0 +1,124 @@
+"""Minimal OpenAI-compatible chat client used by the sub-agent supervisor.
+
+Why separate from ``providers/``: that package speaks the Gemini Live dialect and
+is configured from the UI (keys stored in api_keys.json). Sub-agents need one
+plain text completion and keys from the process environment only, so this is a
+small stdlib client with no import-time cost and no required dependency.
+
+API keys are read from environment variables at call time and are never written
+to config, logs or error messages.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+CONFIG_PATH = BASE_DIR / "config" / "subagents.json"
+
+# DeepSeek: base URL and model names verified against https://api-docs.deepseek.com/
+PRESETS: dict[str, dict] = {
+    "deepseek": {
+        "base_url": "https://api.deepseek.com",
+        "model": "deepseek-flash",
+        "api_key_env": "DEEPSEEK_API_KEY",
+    },
+}
+
+HttpFn = Callable[[str, str, dict, bytes | None, float], tuple[int, bytes]]
+
+
+class ProviderError(RuntimeError):
+    pass
+
+
+def _default_http(method: str, url: str, headers: dict, body: bytes | None, timeout: float) -> tuple[int, bytes]:
+    request = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - https/http base_url from local config
+            return response.status, response.read(4_000_000)
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read(2000)
+
+
+class OpenAICompatChat:
+    def __init__(
+        self,
+        name: str,
+        base_url: str,
+        model: str,
+        api_key_env: str = "",
+        timeout: float = 120.0,
+        http: HttpFn | None = None,
+    ) -> None:
+        self.name = name
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.api_key_env = api_key_env
+        self.timeout = timeout
+        self._http = http or _default_http
+
+    @property
+    def available(self) -> bool:
+        return not self.api_key_env or bool(os.environ.get(self.api_key_env, "").strip())
+
+    def chat(self, messages: list[dict], max_tokens: int = 2048) -> str:
+        if not self.available:
+            raise ProviderError(f"provider '{self.name}' is disabled: {self.api_key_env} is not set")
+        headers = {"Content-Type": "application/json", "User-Agent": "jarvis-subagents/1.0"}
+        if self.api_key_env:
+            headers["Authorization"] = f"Bearer {os.environ[self.api_key_env].strip()}"
+        body = json.dumps(
+            {"model": self.model, "messages": messages, "max_tokens": max_tokens, "stream": False}
+        ).encode("utf-8")
+        try:
+            status, raw = self._http("POST", f"{self.base_url}/chat/completions", headers, body, self.timeout)
+        except OSError as exc:
+            raise ProviderError(f"provider '{self.name}' unreachable: {type(exc).__name__}") from exc
+        if status != 200:
+            raise ProviderError(f"provider '{self.name}' returned HTTP {status}")
+        try:
+            content = json.loads(raw.decode("utf-8", errors="replace"))["choices"][0]["message"]["content"]
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise ProviderError(f"provider '{self.name}' returned an unexpected payload") from exc
+        return content if isinstance(content, str) else ""
+
+
+def load_agent_config(path: Path | None = None) -> dict:
+    try:
+        data = json.loads((path or CONFIG_PATH).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def build_provider(name: str, config: dict, http: HttpFn | None = None, model: str | None = None):
+    """Provider for ``name`` or None when unknown/disabled (never raises)."""
+    spec = dict(PRESETS.get(name, {}))
+    custom = (config.get("providers") or {}).get(name)
+    if isinstance(custom, dict):
+        spec.update({k: v for k, v in custom.items() if isinstance(v, str)})
+    if not spec.get("base_url") or not spec.get("model"):
+        return None
+    provider = OpenAICompatChat(
+        name,
+        spec["base_url"],
+        model or spec["model"],
+        spec.get("api_key_env", ""),
+        http=http,
+    )
+    return provider if provider.available else None
+
+
+def provider_for_role(role: str, config: dict, factory=build_provider):
+    """Per-role provider/model from config, falling back to ``default_provider``."""
+    override = (config.get("roles") or {}).get(role)
+    override = override if isinstance(override, dict) else {}
+    name = override.get("provider") or config.get("default_provider") or "deepseek"
+    model = override.get("model")
+    return factory(str(name), config, model=model if isinstance(model, str) else None)
