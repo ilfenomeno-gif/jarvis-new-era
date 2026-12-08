@@ -59,6 +59,36 @@ def _default_http(method: str, url: str, headers: dict, body: bytes | None, time
         return exc.code, exc.read(2000)
 
 
+def _reply_text(choice: dict) -> str | None:
+    """Text of a chat choice; native tool_calls become the supervisor's ``{"tool","args"}`` JSON.
+
+    Returns None only when the choice has neither text nor tool calls nor a recognisable shape.
+    """
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        text = choice.get("text")
+        return text if isinstance(text, str) else None
+    content = message.get("content")
+    if isinstance(content, list):  # content parts
+        content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+    if isinstance(content, str) and content.strip():
+        return content
+    calls = message.get("tool_calls")
+    if isinstance(calls, list) and calls:
+        fn = calls[0].get("function") or {}
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args) if args.strip() else {}
+            except ValueError:
+                args = {}
+        if fn.get("name"):
+            return json.dumps({"tool": fn["name"], "args": args if isinstance(args, dict) else {}})
+    if "content" in message or "tool_calls" in message:
+        return content if isinstance(content, str) else ""
+    return None
+
+
 class OpenAICompatChat:
     def __init__(
         self,
@@ -110,10 +140,13 @@ class OpenAICompatChat:
         if status != 200:
             raise ProviderError(f"provider '{self.name}' returned HTTP {status}")
         try:
-            content = json.loads(raw.decode("utf-8", errors="replace"))["choices"][0]["message"]["content"]
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            choice = json.loads(raw.decode("utf-8", errors="replace"))["choices"][0]
+            text = _reply_text(choice)
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             raise ProviderError(f"provider '{self.name}' returned an unexpected payload") from exc
-        return content if isinstance(content, str) else ""
+        if text is None:
+            raise ProviderError(f"provider '{self.name}' returned an unexpected payload")
+        return text
 
 
 def load_agent_config(path: Path | None = None) -> dict:

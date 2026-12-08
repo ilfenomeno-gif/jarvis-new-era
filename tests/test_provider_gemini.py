@@ -42,6 +42,34 @@ def test_http_error_does_not_leak_key(monkeypatch):
     assert "g-secret-abcdefgh" not in str(exc.value)
 
 
+def _chat_with(monkeypatch, message):
+    monkeypatch.setenv("GEMINI_API_KEY", "g-test-1234567890")
+    payload = {"choices": [{"message": message}]}
+    return llm.build_provider("gemini", {}, http=_http({}, payload=payload)).chat([])
+
+
+def test_native_tool_calls_become_supervisor_json(monkeypatch):
+    message = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [{"id": "1", "type": "function", "function": {
+            "name": "web_research.search", "arguments": '{"query": "rome weather"}'}}],
+    }
+    out = _chat_with(monkeypatch, message)
+    assert subagents._extract_json(out) == {"tool": "web_research.search", "args": {"query": "rome weather"}}
+
+
+def test_markdown_fenced_json_is_extractable(monkeypatch):
+    fenced = '```json\n{"tool": "fs_sandbox.write", "args": {"path": "a.txt"}}\n```'
+    out = _chat_with(monkeypatch, {"content": fenced})
+    assert subagents._extract_json(out) == {"tool": "fs_sandbox.write", "args": {"path": "a.txt"}}
+
+
+def test_content_parts_and_empty_message(monkeypatch):
+    assert _chat_with(monkeypatch, {"content": [{"type": "text", "text": "hi"}]}) == "hi"
+    assert _chat_with(monkeypatch, {"content": None}) == ""
+
+
 def test_default_stays_deepseek_and_role_mapping(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "g-test-1234567890")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-1234567890")
