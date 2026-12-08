@@ -42,6 +42,22 @@ def test_full_run_writes_report_and_artifacts(tmp_path):
     assert json.loads((root / ".plan" / "x.json").read_text())["queue"] == []
 
 
+def test_report_lists_skipped_existing_files(tmp_path):
+    write = '{"tool": "fs_sandbox.write_file", "args": {"path": "todo.py", "content": "x = 1\\n"}}'
+    replies = iter([write, "done", write, "done"])
+
+    class Scripted:
+        def chat(self, messages, max_tokens=2048):
+            return next(replies)
+
+    sup, root = make(tmp_path, Scripted())
+    sup.start("g", "x", steps=[{"role": "implementer", "task": "a"}])
+    out = sup.start("g", "x", steps=[{"role": "implementer", "task": "a"}])
+    report = open(out["report"], encoding="utf-8").read()
+    assert "## Files skipped (already exist)" in report
+    assert "x/todo.py" in report.split("## Files skipped (already exist)")[1].split("## Sources")[0]
+
+
 def test_step_limit_interrupts_then_resume_finishes(tmp_path):
     sup, root = make(tmp_path, Fake())
     first = sup.start("g", "x", steps=STEPS, max_steps=2)

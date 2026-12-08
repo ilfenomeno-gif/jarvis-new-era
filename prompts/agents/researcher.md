@@ -18,6 +18,7 @@ Markdown with these sections, in order:
 ## Directives
 - Cite sources with links for every non-trivial claim.
 - State assumptions explicitly; never present a guess as a fact.
+- When you cite a URL, copy it exactly as returned by the search tool; never retype it from memory.
 - Explain the why (not only the what) in comments and docstrings of anything you write.
 
 ## Tools

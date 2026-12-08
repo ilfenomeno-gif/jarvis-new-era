@@ -241,6 +241,10 @@ class Supervisor:
                     params[key] = f"{project}/{value}"
             existed = self._exists(params.get("path"))
             result = self.sandbox.execute(action, **params)
+            if not result["ok"] and action == "write_file" and existed and not params.get("overwrite"):
+                skipped = run.setdefault("skipped", [])
+                if params["path"] not in skipped:
+                    skipped.append(params["path"])
             if result["ok"] and action in {"write_file", "append_file", "mkdir", "copy", "move"}:
                 for path in result["paths"][:50]:
                     kind = "modified" if (existed and action in {"write_file", "append_file"}) else "created"
@@ -332,6 +336,7 @@ class Supervisor:
             return {"ok": False, "error": "task is required"}
         run = run if run is not None else self._new_run()
         before_files = set(run["files"])
+        before_skipped = set(run.get("skipped", []))
         before_sources = set(run["sources"])
         result = self._agent_turn(spec, str(task), self._build_context(context_refs, project), project, run)
         if result.get("interrupted"):
@@ -344,6 +349,7 @@ class Supervisor:
             "output": result.get("output", ""),
             "error": result.get("error"),
             "files": {p: k for p, k in run["files"].items() if p not in before_files},
+            "skipped": [p for p in run.get("skipped", []) if p not in before_skipped],
             "sources": {u: t for u, t in run["sources"].items() if u not in before_sources},
             "finished": _now(),
         }
@@ -449,10 +455,12 @@ class Supervisor:
 
     def _write_report(self, plan: dict) -> str:
         files: dict[str, str] = {}
+        skipped: list[str] = []
         sources: dict[str, str] = {}
         assumptions: list[str] = []
         for step in plan["steps"]:
             files.update(step.get("files", {}))
+            skipped += step.get("skipped", [])
             sources.update(step.get("sources", {}))
             sources.update({u: "" for u in _URL_RE.findall(step.get("output", ""))})
             assumptions += self._parse_assumptions(step.get("output", ""))
@@ -462,7 +470,10 @@ class Supervisor:
             f"- Status: **{plan['status']}**" + (f" ({plan['reason']})" if plan.get("reason") else ""),
             f"- Generated: {_now()}", "", "## Goal", plan.get("goal", ""), "", "## Roles involved",
             *(f"- {r}" for r in roles or ["(none)"]), "", "## Files created/modified",
-            *(f"- {k}: `{p}`" for p, k in files.items() or [("-", "none")]), "", "## Sources",
+            *(f"- {k}: `{p}`" for p, k in files.items() or [("-", "none")]), "",
+            "## Files skipped (already exist)",
+            *([f"- `{p}`" for p in dict.fromkeys(skipped)] or ["- none"]), "",
+            "## Sources",
             *(f"- [{t or u}]({u})" for u, t in sources.items() or [("none", "")]), "", "## Assumptions",
             *(f"- {a}" for a in dict.fromkeys(assumptions) or ["none"]), "", "## Steps",
             *(f"- {s['id']}. {s['role']} - {s['status']}: {s['task'][:120]}" for s in plan["steps"]),

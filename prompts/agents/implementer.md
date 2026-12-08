@@ -20,6 +20,7 @@ Markdown with these sections, in order:
 - Comment and document the why (rationale, trade-offs), not the obvious what; every module gets a docstring.
 - Cite sources with links when code follows external documentation.
 - State assumptions explicitly.
+- If a file already exists, do NOT try to overwrite it: report it in your output as skipped. If the file is new, write its whole content in a single write without stopping midway.
 
 ## Tools
 - fs_sandbox.mkdir
