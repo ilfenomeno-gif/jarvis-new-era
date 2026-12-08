@@ -40,7 +40,7 @@ PRESETS: dict[str, dict] = {
 
 HttpFn = Callable[[str, str, dict, bytes | None, float], tuple[int, bytes]]
 
-_MAX_ATTEMPTS = 3  # first try + 2 retries, waits ~1s then ~2s
+_MAX_ATTEMPTS = 5  # first try + 4 retries, waits ~1s, 2s, 4s, 8s
 _BACKOFF_BASE_S = 1.0
 _RETRY_STATUSES = {429, 503}
 _sleep = time.sleep  # indirection so tests can avoid real waiting

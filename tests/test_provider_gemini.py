@@ -166,7 +166,8 @@ def test_all_attempts_fail_with_clear_error(sleeps):
     with pytest.raises(llm.ProviderError) as exc:
         provider.chat([])
     assert "HTTP 503" in str(exc.value) and "g-secret-abcdefgh" not in str(exc.value)
-    assert len(calls) == 3 and len(sleeps) == 2 and 2.0 <= sleeps[1] < 2.3
+    assert len(calls) == 5 and len(sleeps) == 4
+    assert [int(s) for s in sleeps] == [1, 2, 4, 8]
 
 
 def test_retry_on_429(sleeps):
