@@ -30,6 +30,23 @@ Built-in presets: `deepseek` (default, `DEEPSEEK_API_KEY`) and `gemini` (`GEMINI
 
 `config/fs_sandbox.json` can only **add** blocked patterns or change limits/roots; the default root is `workspace/`.
 
+## Provider Ollama (locale)
+
+Preset `ollama`: endpoint `http://localhost:11434/v1` ([docs](https://docs.ollama.com/api/openai-compatibility)), default model `qwen3`. No account or key is needed: the client requires a key, so `OLLAMA_API_KEY` defaults to `ollama` and Ollama ignores it. Set the variable only if you put a proxy with auth in front.
+
+```powershell
+ollama pull qwen3        # or: ollama pull gpt-oss:20b
+ollama serve             # if the service is not already running
+```
+
+Select it in the local `config/subagents.json`:
+
+```json
+{"default_provider": "ollama", "model": "gpt-oss:20b", "timeout": 600}
+```
+
+Local models are slow on long prompts: raise `timeout` (default 120s per request). If the server is down you get `provider 'ollama' unreachable: ConnectionRefusedError`. Tool use works through JSON in the reply text (and native `tool_calls`, converted automatically), but small models follow the JSON format less reliably than hosted ones.
+
 ## Provider OpenRouter
 
 Preset `openrouter`: endpoint `https://openrouter.ai/api/v1`, key from `OPENROUTER_API_KEY` (environment only), default model `minimax/minimax-m2.5:free`. Select it in the local `config/subagents.json`:

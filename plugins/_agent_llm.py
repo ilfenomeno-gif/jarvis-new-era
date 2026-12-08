@@ -42,6 +42,14 @@ PRESETS: dict[str, dict] = {
         "model": "minimax/minimax-m2.5:free",
         "api_key_env": "OPENROUTER_API_KEY",
     },
+    # Local Ollama OpenAI-compatible API: https://docs.ollama.com/api/openai-compatibility
+    # The key is required by the client but ignored by Ollama, hence the default.
+    "ollama": {
+        "base_url": "http://localhost:11434/v1",
+        "model": "qwen3",
+        "api_key_env": "OLLAMA_API_KEY",
+        "api_key_default": "ollama",
+    },
 }
 
 HttpFn = Callable[[str, str, dict, bytes | None, float], tuple[int, bytes]]
@@ -104,17 +112,22 @@ class OpenAICompatChat:
         api_key_env: str = "",
         timeout: float = 120.0,
         http: HttpFn | None = None,
+        api_key_default: str = "",
     ) -> None:
         self.name = name
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key_env = api_key_env
+        self.api_key_default = api_key_default
         self.timeout = timeout
         self._http = http or _default_http
 
+    def _api_key(self) -> str:
+        return os.environ.get(self.api_key_env, "").strip() or self.api_key_default
+
     @property
     def available(self) -> bool:
-        return not self.api_key_env or bool(os.environ.get(self.api_key_env, "").strip())
+        return not self.api_key_env or bool(self._api_key())
 
     def _post_with_retry(self, headers: dict, body: bytes) -> tuple[int, bytes]:
         """Retry only transient statuses (429/503) with exponential backoff + jitter.
@@ -135,7 +148,7 @@ class OpenAICompatChat:
             raise ProviderError(f"provider '{self.name}' is disabled: {self.api_key_env} is not set")
         headers = {"Content-Type": "application/json", "User-Agent": "jarvis-subagents/1.0"}
         if self.api_key_env:
-            headers["Authorization"] = f"Bearer {os.environ[self.api_key_env].strip()}"
+            headers["Authorization"] = f"Bearer {self._api_key()}"
         body = json.dumps(
             {"model": self.model, "messages": messages, "max_tokens": max_tokens, "stream": False}
         ).encode("utf-8")
@@ -179,6 +192,7 @@ def build_provider(name: str, config: dict, http: HttpFn | None = None, model: s
         model or spec["model"],
         spec.get("api_key_env", ""),
         http=http,
+        api_key_default=spec.get("api_key_default", ""),
         **kwargs,
     )
     return provider if provider.available else None
