@@ -165,12 +165,15 @@ def build_provider(name: str, config: dict, http: HttpFn | None = None, model: s
         spec.update({k: v for k, v in custom.items() if isinstance(v, str)})
     if not spec.get("base_url") or not spec.get("model"):
         return None
+    timeout = config.get("timeout")
+    kwargs = {"timeout": float(timeout)} if isinstance(timeout, (int, float)) and timeout > 0 else {}
     provider = OpenAICompatChat(
         name,
         spec["base_url"],
         model or spec["model"],
         spec.get("api_key_env", ""),
         http=http,
+        **kwargs,
     )
     return provider if provider.available else None
 

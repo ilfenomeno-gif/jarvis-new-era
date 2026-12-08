@@ -170,6 +170,33 @@ def test_all_attempts_fail_with_clear_error(sleeps):
     assert [int(s) for s in sleeps] == [1, 2, 4, 8]
 
 
+def test_timeout_is_not_retried_and_error_is_clear(sleeps):
+    calls = []
+
+    def http(method, url, headers, data, timeout):
+        calls.append(timeout)
+        raise TimeoutError("timed out")
+
+    provider = llm.build_provider("gemini", {}, http=http)
+    with pytest.raises(llm.ProviderError) as exc:
+        provider.chat([])
+    assert str(exc.value) == "provider 'gemini' unreachable: TimeoutError"
+    assert calls == [120.0] and sleeps == []
+
+
+def test_timeout_configurable(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "g-test-1234567890")
+    seen = []
+
+    def http(method, url, headers, data, timeout):
+        seen.append(timeout)
+        return 200, b'{"choices": [{"message": {"content": "ok"}}]}'
+
+    llm.build_provider("gemini", {"timeout": 300}, http=http).chat([])
+    llm.build_provider("gemini", {"timeout": "bad"}, http=http).chat([])
+    assert seen == [300.0, 120.0]
+
+
 def test_retry_on_429(sleeps):
     calls = []
     provider = llm.build_provider("gemini", {}, http=_sequence([429, 200], calls))
