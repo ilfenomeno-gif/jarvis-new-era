@@ -54,6 +54,27 @@ def test_default_stays_deepseek_and_role_mapping(monkeypatch):
     assert "generativelanguage.googleapis.com" in seen["url"]
 
 
+def test_model_override_global_and_per_role(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "g-test-1234567890")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-1234567890")
+    seen = {}
+    factory = lambda n, c, model=None: llm.build_provider(n, c, http=_http(seen), model=model)  # noqa: E731
+    config = {
+        "default_provider": "gemini",
+        "model": "gemini-3.5-flash",
+        "roles": {
+            "reviewer": {"model": "gemini-role-model"},
+            "researcher": {"provider": "deepseek"},
+        },
+    }
+    llm.provider_for_role("implementer", config, factory).chat([])
+    assert seen["body"]["model"] == "gemini-3.5-flash"
+    llm.provider_for_role("reviewer", config, factory).chat([])
+    assert seen["body"]["model"] == "gemini-role-model"
+    llm.provider_for_role("researcher", config, factory).chat([])
+    assert seen["body"]["model"] == llm.PRESETS["deepseek"]["model"]
+
+
 def test_supervisor_json_tool_call_over_gemini(tmp_path, monkeypatch):
     """The supervisor reads tool calls as JSON text, so Gemini plain chat replies suffice."""
     from plugins.fs_sandbox import FsSandbox

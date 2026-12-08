@@ -146,6 +146,10 @@ def provider_for_role(role: str, config: dict, factory=build_provider):
     """Per-role provider/model from config, falling back to ``default_provider``."""
     override = (config.get("roles") or {}).get(role)
     override = override if isinstance(override, dict) else {}
-    name = override.get("provider") or config.get("default_provider") or "deepseek"
+    default_name = config.get("default_provider") or "deepseek"
+    name = override.get("provider") or default_name
     model = override.get("model")
+    # The global model belongs to the default provider; don't leak it to another one.
+    if not isinstance(model, str) and name == default_name:
+        model = config.get("model")
     return factory(str(name), config, model=model if isinstance(model, str) else None)
