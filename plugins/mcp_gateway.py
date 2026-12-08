@@ -44,6 +44,8 @@ PLUGIN = {
         },
         "required": ["action"],
     },
+    # In-process: sessions must outlive a single call and servers need the Jarvis env.
+    "sandboxed": False,
 }
 
 _clients: dict[str, McpStdioClient] = {}
