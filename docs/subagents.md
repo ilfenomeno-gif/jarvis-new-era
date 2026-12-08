@@ -30,6 +30,18 @@ Built-in presets: `deepseek` (default, `DEEPSEEK_API_KEY`) and `gemini` (`GEMINI
 
 `config/fs_sandbox.json` can only **add** blocked patterns or change limits/roots; the default root is `workspace/`.
 
+## Provider OpenRouter
+
+Preset `openrouter`: endpoint `https://openrouter.ai/api/v1`, key from `OPENROUTER_API_KEY` (environment only), default model `minimax/minimax-m2.5:free`. Select it in the local `config/subagents.json`:
+
+```json
+{"default_provider": "openrouter", "model": "google/gemma-4-31b-it:free", "timeout": 180}
+```
+
+`model` can be set globally (applies to the default provider) or per role (`"roles": {"reviewer": {"provider": "openrouter", "model": "..."}}`). The supervisor reads JSON tool calls from the reply text; native `tool_calls` are converted automatically.
+
+Free-model limits (per OpenRouter docs, may change): about 20 requests/minute and 50/day (1000/day after buying credits). A long sub-agent run can exhaust the daily quota. HTTP 429 is retried with backoff (up to 5 attempts, ~15s total), which does not help once the daily quota is gone: the run then fails with `provider 'openrouter' returned HTTP 429`. Verify model names against the OpenRouter catalogue; free variants come and go.
+
 ## Usage
 
 - `subagents` actions: `roles`, `delegate` (role, task, context_refs, project), `plan`, `start` (task = goal, max_steps, max_model_calls), `resume`, `stop`.

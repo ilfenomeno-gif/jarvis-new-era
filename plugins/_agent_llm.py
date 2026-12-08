@@ -36,6 +36,12 @@ PRESETS: dict[str, dict] = {
         "model": "gemini-4-hydrogen",
         "api_key_env": "GEMINI_API_KEY",
     },
+    # OpenRouter OpenAI-compatible API: https://openrouter.ai/docs/quickstart
+    "openrouter": {
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "minimax/minimax-m2.5:free",
+        "api_key_env": "OPENROUTER_API_KEY",
+    },
 }
 
 HttpFn = Callable[[str, str, dict, bytes | None, float], tuple[int, bytes]]
