@@ -4,6 +4,7 @@ config/user_profile.json
 config/clipboard_history.json
 config/voice_settings.json
 config/n8n.json
+config/mcp_servers.json
 config/secrets.json
 config/ui_layout.json
 config/notes.json
