@@ -74,6 +74,7 @@ _TOOL_DOCS = {
 }
 _FS_PATH_KEYS = ("path", "src", "dst")
 _FS_ARG_KEYS = {"path", "content", "overwrite", "src", "dst", "max_bytes"}
+_WRITE_TOOLS = {"fs_sandbox.write_file", "fs_sandbox.append_file"}
 
 
 @dataclass(frozen=True)
@@ -281,6 +282,7 @@ class Supervisor:
             {"role": "user", "content": f"{task}\n\n{('Context:' + chr(10) + context) if context else ''}".strip()},
         ]
         try:
+            wrote = False
             for _ in range(_MAX_TOOL_STEPS + 1):
                 self._before_model_call(run)
                 reply = provider.chat(messages)
@@ -288,11 +290,15 @@ class Supervisor:
                 self._calls_total += 1
                 call = _extract_json(reply)
                 if call and isinstance(call.get("tool"), str):
+                    wrote = wrote or call["tool"] in _WRITE_TOOLS
                     result = self._exec_tool(role, call["tool"], call.get("args") or {}, project, run)
                     encoded = self._redact(json.dumps(result, ensure_ascii=False))[:_MAX_TOOL_RESULT_CHARS]
                     messages.append({"role": "assistant", "content": reply})
                     messages.append({"role": "user", "content": f"TOOL RESULT for {call['tool']}:\n{encoded}"})
                     continue
+                if role.name == "implementer" and not wrote:
+                    # Local models sometimes answer in prose; "completed" without files would be a lie.
+                    return {"ok": False, "error": "implementer did not call a write tool", "output": self._redact(reply)}
                 return {"ok": True, "output": self._redact(reply)}
         except Interrupted as exc:
             return {"ok": False, "error": str(exc), "interrupted": True}

@@ -17,6 +17,7 @@ Markdown with these sections, in order:
 4. `## Assumptions` - explicit list (write `- none` if there are none).
 
 ## Directives
+- To create a file you MUST reply with ONLY and EXCLUSIVELY a JSON object in the form {"tool": "fs_sandbox.write_file", "args": {"path": "file_name.md", "content": "..."}}. Add no comments or markdown around the JSON. A prose answer does not create any file; after the tool result, give the final report.
 - Comment and document the why (rationale, trade-offs), not the obvious what; every module gets a docstring.
 - Cite sources with links when code follows external documentation.
 - State assumptions explicitly.

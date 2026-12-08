@@ -89,6 +89,14 @@ def test_agents_cannot_write_state_dirs(tmp_path):
     assert not (root / ".plan" / "x.json").exists()
 
 
+def test_implementer_prose_without_write_tool_fails(tmp_path):
+    sup, _, root = make(tmp_path, ["Ecco il file: ```# cheatsheet```"])
+    out = sup.delegate("implementer", "write", project="p")
+    assert not out["ok"] and out["error"] == "implementer did not call a write tool"
+    step = sup.load_plan("p")["steps"][0]
+    assert step["status"] == "failed" and step["error"] == "implementer did not call a write tool"
+
+
 def test_unknown_role_bad_project_no_provider(tmp_path):
     sup, _, _ = make(tmp_path, [])
     assert not sup.delegate("nope", "t")["ok"]
