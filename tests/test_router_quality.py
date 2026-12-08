@@ -54,7 +54,7 @@ def _load_real_unified_router() -> tuple[NeuralPluginRegistry, dict[str, PluginM
 def test_fase0_unified_routing_latency_collision_and_action_ref(tmp_path: Path) -> None:
     """Fase 0: unified 152-tool routing, <= 3 ms uncached scoring, collision namespacing & ActionRef."""
     _reg, refs, router = _load_real_unified_router()
-    assert len(refs) == 152
+    assert len(refs) == 158
 
     weather = router.route("che tempo fa domani", top_k=3, threshold=0.35)
     assert weather and weather[0].name == "weather_report" and weather[0].score > 0.4

@@ -279,7 +279,7 @@ def test_unified_toolref_covers_plugins_and_actions_lazily(tmp_path) -> None:
     all_refs = reg.scan_unified()
     plugin_count = sum(1 for r in all_refs.values() if r.kind == "plugin")
     action_count = sum(1 for r in all_refs.values() if r.kind == "action")
-    assert plugin_count == 25
+    assert plugin_count == 26
     assert action_count >= 90
     assert reg.imported_names == set()
 
@@ -549,7 +549,7 @@ def test_kernel_end_to_end_benchmark_under_30s(tmp_path: Path) -> None:
     )
     warm_refs = reg_warm.scan_unified()
     warm_ms = (time.perf_counter() - t_warm) * 1000.0
-    assert len(cold_refs) == 155 and len(warm_refs) == 155
+    assert len(cold_refs) == 158 and len(warm_refs) == 158
     assert cold_ms <= 150.0, f"Cold boot exceeded 150ms budget: {cold_ms:.2f}ms"
     assert warm_ms <= 40.0, f"Warm boot exceeded 40ms budget: {warm_ms:.2f}ms"
 
