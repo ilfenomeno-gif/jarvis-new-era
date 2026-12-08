@@ -52,7 +52,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ui_components.hud_host import use_hybrid_html_center
+from ui_components.hud_host import open_chat_link, use_hybrid_html_center
 from ui_components.hud_widgets import (
     DigitalClockWidget,
     IntegrityChargeBar,
@@ -95,14 +95,33 @@ GAUGE_KEYS = ("CPU", "MEM", "NET", "GPU", "TMP", "UP", "PROC", "OS")
 
 def _format_chat_html_text(text: str) -> str:
     """Escape HTML safely and render inline ``code`` spans cleanly."""
-    escaped = html.escape(str(text))
-    formatted = re.sub(
-        r"`([^`]+)`",
-        r"<code style='font-family:Consolas,monospace;background:#0a1c2e;"
-        r"color:#7af3ff;padding:1px 4px;'>\1</code>",
-        escaped,
-    )
-    return formatted.replace("\n", "<br>")
+    from core.browser_url import normalize_http_url
+
+    def plain(value: str) -> str:
+        return re.sub(
+            r"`([^`]+)`",
+            r"<code style='font-family:Consolas,monospace;background:#0a1c2e;"
+            r"color:#7af3ff;padding:1px 4px;'>\1</code>",
+            html.escape(value),
+        ).replace("\n", "<br>")
+
+    parts = []
+    start = 0
+    for match in re.finditer(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)|(https?://[^\s<>]+)", str(text)):
+        parts.append(plain(str(text)[start:match.start()]))
+        raw_url = match.group(2) or match.group(3).rstrip(".,;:!?")
+        label = match.group(1) or raw_url
+        try:
+            url = normalize_http_url(raw_url)
+        except ValueError:
+            parts.append(plain(match.group(0)))
+        else:
+            parts.append(f'<a href="{html.escape(url, quote=True)}">{html.escape(label)}</a>')
+            if match.group(3):
+                parts.append(plain(match.group(3)[len(raw_url):]))
+        start = match.end()
+    parts.append(plain(str(text)[start:]))
+    return "".join(parts)
 
 
 def _default_2d_safe_image_path() -> Path:
@@ -818,7 +837,9 @@ class NativeJarvisHud(QWidget):
 
         self.m58_comms = Mark58Panel("COMMUNICATIONS", "06", tag="LOG", code_on_right=True)
         self._chat_view = QTextBrowser()
+        self._chat_view.setOpenLinks(False)
         self._chat_view.setOpenExternalLinks(False)
+        self._chat_view.anchorClicked.connect(open_chat_link)
         self._chat_view.setStyleSheet(
             f"QTextBrowser {{ background: transparent; border: 0; color: {M58.TEXT}; "
             "font-family: 'Consolas', monospace; font-size: 11px; } "

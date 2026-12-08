@@ -119,6 +119,32 @@ assert.equal(list.children[1].children[0].text,'<img src=x>');
     subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
 
 
+def test_hud_markdown_renders_safe_links():
+    source = (Path(__file__).resolve().parents[1] / "core" / "jarvis_hud.html").read_text(encoding="utf-8")
+    function = source[source.index("function renderChatMarkdown("):source.index("window.jarvisHudMessage=")]
+    script = """
+class Element {
+  constructor(tag) { this.tag=tag; this.children=[]; this.textContent=''; }
+  replaceChildren() { this.children=[]; }
+  appendChild(child) { this.children.push(child); }
+}
+const document={createElement: tag => new Element(tag), createTextNode: text => ({text})};
+""" + function + """
+const root=new Element('root');
+renderChatMarkdown(root, '[Docs](https://docs.python.org/3/) e https://example.com. [bad](javascript:alert(1)) https://user:pass@example.com');
+const assert=require('assert');
+const parts=root.children[0].children;
+const links=parts.filter(x=>x.tag==='a');
+assert.equal(links.length,2);
+assert.equal(links[0].href,'https://docs.python.org/3/');
+assert.equal(links[0].textContent,'Docs');
+assert.equal(links[1].href,'https://example.com/');
+assert(parts.some(x=>x.text&&x.text.includes('javascript:')));
+assert(parts.some(x=>x.text&&x.text.includes('user:pass')));
+"""
+    subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
+
+
 def test_summary_tool_dispatch_displays_formatted_result(monkeypatch):
     import main
     from core.action_loader import discover_actions

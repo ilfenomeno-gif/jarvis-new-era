@@ -502,9 +502,18 @@ function renderChatMarkdown(node,text){
  node.replaceChildren();
  let list=null;
  function inline(parent,line){
-  const parts=line.split(/(\*\*[^*\n]+\*\*)/g);
+  const parts=line.split(/(\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>]+|\*\*[^*\n]+\*\*)/g);
   for(const part of parts){
-   if(part.startsWith("**")&&part.endsWith("**")&&part.length>4){
+   const markdown=part.match(/^\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)$/);
+   let url=markdown?markdown[2]:(/^https?:\/\//.test(part)?part.replace(/[.,;:!?]+$/,""):null);
+   if(url){
+    try{
+     const parsed=new URL(url);
+     if(!["http:","https:"].includes(parsed.protocol)||parsed.username||parsed.password)throw new Error("invalid URL");
+     const link=document.createElement("a");link.href=parsed.href;link.textContent=markdown?markdown[1]:url;parent.appendChild(link);
+     if(!markdown&&url.length<part.length)parent.appendChild(document.createTextNode(part.slice(url.length)));
+    }catch{parent.appendChild(document.createTextNode(part))}
+   }else if(part.startsWith("**")&&part.endsWith("**")&&part.length>4){
     const strong=document.createElement("strong");strong.textContent=part.slice(2,-2);parent.appendChild(strong)
    }else parent.appendChild(document.createTextNode(part))
   }

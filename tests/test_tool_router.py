@@ -501,3 +501,23 @@ def test_window_management_requests_include_multi_step_runner():
         "Organizza le finestre e spostale sul secondo monitor", declarations,
     ))
     assert selected == names(declarations)
+
+
+@pytest.mark.parametrize("phrase", [
+    "Dammi il link ufficiale di GitHub",
+    "Trova il sito ufficiale del gioco Victoria 3",
+    "Forniscimi il link della documentazione Python",
+])
+def test_official_link_request_routes_to_search_not_connection(phrase):
+    from core.tool_router import ToolRouter, is_connector_connection_request
+
+    declarations = [decl("web_search"), decl("connect_service"), decl("game_launcher")]
+    assert [item["name"] for item in ToolRouter().select_for_request(phrase, declarations)] == ["web_search"]
+    assert not is_connector_connection_request(phrase)
+
+
+def test_link_as_connector_verb_still_connects():
+    from core.tool_router import is_connector_connection_request, is_link_search_request
+
+    assert is_connector_connection_request("link Spotify")
+    assert not is_link_search_request("link Spotify")

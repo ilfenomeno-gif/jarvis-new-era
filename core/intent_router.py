@@ -38,7 +38,8 @@ _HISTORY_QUERY_WORDS = re.compile(
 )
 _WEB_RESEARCH_WORDS = re.compile(
     r"\b(?:notizie|informazioni|informazione|info|novit[àa]|"
-    r"ricerca|research|news|information|web|internet)\b",
+    r"ricerca|research|news|information|web|internet|link|collegamento|"
+    r"sito\s+ufficiale|official\s+(?:site|website))\b",
     re.I,
 )
 

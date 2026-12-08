@@ -25,6 +25,17 @@ from ui_components.native_hud_data import (
 pytestmark = pytest.mark.isolated
 
 
+def test_native_chat_formats_only_safe_web_links():
+    formatted = _format_chat_html_text(
+        '[Docs](https://docs.python.org/3/) https://example.com. '
+        '[bad](javascript:alert(1)) https://user:pass@example.com'
+    )
+    assert '<a href="https://docs.python.org/3/">Docs</a>' in formatted
+    assert '<a href="https://example.com/">https://example.com</a>.' in formatted
+    assert formatted.count("<a ") == 2
+    assert "javascript:alert" in formatted
+
+
 def test_use_html_hud_defaults_to_native_and_honors_flag(monkeypatch):
     monkeypatch.delenv("JARVIS_HTML_HUD", raising=False)
     assert use_html_hud() is False

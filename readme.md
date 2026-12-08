@@ -41,6 +41,10 @@ Il motore vocale predefinito richiede una chiave Gemini, configurabile
 all'avvio. Per i prerequisiti e le opzioni locali, consulta
 [INSTALL_WINDOWS.md](docs/01-guide-e-setup/INSTALL_WINDOWS.md).
 
+Per chiedere un collegamento, ad esempio «Dammi il link ufficiale di Python»,
+JARVIS cerca sul web e mostra in chat i risultati cliccabili. I risultati sono
+fonti candidate: verificane l'ufficialità prima di usarli.
+
 ## 🧩 Architettura
 
 `core/` contiene runtime, orchestrazione, HUD, simbiosi e logging;

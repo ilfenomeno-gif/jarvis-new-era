@@ -526,6 +526,23 @@ def test_hud_browser_allows_only_local_main_page_and_mira_https_iframe():
     assert not allow(QUrl("https://mira-humanoid.vercel.app:444/"), False)
 
 
+def test_chat_link_opens_only_on_safe_explicit_click(monkeypatch):
+    from PyQt6.QtWebEngineCore import QWebEnginePage
+    from ui_components import hud_host
+
+    opened = []
+    monkeypatch.setattr(hud_host.QDesktopServices, "openUrl", lambda url: opened.append(url.toString()) or True)
+    clicked = QWebEnginePage.NavigationType.NavigationTypeLinkClicked
+    other = QWebEnginePage.NavigationType.NavigationTypeOther
+    page = SimpleNamespace(navigation_allowed=_HudBrowserPage.navigation_allowed)
+    assert not _HudBrowserPage.acceptNavigationRequest(None, QUrl("https://example.com/"), clicked, True)
+    assert opened == ["https://example.com/"]
+    assert not _HudBrowserPage.acceptNavigationRequest(page, QUrl("https://example.org/"), other, True)
+    assert not _HudBrowserPage.acceptNavigationRequest(None, QUrl("javascript:alert(1)"), clicked, True)
+    assert not _HudBrowserPage.acceptNavigationRequest(None, QUrl("https://user:pass@example.com/"), clicked, True)
+    assert opened == ["https://example.com/"]
+
+
 def test_iris_page_enters_directly_without_camera_or_microphone_automation():
     class Settings:
         def __init__(self):

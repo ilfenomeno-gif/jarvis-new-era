@@ -440,6 +440,7 @@ def test_game_names_are_not_routed_to_app_launcher(monkeypatch):
 @pytest.mark.parametrize("user_request", [
     "cerca notizie sul gioco Victoria 3",
     "cerca informazioni sul gioco Victoria 3",
+    "dammi il link ufficiale del gioco Victoria 3",
 ])
 def test_web_research_about_a_game_is_not_mistaken_for_launch(user_request, monkeypatch):
     from core import intent_router

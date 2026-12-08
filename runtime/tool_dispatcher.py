@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -1028,6 +1029,22 @@ def _finalize_tool_result(live, name: str, args: dict, result, local_mode: bool)
         and isinstance(result, str)
     ):
         live._hud.push_chat("assistant", result)
+    if name == "web_search" and args.get("structured") and isinstance(result, str):
+        try:
+            data = json.loads(result)
+            if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+                raise ValueError("Invalid structured search results")
+            from actions.web_search import format_verifiable_sources, normalize_search_results
+
+            sources = normalize_search_results("", data["results"])["results"]
+            links = format_verifiable_sources(sources)
+            if links:
+                live._hud.push_chat(
+                    "assistant",
+                    "Risultati della ricerca: verifica quale sia la fonte ufficiale.\n\n" + links,
+                )
+        except (ValueError, TypeError) as exc:
+            logging.getLogger(__name__).warning("Cannot display search links: %s", exc)
     if name == "terminal_run" and isinstance(result, dict):
         terminal_output = "\n".join(
             value.strip()
@@ -1083,6 +1100,11 @@ async def execute_tool_impl(
     fast_resp = _fastpath_response(live, fc, name, args)
     if fast_resp is not None:
         return fast_resp
+
+    from core.tool_router import is_link_search_request
+
+    if name == "web_search" and is_link_search_request(getattr(live, "_last_user_text", "")):
+        args = {**args, "mode": "search", "structured": True}
 
     result = "Done."
     ok = True

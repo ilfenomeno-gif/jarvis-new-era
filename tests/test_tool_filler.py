@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+
 from runtime import tool_filler
 
 
@@ -81,6 +83,25 @@ def test_long_running_tools_are_never_cut():
         _live([]), SimpleNamespace(name="research_agent"), tool, make_error=_err, after_s=0.05, timeout_s=0.1,
     ))
     assert result == "research"
+
+
+@pytest.mark.parametrize("name", ["capture_and_analyze_screen", "web_search"])
+def test_long_search_or_vision_result_is_not_replaced_by_filler_timeout(name):
+    events = []
+
+    async def vision():
+        await asyncio.sleep(0.2)
+        return "Sul lato sinistro è visibile Jarvis."
+
+    live = _live([])
+    live._last_user_text = "Dammi il link ufficiale di Python"
+    result = _run(tool_filler.run_tool_with_filler(
+        live, SimpleNamespace(name=name), vision,
+        make_error=_err, after_s=0.01, timeout_s=0.05, on_event=events.append,
+    ))
+
+    assert result == "Sul lato sinistro è visibile Jarvis."
+    assert not any("timed out" in event for event in events)
 
 
 def test_filler_failure_does_not_break_tool():

@@ -37,6 +37,29 @@ _CONNECTOR_ALIASES = {
     "higgsfield": ("higgsfield",),
 }
 
+_LINK_SEARCH = re.compile(
+    r"\b(?:links?|urls?|collegament[oi]|sito\s+ufficiale|"
+    r"official\s+(?:site|website))\b", re.IGNORECASE,
+)
+_LINK_OPEN = re.compile(r"\b(?:apri|clicca|clic|click|open|segui|follow)\b", re.IGNORECASE)
+_LINK_FIND = re.compile(
+    r"\b(?:cerca|trova|trovami|dammi|invia|manda|fornisci|mostra|"
+    r"search|find|give|send|provide)\b", re.IGNORECASE,
+)
+
+
+def is_link_search_request(text: str) -> bool:
+    text = text or ""
+    if re.fullmatch(
+        r"\s*link\s+(?:my\s+)?(?:github|spotify|google|gmail|"
+        r"google\s+drive|canva|higgsfield|n8n|public[- ]?apis)\s*[.!]?\s*",
+        text, re.IGNORECASE,
+    ):
+        return False
+    return bool(_LINK_SEARCH.search(text) and (
+        not _LINK_OPEN.search(text) or _LINK_FIND.search(text)
+    ))
+
 _SCREEN_ANALYSIS_REQUEST = re.compile(
     r"\b(?:cosa\s+c['’]?è\s+(?:sullo\s+schermo|a\s+schermo)|"
     r"cosa\s+vedi(?:\s+(?:sullo\s+schermo|a\s+schermo))?|"
@@ -65,6 +88,8 @@ _LOCAL_OCR_REQUEST = re.compile(
 
 
 def is_connector_connection_request(text: str) -> bool:
+    if is_link_search_request(text):
+        return False
     return bool(_CONNECTOR_CONNECT_VERB.search(text or ""))
 
 
@@ -393,6 +418,8 @@ class ToolRouter:
             return [group for group in hits if group.name == "local_ocr"]
         if explicit_browser_interaction:
             hits = [group for group in hits if group.name != "screen_analysis"]
+        if is_link_search_request(text):
+            return [_group("link_search", r".", {"web_search"})]
         if any(group.name == "connector_connect" for group in hits):
             return [group for group in hits if group.name == "connector_connect"]
         if any(group.name == "github_user_repositories" for group in hits):

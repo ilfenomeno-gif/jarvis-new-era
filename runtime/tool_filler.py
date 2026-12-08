@@ -19,8 +19,12 @@ FILLER_AFTER_S = 1.5
 TOOL_TIMEOUT_S = 8.0
 TIMEOUT_MESSAGE = "Ci sta mettendo troppo, riprova"
 
-# Legitimately long tools: they get the filler but are never cut by the timeout.
-NO_TIMEOUT_TOOLS = frozenset({"research_agent", "code_helper", "terminal_run", "file_processor", "delegate_task"})
+# Legitimately long tools: they get the filler but are never cut by this timeout.
+# Vision has its own process timeout and must return its actual result to Live.
+NO_TIMEOUT_TOOLS = frozenset({
+    "research_agent", "code_helper", "terminal_run", "file_processor", "delegate_task",
+    "capture_and_analyze_screen",
+})
 
 _FILLERS = {
     "open_app": "Sto aprendo, un attimo.",
@@ -68,7 +72,12 @@ async def run_tool_with_filler(
     if callable(speak):
         asyncio.ensure_future(_speak_quietly(speak, filler_phrase(name)))
 
-    if name in NO_TIMEOUT_TOOLS:
+    from core.tool_router import is_link_search_request
+
+    if name in NO_TIMEOUT_TOOLS or (
+        name == "web_search"
+        and is_link_search_request(getattr(live, "_last_user_text", ""))
+    ):
         return await task
 
     done, _ = await asyncio.wait({task}, timeout=max(timeout_s - after_s, 0.0))

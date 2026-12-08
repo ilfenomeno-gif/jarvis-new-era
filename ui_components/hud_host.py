@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import webbrowser
 from collections.abc import Mapping
@@ -31,6 +32,18 @@ from core.page_reader import build_page_read_script
 from ui_components.theme import C
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def open_chat_link(url: QUrl) -> None:
+    """Open an explicitly clicked HTTP(S) chat link in the system browser."""
+    try:
+        if not is_allowed_http_scheme(url.scheme()):
+            raise ValueError("Only HTTP(S) links are allowed")
+        normalized = normalize_http_url(url.toString())
+        if not QDesktopServices.openUrl(QUrl(normalized)):
+            raise RuntimeError("The system browser could not open the link")
+    except (TypeError, ValueError, RuntimeError) as exc:
+        logging.getLogger(__name__).warning("Could not open chat link: %s", exc)
 
 
 def use_html_hud(environ: dict[str, str] | None = None) -> bool:
@@ -141,6 +154,9 @@ class _HudBrowserPage(QWebEnginePage):
         )
 
     def acceptNavigationRequest(self, url, navigation_type, is_main_frame):
+        if is_main_frame and navigation_type == QWebEnginePage.NavigationType.NavigationTypeLinkClicked:
+            open_chat_link(url)
+            return False
         if not self.navigation_allowed(url, is_main_frame):
             return False
         return super().acceptNavigationRequest(url, navigation_type, is_main_frame)

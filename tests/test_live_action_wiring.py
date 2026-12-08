@@ -1,4 +1,5 @@
 import asyncio
+import json
 import subprocess
 import threading
 from pathlib import Path
@@ -292,6 +293,61 @@ def test_web_research_returns_narrative_without_displaying_raw_results(monkeypat
     assert response.response == {"result": outcome.untrusted("web_search", narrative)}
     assert "raw URLs" in declaration["description"]
     assert all("https://" not in message for message in logs)
+
+
+@pytest.mark.parametrize("backend", ["gemini", "local"])
+def test_link_request_displays_search_sources_in_chat(monkeypatch, backend):
+    import main
+    from core import outcome
+
+    calls = []
+    messages = []
+    result = json.dumps({
+        "results": [
+            {"title": "Python docs", "url": "https://docs.python.org/3/"},
+            {"title": "Bad", "url": "javascript:alert(1)"},
+        ],
+        "answer": "Documentation",
+        "error": "",
+    })
+    live = main.JarvisLive.__new__(main.JarvisLive)
+    live.ui = SimpleNamespace(muted=False, set_state=lambda _: None, write_log=lambda _: None)
+    live._hud = SimpleNamespace(push_chat=lambda role, text: messages.append((role, text)))
+    live._asst_name = "JARVIS"
+    live._brain_router = SimpleNamespace(backend=backend)
+    live._last_user_text = "Dammi il link ufficiale della documentazione Python"
+    live._action_registry = SimpleNamespace(has=lambda _: False)
+    live._harness_approval_decision = lambda *_: None
+    live._observe_pattern_tool_result = lambda *_: None
+    live.speak = lambda _: None
+    monkeypatch.setattr(main, "require_policy_file", lambda: None)
+    monkeypatch.setattr(main, "route_tool", lambda *_: None)
+    monkeypatch.setattr(main, "web_search_action", lambda parameters, player: calls.append(parameters) or result)
+
+    response = asyncio.run(live._execute_tool(
+        SimpleNamespace(id="1", name="web_search", args={"query": "Python official docs"})
+    ))
+
+    assert calls == [{"query": "Python official docs", "mode": "search", "structured": True}]
+    assert response.response == {"result": outcome.untrusted("web_search", result)}
+    assert len(messages) == 1
+    assert "https://docs.python.org/3/" in messages[0][1]
+    assert "verifica quale sia la fonte ufficiale" in messages[0][1]
+    assert "javascript:" not in messages[0][1]
+
+
+def test_link_request_without_sources_does_not_invent_links():
+    from runtime.tool_dispatcher import _finalize_tool_result
+
+    messages = []
+    live = SimpleNamespace(
+        _observe_pattern_tool_result=lambda *_: None,
+        _hud=SimpleNamespace(push_chat=lambda *args: messages.append(args)),
+        ui=SimpleNamespace(muted=False, set_state=lambda _: None),
+    )
+    _finalize_tool_result(live, "web_search", {"structured": True},
+                          '{"results": [], "error": "Search unavailable"}', False)
+    assert messages == []
 
 
 def test_browser_action_uses_isolated_browser_with_confirmation_and_mock(monkeypatch):
