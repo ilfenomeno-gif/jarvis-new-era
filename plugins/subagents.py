@@ -238,6 +238,9 @@ class Supervisor:
             params = {k: v for k, v in args.items() if k in _FS_ARG_KEYS}
             for key in _FS_PATH_KEYS:
                 value = params.get(key)
+                if isinstance(value, str):
+                    # Models often prefix paths with the sandbox root; the project folder is added below.
+                    value = params[key] = re.sub(r"^(?:\./)?workspace[/\\]+", "", value)
                 if isinstance(value, str) and value and not Path(value).is_absolute():
                     params[key] = f"{project}/{value}"
             existed = self._exists(params.get("path"))

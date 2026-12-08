@@ -97,6 +97,13 @@ def test_implementer_prose_without_write_tool_fails(tmp_path):
     assert step["status"] == "failed" and step["error"] == "implementer did not call a write tool"
 
 
+def test_workspace_prefix_is_stripped(tmp_path):
+    sup, _, root = make(tmp_path, [call("fs_sandbox.write_file", path="workspace/test.md", content="hi"), "done"])
+    sup.delegate("implementer", "write", project="p")
+    assert (root / "p" / "test.md").read_text() == "hi"
+    assert not (root / "p" / "workspace").exists()
+
+
 def test_unknown_role_bad_project_no_provider(tmp_path):
     sup, _, _ = make(tmp_path, [])
     assert not sup.delegate("nope", "t")["ok"]
