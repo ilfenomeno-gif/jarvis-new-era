@@ -1,10 +1,16 @@
 {
   "servers": {
     "playwright": {
-      "enabled": false,
+      "enabled": true,
       "command": ["npx", "-y", "@playwright/mcp@latest"],
       "allowed_tools": ["browser_navigate", "browser_snapshot"],
       "timeout_seconds": 60
+    },
+    "rea": {
+      "enabled": false,
+      "command": ["node", "<PERCORSO_NODE_MODULES>\\rea-agents\\scripts\\rea.mjs", "mcp"],
+      "allowed_tools": ["binary_overview", "list_strings", "inspect_artifact"],
+      "timeout_seconds": 120
     }
   }
 }
