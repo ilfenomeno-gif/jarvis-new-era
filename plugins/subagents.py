@@ -46,10 +46,12 @@ PLUGIN = {
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "description": "delegate | roles | plan"},
+            "action": {"type": "STRING", "description": "delegate | roles | plan | start | resume | stop"},
             "role": {"type": "STRING", "description": "Role name (for delegate)"},
             "task": {"type": "STRING", "description": "Task for the role (for delegate)"},
             "project": {"type": "STRING", "description": "Project slug, default 'adhoc'"},
+            "max_steps": {"type": "INTEGER", "description": "Step limit for start/resume (default 12)"},
+            "max_model_calls": {"type": "INTEGER", "description": "Model-call budget (default 60)"},
             "context_refs": {
                 "type": "STRING",
                 "description": "Comma-separated refs: 'step:<id>' or a workspace file path",
@@ -122,6 +124,10 @@ def _extract_json(text: str) -> dict | None:
     return None
 
 
+class Interrupted(Exception):
+    """Raised between model calls when a stop was requested or a budget is spent."""
+
+
 class Supervisor:
     def __init__(
         self,
@@ -138,6 +144,9 @@ class Supervisor:
         self._factory = provider_factory or _agent_llm.build_provider
         self._web = web
         self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._calls_total = 0
+        self._max_calls: int | None = None
 
     # -- helpers ------------------------------------------------------------
     def _web_module(self):
@@ -272,6 +281,7 @@ class Supervisor:
                 self._before_model_call(run)
                 reply = provider.chat(messages)
                 run["model_calls"] += 1
+                self._calls_total += 1
                 call = _extract_json(reply)
                 if call and isinstance(call.get("tool"), str):
                     result = self._exec_tool(role, call["tool"], call.get("args") or {}, project, run)
@@ -280,12 +290,17 @@ class Supervisor:
                     messages.append({"role": "user", "content": f"TOOL RESULT for {call['tool']}:\n{encoded}"})
                     continue
                 return {"ok": True, "output": self._redact(reply)}
+        except Interrupted as exc:
+            return {"ok": False, "error": str(exc), "interrupted": True}
         except _agent_llm.ProviderError as exc:
             return {"ok": False, "error": str(exc)}
         return {"ok": False, "error": f"tool step limit ({_MAX_TOOL_STEPS}) reached without a final answer"}
 
     def _before_model_call(self, run: dict) -> None:
-        """Hook for budget/stop checks (extended for long runs)."""
+        if self._stop.is_set():
+            raise Interrupted("stop requested")
+        if self._max_calls is not None and self._calls_total >= self._max_calls:
+            raise Interrupted(f"model-call budget ({self._max_calls}) exhausted")
 
     @staticmethod
     def _new_run() -> dict:
@@ -319,6 +334,8 @@ class Supervisor:
         before_files = set(run["files"])
         before_sources = set(run["sources"])
         result = self._agent_turn(spec, str(task), self._build_context(context_refs, project), project, run)
+        if result.get("interrupted"):
+            return result  # nothing recorded: the step stays queued and is retried on resume
         step = {
             "id": len(self.load_plan(project)["steps"]) + 1,
             "role": spec.name,
@@ -338,25 +355,194 @@ class Supervisor:
         result["sources"] = sorted(set(step["sources"]) | set(_URL_RE.findall(result.get("output", ""))))
         return result
 
+    # -- long runs ------------------------------------------------------------------------
+    DEFAULT_PIPELINE = ("researcher", "architect", "implementer", "reviewer")
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _plan_steps(self, goal: str) -> list[dict]:
+        """Ask the supervisor model for a step list; fall back to the default pipeline."""
+        provider = self._provider("supervisor")
+        steps: list[dict] = []
+        if provider is not None:
+            try:
+                reply = provider.chat([
+                    {"role": "system", "content": "Split the goal into 2-8 ordered steps. Reply ONLY with JSON "
+                     '{"steps":[{"role":"<role>","task":"<task>"}]}. Roles: ' + ", ".join(sorted(self.roles))},
+                    {"role": "user", "content": goal},
+                ])
+                self._calls_total += 1
+                data = _extract_json(reply) or {}
+                for item in data.get("steps", []):
+                    if isinstance(item, dict) and item.get("role") in self.roles and str(item.get("task", "")).strip():
+                        steps.append({"role": item["role"], "task": str(item["task"])[:500]})
+            except _agent_llm.ProviderError:
+                steps = []
+        return steps or [{"role": r, "task": f"{r} step for: {goal}"} for r in self.DEFAULT_PIPELINE if r in self.roles]
+
+    def start(self, goal: str, project: str, steps: list[dict] | None = None,
+              max_steps: int = 12, max_model_calls: int = 60) -> dict:
+        """Create (or restart) a plan queue for ``goal`` and run it."""
+        project = _slug(project)
+        self._calls_total = 0
+        plan = self.load_plan(project)
+        plan.update(goal=str(goal)[:1000], status="running", steps=[], queue=[])
+        plan["queue"] = [s for s in (steps or self._plan_steps(goal)) if s.get("role") in self.roles]
+        plan["model_calls"] = self._calls_total
+        self.save_plan(plan)
+        return self._execute(project, max_steps, max_model_calls)
+
+    def resume(self, project: str, max_steps: int = 12, max_model_calls: int = 60) -> dict:
+        """Continue from the checkpoint: finished steps are kept, the queue is replayed."""
+        project = _slug(project)
+        plan = self.load_plan(project)
+        if plan.get("status") == "new":
+            return {"ok": False, "error": f"no plan for project '{project}'"}
+        self._calls_total = int(plan.get("model_calls", 0))
+        return self._execute(project, max_steps, max_model_calls)
+
+    def _execute(self, project: str, max_steps: int, max_model_calls: int) -> dict:
+        self._stop.clear()
+        self._max_calls = max(1, int(max_model_calls))
+        max_steps = max(1, int(max_steps))
+        plan = self.load_plan(project)
+        plan.update(status="running", limits={"max_steps": max_steps, "max_model_calls": self._max_calls})
+        self.save_plan(plan)
+        status, reason, executed = "completed", "", 0
+        while True:
+            plan = self.load_plan(project)
+            if not plan.get("queue"):
+                break
+            if self._stop.is_set():
+                status, reason = "interrupted", "stop requested"
+                break
+            if executed >= max_steps:
+                status, reason = "interrupted", f"step limit ({max_steps}) reached"
+                break
+            item = plan["queue"][0]
+            refs = [f"step:{s['id']}" for s in plan["steps"] if s["status"] == "done"][-3:]
+            result = self.delegate(item["role"], item["task"], refs, project, run=self._new_run())
+            plan = self.load_plan(project)
+            plan["model_calls"] = self._calls_total
+            if result.get("interrupted"):
+                status, reason = "interrupted", result["error"]
+                self.save_plan(plan)
+                break
+            plan["queue"].pop(0)
+            executed += 1
+            self.save_plan(plan)
+            if result.get("ok"):
+                self._write_artifact(project, plan["steps"][-1])
+            else:
+                status, reason = "failed", result.get("error", "")
+                break
+        plan = self.load_plan(project)
+        plan.update(status=status, reason=reason, model_calls=self._calls_total)
+        self.save_plan(plan)
+        report = self._write_report(plan)
+        return {"ok": status == "completed", "status": status, "reason": reason, "steps_run": executed, "report": report}
+
+    def _write_artifact(self, project: str, step: dict) -> None:
+        path = self._state_path(".artifacts", project, f"step-{step['id']}-{step['role']}.md")
+        self._atomic_write(path, step.get("output", ""))
+
+    def _write_report(self, plan: dict) -> str:
+        files: dict[str, str] = {}
+        sources: dict[str, str] = {}
+        assumptions: list[str] = []
+        for step in plan["steps"]:
+            files.update(step.get("files", {}))
+            sources.update(step.get("sources", {}))
+            sources.update({u: "" for u in _URL_RE.findall(step.get("output", ""))})
+            assumptions += self._parse_assumptions(step.get("output", ""))
+        roles = sorted({s["role"] for s in plan["steps"]})
+        lines = [
+            f"# Report: {plan['project']}", "",
+            f"- Status: **{plan['status']}**" + (f" ({plan['reason']})" if plan.get("reason") else ""),
+            f"- Generated: {_now()}", "", "## Goal", plan.get("goal", ""), "", "## Roles involved",
+            *(f"- {r}" for r in roles or ["(none)"]), "", "## Files created/modified",
+            *(f"- {k}: `{p}`" for p, k in files.items() or [("-", "none")]), "", "## Sources",
+            *(f"- [{t or u}]({u})" for u, t in sources.items() or [("none", "")]), "", "## Assumptions",
+            *(f"- {a}" for a in dict.fromkeys(assumptions) or ["none"]), "", "## Steps",
+            *(f"- {s['id']}. {s['role']} - {s['status']}: {s['task'][:120]}" for s in plan["steps"]),
+        ]
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        path = self._state_path(".reports", f"{stamp}.md")
+        n = 1
+        while path.exists():
+            n += 1
+            path = self._state_path(".reports", f"{stamp}-{n}.md")
+        self._atomic_write(path, self._redact("\n".join(lines)))
+        return str(path)
+
 
 def _json(obj) -> str:
     return json.dumps(obj, ensure_ascii=False)
+
+
+_RUNS: dict[str, tuple[Supervisor, threading.Thread]] = {}
+
+
+def _start_background(project: str, target: Callable[[Supervisor], dict], supervisor: Supervisor) -> dict:
+    existing = _RUNS.get(project)
+    if existing and existing[1].is_alive():
+        return {"ok": False, "error": f"project '{project}' is already running"}
+
+    def worker() -> None:
+        try:
+            target(supervisor)
+        except Exception as exc:  # noqa: BLE001 - recorded in the plan, never silent
+            plan = supervisor.load_plan(project)
+            plan.update(status="failed", reason=f"{type(exc).__name__}: {exc}")
+            supervisor.save_plan(plan)
+            supervisor._write_report(plan)
+
+    thread = threading.Thread(target=worker, name=f"subagents-{project}", daemon=True)
+    _RUNS[project] = (supervisor, thread)
+    thread.start()
+    return {"ok": True, "started": project}
+
+
+def _int(value, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def run(parameters: dict, player=None, session_memory=None) -> str:
     action = str(parameters.get("action", "")).strip().lower()
     try:
         supervisor = Supervisor()
+        project = parameters.get("project") or "adhoc"
+        limits = {
+            "max_steps": _int(parameters.get("max_steps"), 12),
+            "max_model_calls": _int(parameters.get("max_model_calls"), 60),
+        }
         if action == "roles":
             return _json({"ok": True, "roles": {n: list(r.tools) for n, r in supervisor.roles.items()}})
         if action == "plan":
-            return _json({"ok": True, "plan": supervisor.load_plan(parameters.get("project") or "adhoc")})
+            return _json({"ok": True, "plan": supervisor.load_plan(project)})
         if action == "delegate":
             refs = [r for r in str(parameters.get("context_refs") or "").split(",") if r.strip()]
-            result = supervisor.delegate(
-                parameters.get("role", ""), parameters.get("task", ""), refs, parameters.get("project") or "adhoc"
-            )
+            result = supervisor.delegate(parameters.get("role", ""), parameters.get("task", ""), refs, project)
             return _json(result)
-        return _json({"ok": False, "error": "subagents supports 'delegate', 'roles' and 'plan'"})
+        if action == "start":
+            goal = str(parameters.get("task") or "").strip()
+            if not goal:
+                return _json({"ok": False, "error": "task (the goal) is required"})
+            _slug(project)
+            return _json(_start_background(project, lambda s: s.start(goal, project, **limits), supervisor))
+        if action == "resume":
+            _slug(project)
+            return _json(_start_background(project, lambda s: s.resume(project, **limits), supervisor))
+        if action == "stop":
+            entry = _RUNS.get(_slug(project))
+            if not entry or not entry[1].is_alive():
+                return _json({"ok": False, "error": "no running project with that name"})
+            entry[0].stop()
+            return _json({"ok": True, "stopping": project})
+        return _json({"ok": False, "error": "subagents supports delegate, roles, plan, start, resume, stop"})
     except Exception as exc:  # noqa: BLE001 - structured error, never silent
         return _json({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
