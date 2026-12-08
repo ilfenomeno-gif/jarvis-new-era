@@ -50,6 +50,22 @@ def test_list_shows_only_enabled_servers(tmp_path, monkeypatch):
     assert "fake: echo" in result
     assert "off" not in result
 
+
+
+def test_session_persists_and_can_be_closed(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    try:
+        mcp_gateway.run({"action": "call", "server": "fake", "tool": "echo"})
+        first = mcp_gateway._clients["fake"]
+        mcp_gateway.run({"action": "call", "server": "fake", "tool": "echo"})
+        assert mcp_gateway._clients["fake"] is first
+        assert "fake: running" in mcp_gateway.run({"action": "status"})
+        assert "echo" in mcp_gateway.run({"action": "tools", "server": "fake"})
+        assert "closed" in mcp_gateway.run({"action": "close", "server": "fake"})
+        assert "fake" not in mcp_gateway._clients
+        assert not first.is_running
+    finally:
+        mcp_gateway.close_all()
 
 def test_call_allowed_tool_and_block_others(tmp_path, monkeypatch):
     _setup(tmp_path, monkeypatch)
