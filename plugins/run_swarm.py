@@ -1,15 +1,20 @@
-"""run_swarm: lets Gemini Live drive the sub-agent Supervisor (plugins/subagents.py) in one call."""
+"""run_swarm: lets Gemini Live drive the sub-agent Supervisor (plugins/subagents.py).
+
+The run happens in a background thread so the Live tool call returns immediately; on completion the
+user is notified through the plugin speech channel (`player.request_say`, same Live injection used by
+the task orchestrator notifications) and the UI log.
+"""
 
 from __future__ import annotations
 
 import json
-from pathlib import Path
+import threading
 
 PLUGIN = {
     "name": "run_swarm",
     "description": (
-        "Run the multi-agent supervisor (researcher/architect/implementer/reviewer/browser) on a goal and "
-        "return its final report. Use for deep research, complex projects, or when the user asks for the supervisor."
+        "Start the multi-agent supervisor (researcher/architect/implementer/reviewer/browser) in background on a goal. "
+        "Returns at once; the user is notified with the report path when done."
     ),
     "parameters": {
         "type": "OBJECT",
@@ -30,7 +35,6 @@ PLUGIN = {
 }
 
 DEFAULT_ROLES = ("researcher", "implementer", "reviewer")
-MAX_REPORT_CHARS = 6000
 
 
 def _json(obj) -> str:
@@ -51,14 +55,57 @@ def _int(value, default: int) -> int:
         return default
 
 
-def _read_report(path: str) -> str:
+def _notification(project: str, outcome: dict) -> str:
+    report = outcome.get("report") or "non disponibile"
+    if outcome.get("ok"):
+        state = "completato con successo"
+    else:
+        state = f"terminato con stato '{outcome.get('status', 'failed')}'"
+        if outcome.get("reason"):
+            state += f" ({str(outcome['reason'])[:200]})"
+    return (
+        "Informa brevemente l'utente, in italiano, che il task del supervisore (swarm) "
+        f"per il progetto '{project}' è {state}. Percorso del report: {report}. "
+        "Non inventare contenuti del report e non invocare strumenti."
+    )
+
+
+def _notify(player, project: str, outcome: dict) -> None:
+    """Best effort: a failing UI/Live channel must never break the worker thread."""
+    text = _notification(project, outcome)
+    log = getattr(player, "write_log", None)
+    if callable(log):
+        try:
+            log(f"SYS: Swarm '{project}' {outcome.get('status', 'failed')}. Report: {outcome.get('report') or 'n/d'}")
+        except Exception:  # noqa: BLE001
+            pass
+    say = getattr(player, "request_say", None)
+    if callable(say):
+        try:
+            say(text)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _worker(sup, goal: str, project: str, steps: list[dict], limits: dict, player) -> None:
     try:
-        text = Path(path).read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    if len(text) > MAX_REPORT_CHARS:
-        text = text[:MAX_REPORT_CHARS] + "\n...[report truncated; full text in the report file]"
-    return text
+        result = sup.start(goal, project, steps=steps, **limits)
+        outcome = {
+            "ok": bool(result.get("ok")),
+            "status": result.get("status"),
+            "reason": result.get("reason", ""),
+            "report": str(result.get("report") or ""),
+        }
+    except Exception as exc:  # noqa: BLE001 - recorded, reported, never propagated to the UI
+        outcome = {"ok": False, "status": "failed", "reason": f"{type(exc).__name__}: {exc}", "report": ""}
+        try:
+            plan = sup.load_plan(project)
+            plan.update(status="failed", reason=outcome["reason"])
+            sup.save_plan(plan)
+            outcome["report"] = str(sup._write_report(plan) or "")
+        except Exception:  # noqa: BLE001
+            pass
+    _notify(player, project, outcome)
 
 
 def run(parameters: dict, player=None, session_memory=None) -> str:
@@ -71,27 +118,32 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
     try:
         from plugins import subagents
 
+        project = subagents._slug(project)
+        existing = subagents._RUNS.get(project)
+        if existing and existing[1].is_alive():
+            return _json({"ok": False, "error": f"project '{project}' is already running"})
         sup = subagents.Supervisor(memory=subagents._default_memory())
         roles = _roles(parameters.get("roles"))
         unknown = [r for r in roles if r not in sup.roles]
         if unknown:
             return _json({"ok": False, "error": f"unknown roles: {', '.join(unknown)}", "available": sorted(sup.roles)})
         steps = [{"role": r, "task": f"{r} step for: {goal}"} for r in roles]
-        result = sup.start(
-            goal,
-            project,
-            steps=steps,
-            max_steps=_int(parameters.get("max_steps"), 12),
-            max_model_calls=_int(parameters.get("max_model_calls"), 60),
+        limits = {
+            "max_steps": _int(parameters.get("max_steps"), 12),
+            "max_model_calls": _int(parameters.get("max_model_calls"), 60),
+        }
+        thread = threading.Thread(
+            target=_worker,
+            args=(sup, goal, project, steps, limits, player),
+            name=f"run-swarm-{project}",
+            daemon=True,
         )
-        report_path = str(result.get("report") or "")
+        subagents._RUNS[project] = (sup, thread)  # lets `subagents stop` interrupt it
+        thread.start()
         return _json({
-            "ok": bool(result.get("ok")),
-            "status": result.get("status"),
-            "reason": result.get("reason", ""),
-            "steps_run": result.get("steps_run"),
-            "report_path": report_path,
-            "report": _read_report(report_path) if report_path else "",
+            "ok": True,
+            "started": project,
+            "message": "Task avviato in background con successo. Ti avviserò al termine.",
         })
     except Exception as exc:  # noqa: BLE001 - structured error back to the model
         return _json({"ok": False, "error": f"{type(exc).__name__}: {exc}"})

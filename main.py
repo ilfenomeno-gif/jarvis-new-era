@@ -180,7 +180,8 @@ SWARM_POLICY = (
     "Se l'utente chiede di fare una ricerca approfondita, creare progetti complessi o usare un "
     "supervisore, NON usare i tuoi worker nativi. Usa invece il tool `run_swarm` passando "
     "l'obiettivo (goal), il nome della cartella (project_name) e, se serve, i ruoli (roles; default "
-    "researcher, implementer, reviewer). Il tool restituisce il report finale: riassumilo all'utente. "
+    "researcher, implementer, reviewer). Il tool parte in background e risponde subito: dì all'utente "
+    "che il task è stato avviato; riceverai una notifica con il percorso del report al termine. "
     "Il ruolo 'supervisor' non è un worker nativo di delegate_task."
 )
 from runtime.command_queue import QueueCommandState as _QueueCommandState
