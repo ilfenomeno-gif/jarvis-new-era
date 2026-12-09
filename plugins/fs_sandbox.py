@@ -28,7 +28,7 @@ from core.paths import get_writable_path
 BASE_DIR = get_writable_path()
 CONFIG_PATH = BASE_DIR / "config" / "fs_sandbox.json"
 DEFAULT_ROOT = BASE_DIR / "workspace"
-
+MISC_DIR = "Projects/Misc"  # catch-all for files written straight into the workspace root
 DEFAULT_ALLOWED_ROOTS: tuple[Path, ...] = (DEFAULT_ROOT,)
 DEFAULT_BLOCKED_PATTERNS: tuple[str, ...] = (
     ".env",
@@ -55,7 +55,8 @@ PLUGIN = {
         "Create folders and text files safely inside the confined workspace "
         "(workspace/ by default). Actions: mkdir, write_file, append_file, "
         "list_dir, read_file, move, copy. There is no delete. Paths outside the "
-        "allowed roots are refused. Use this to create project files; do NOT use "
+        "allowed roots are refused. Files written directly in the workspace root "
+        "go to Projects/Misc/. Use this to create project files; do NOT use "
         "file_controller for generated project code."
     ),
     "parameters": {
@@ -213,9 +214,19 @@ class FsSandbox:
         self._audit("mkdir", real, True, existed=existed)
         return {"paths": [real]}
 
+    def redirect_root_file(self, raw: str) -> str:
+        """A file aimed straight at the workspace root is filed under Projects/Misc/ instead."""
+        real = self._resolve(raw)
+        root = self.roots[0]
+        if os.path.normcase(os.path.dirname(real)) == os.path.normcase(root) and not os.path.isdir(real):
+            return os.path.join(root, *MISC_DIR.split("/"), os.path.basename(real))
+        return raw
+
     def _write(self, path: str, content: str, mode: str, overwrite: bool, encoding: str = "utf-8") -> dict:
         if not isinstance(content, str):
             raise FsSandboxError("content must be a string")
+        requested = path
+        path = self.redirect_root_file(path)
         real = self._resolve(path)
         if encoding == "base64":
             try:
@@ -242,10 +253,11 @@ class FsSandbox:
             overwrite=bool(exists and mode == "w"),
             size_before=before,
             size_after=after,
+            **({"redirected_from": str(requested)} if path != requested else {}),
         )
         with open(real, "wb" if mode == "w" else "ab") as handle:
             handle.write(data)
-        return {"paths": [real], "bytes": len(data)}
+        return {"paths": [real], "bytes": len(data), **({"redirected_from": str(requested)} if path != requested else {})}
 
     def _do_write_file(self, path: str, content: str = "", overwrite: bool = False, encoding: str = "utf-8") -> dict:
         return self._write(path, content, "w", bool(overwrite), encoding)

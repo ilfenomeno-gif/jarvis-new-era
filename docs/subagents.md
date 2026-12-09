@@ -101,12 +101,36 @@ Role `browser` drives `config/mcp_servers.json` > `playwright` through `mcp_gate
 ## Usage
 
 - `subagents` actions: `roles`, `delegate` (role, task, context_refs, project, branches, reflexion), `plan`, `trace`, `start` (task = goal, max_steps, max_model_calls, reflexion), `resume`, `stop`.
-- State: `workspace/.plan/<project>.json`, `workspace/.artifacts/<project>/`, final report `workspace/.reports/<timestamp>.md`, audit `workspace/.audit/fs.log`.
+- State: `workspace/.plan/<project>.json`, `workspace/.artifacts/<project>/`, final report `workspace/.reports/<timestamp>.md`, audit `workspace/.audit/fs.log`; project files in `workspace/Projects/<date>_<project>/` (see "Workspace layout").
 - Demo: `.venv\Scripts\python.exe scripts/demo_subagents.py` (scripted, offline) or add `--real`.
 
 ## `run_swarm` (Gemini Live entry point)
 
-`plugins/run_swarm.py` exposes the `Supervisor` to the Live UI: `run_swarm(goal, project_name, roles?, max_steps?, max_model_calls?)` (default roles `researcher, implementer, reviewer`; unknown roles are refused). It starts `Supervisor.start()` in a daemon thread and returns at once (`{"ok": true, "started": ..., "message": "Task avviato in background con successo. Ti avviserò al termine."}`), so the Live tool call never times out; a project already running is refused and `subagents stop` can interrupt it. When the thread ends (success, failure or exception) it notifies the user through `player.request_say` (`JarvisLive.plugin_say`, which injects the text into the Live session via `send_client_content`, like the task-orchestrator notifications) with status and report path, and writes a `SYS:` line to the UI log; without an active Live session only the log line appears. The report is always saved under `workspace/.reports/`. The Live system instruction gets a `[SWARM / SUPERVISORE]` section (`SWARM_POLICY` in `main.py`; `core/prompt.txt` is protected and untouched), and `run_swarm`, `subagents`, `fs_sandbox`, `mcp_gateway` are in `core/tool_slim.KEEP_TOOLS` so Gemini can call them. Quick test: `.venv\Scripts\python.exe -c "from plugins import run_swarm; print(run_swarm.run({'goal':'...','project_name':'demo'}))"` (needs a configured provider; keep the process alive until the thread ends), or `pytest tests\test_run_swarm.py`.
+`plugins/run_swarm.py` exposes the `Supervisor` to the Live UI: `run_swarm(goal, project_name, roles?, max_steps?, max_model_calls?)` (default roles `researcher, implementer, reviewer`; unknown roles are refused). It starts `Supervisor.start()` in a daemon thread and returns at once (`{"ok": true, "started": ..., "message": "Task avviato in background con successo. Ti avviserò al termine."}`), so the Live tool call never times out; a project already running is refused and `subagents stop` can interrupt it. When the thread ends (success, failure or exception) it notifies the user through `player.request_say` (`JarvisLive.plugin_say`, which injects the text into the Live session via `send_client_content`, like the task-orchestrator notifications) with status and report path, and writes a `SYS:` line to the UI log; without an active Live session only the log line appears. The report is always saved under `workspace/.reports/`. The Live system instruction gets a `[SWARM / SUPERVISORE]` section (`SWARM_POLICY` in `main.py`; `core/prompt.txt` is protected and untouched), and `run_swarm`, `subagents`, `fs_sandbox`, `mcp_gateway` are in `core/tool_slim.KEEP_TOOLS` so Gemini can call them. Quick test: `.venv\Scripts\python.exe -c "from plugins import run_swarm; print(run_swarm.run({'goal':'...','project_name':'demo'}))"` (needs a configured provider; keep the process alive until the thread ends), or `pytest tests\test_run_swarm.py`. Extra parameters: `project_type` (`code` | `research`, default detected from the goal) and `action="index"` to rebuild `workspace/INDEX.md` on demand.
+
+## Workspace layout
+
+`workspace/` is organised so a human can navigate it (helper: `plugins/_workspace_layout.py`; used by `subagents`, `run_swarm` and `fs_sandbox`):
+
+```
+workspace/
+  INDEX.md                          # all projects: date, status, report link, folder
+  Projects/
+    2026-12-09_Ricerca_IA/          # <YYYY-MM-DD>_<project>
+      README.md                     # name, date, type, goal, roles, folder explanation
+      sources/  drafts/  final/     # research projects
+    2026-12-09_Mio_Sito/
+      README.md
+      src/  docs/  assets/          # code projects
+    Misc/                           # files written straight into workspace/
+  .plan/  .reports/  .artifacts/  .traces/  .audit/   # supervisor state (unchanged)
+```
+
+- **New projects**: `Supervisor.start()` (and `delegate` on a brand-new project) creates `Projects/<date>_<project>/` through the sandbox, with a README and sub-folders by type. The type is `project_type` if given, else detected from the goal: "crea un sito", "scrivi codice", "codice", "app", "script"… → `code`; "ricerca", "report"… → `research` (code wins on a tie); otherwise `general` (README only). All agent file paths are relative to that folder; the folder is stored as `folder` in the plan.
+- **Legacy projects** (already started in `workspace/<project>/`) keep their folder on `delegate`/`resume`; starting them again with `start` moves them to the new layout. Exact output paths requested for the `browser` role (e.g. `workspace/browser_test/hn.png`) are still honoured as written.
+- **Root rule**: `fs_sandbox` `write_file`/`append_file` aimed directly at the `workspace/` root (no sub-folder) are redirected to `workspace/Projects/Misc/<name>`; the result and audit log carry `redirected_from`. Blocked names and escapes are still refused first.
+- **INDEX.md**: rewritten (atomically) each time a report is written, i.e. after every finished task (completed, failed or stopped); it also lists folders under `Projects/` that have no plan. Rebuild manually with `run_swarm` `{"action": "index"}`.
+- **Test**: `pytest tests\test_workspace_layout.py tests\test_fs_sandbox.py tests\test_subagents.py tests\test_run_swarm.py`.
 
 ## MCP gateway runs in-process
 

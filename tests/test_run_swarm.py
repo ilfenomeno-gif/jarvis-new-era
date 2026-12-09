@@ -20,12 +20,14 @@ class FakeSupervisor:
         self.roles = {"researcher": 1, "architect": 1, "implementer": 1, "reviewer": 1, "browser": 1}
         self.plans: list[dict] = []
 
-    def start(self, goal, project, steps=None, max_steps=12, max_model_calls=60):
-        FakeSupervisor.calls.append({"goal": goal, "project": project, "steps": steps, "thread": threading.current_thread()})
+    def start(self, goal, project, steps=None, max_steps=12, max_model_calls=60, kind=None):
+        FakeSupervisor.calls.append({"goal": goal, "project": project, "steps": steps, "kind": kind,
+                                     "thread": threading.current_thread()})
         assert FakeSupervisor.gate.wait(WAIT)
         if FakeSupervisor.fail:
             raise RuntimeError("boom")
-        return {"ok": True, "status": "completed", "reason": "", "steps_run": len(steps or []), "report": self.report}
+        return {"ok": True, "status": "completed", "reason": "", "steps_run": len(steps or []),
+                "report": self.report, "folder": f"Projects/2026-01-01_{project}"}
 
     def load_plan(self, project):
         return {"project": project}
@@ -83,7 +85,26 @@ def test_run_swarm_returns_immediately_and_runs_in_background(monkeypatch):
     assert [s["role"] for s in call["steps"]] == ["researcher", "implementer", "reviewer"]
     assert "workspace/.reports/fake.md" in player.said[0]
     assert "completato con successo" in player.said[0]
+    assert "Projects/2026-01-01_swarm-bg" in player.said[0]
     assert any("fake.md" in line for line in player.logs)
+
+
+def test_run_swarm_passes_project_type_and_index_action(monkeypatch, tmp_path):
+    _patch(monkeypatch)
+    FakeSupervisor.gate.set()
+    player = FakePlayer()
+    run_swarm.run({"goal": "g", "project_name": "swarm-kind", "project_type": "research"}, player=player)
+    assert player.done.wait(WAIT)
+    _join("swarm-kind")
+    assert FakeSupervisor.calls[0]["kind"] == "research"
+
+    class Box:
+        roots = [tmp_path]
+
+    monkeypatch.setattr(run_swarm, "FsSandbox", Box)
+    out = json.loads(run_swarm.run({"action": "index"}))
+    assert out["ok"] and (tmp_path / "INDEX.md").is_file()
+    assert json.loads(run_swarm.run({"action": "nope"}))["ok"] is False
 
 
 def test_run_swarm_rejects_duplicate_running_project(monkeypatch):

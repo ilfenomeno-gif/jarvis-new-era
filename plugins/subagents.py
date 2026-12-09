@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from plugins import _agent_llm
+from plugins import _workspace_layout as _layout
 from plugins._agent_safety import frame
 from plugins.fs_sandbox import FsSandbox
 
@@ -66,6 +67,7 @@ PLUGIN = {
             "role": {"type": "STRING", "description": "Role name (for delegate)"},
             "task": {"type": "STRING", "description": "Task for the role (for delegate)"},
             "project": {"type": "STRING", "description": "Project slug, default 'adhoc'"},
+            "project_type": {"type": "STRING", "description": "start: 'code' | 'research' (default: detected from the goal)"},
             "max_steps": {"type": "INTEGER", "description": "Step limit for start/resume (default 12)"},
             "max_model_calls": {"type": "INTEGER", "description": "Model-call budget (default 60)"},
             "branches": {"type": "INTEGER", "description": "Tree of Thoughts: solutions to explore (2-4) for read-only roles"},
@@ -284,6 +286,29 @@ class Supervisor:
         with self._lock:
             self._atomic_write(path, json.dumps(plan, ensure_ascii=False, indent=2))
 
+    # -- project folder ---------------------------------------------------------------
+    def _assign_folder(self, plan: dict, goal: str, roles: list[str], kind: str | None = None,
+                       legacy_ok: bool = True) -> str:
+        """Pick (and scaffold) the project folder: Projects/<date>_<name>/ for every new project.
+
+        Projects created before this layout keep their old workspace/<name>/ folder unless the
+        caller starts them again (``legacy_ok=False``).
+        """
+        if plan.get("folder"):
+            return plan["folder"]
+        project = plan["project"]
+        if legacy_ok and plan.get("status") not in (None, "new") and (self.root / project).is_dir():
+            plan["folder"] = project
+            return project
+        day = datetime.now().strftime("%Y-%m-%d")
+        folder = _layout.project_folder(project, day)
+        plan["folder"], plan["kind"] = folder, _layout.classify(goal, kind)
+        _layout.scaffold(self.sandbox, folder, project, goal, roles, plan["kind"], day)
+        return folder
+
+    def _project_folder(self, project: str) -> str:
+        return self.load_plan(project).get("folder") or _slug(project)
+
     # -- context ----------------------------------------------------------------
     def _build_context(self, refs, project: str) -> str:
         chunks: list[str] = []
@@ -295,7 +320,8 @@ class Supervisor:
                 step = next((s for s in self.load_plan(project)["steps"] if str(s["id"]) == ref[5:]), None)
                 text = (step or {}).get("output") or "(no such step output)"
             else:
-                read = self.sandbox.execute("read_file", path=f"{project}/{ref}" if not Path(ref).is_absolute() else ref, max_bytes=4000)
+                folder = self._project_folder(project)
+                read = self.sandbox.execute("read_file", path=f"{folder}/{ref}" if not Path(ref).is_absolute() else ref, max_bytes=4000)
                 text = read.get("content") if read["ok"] else f"(unreadable: {read['error']})"
             chunks.append(f"### {ref}\n{text}")
         return "\n\n".join(chunks)[:_MAX_CONTEXT_CHARS]
@@ -321,6 +347,7 @@ class Supervisor:
             return result
         if name.startswith("fs_sandbox."):
             action = name.split(".", 1)[1]
+            folder = self._project_folder(project)
             params = {k: v for k, v in args.items() if k in _FS_ARG_KEYS}
             for key in _FS_PATH_KEYS:
                 value = params.get(key)
@@ -330,7 +357,7 @@ class Supervisor:
                     if self._norm_rel(value) in run.get("exact_paths", ()):
                         continue  # the user named this exact output path: do not nest it in the project folder
                 if isinstance(value, str) and value and not Path(value).is_absolute():
-                    params[key] = f"{project}/{value}"
+                    params[key] = f"{folder}/{value}"
             existed = self._exists(params.get("path"))
             result = self.sandbox.execute(action, **params)
             if not result["ok"] and action == "write_file" and existed and not params.get("overwrite"):
@@ -416,7 +443,7 @@ class Supervisor:
 
     def _file_present(self, target: str) -> bool:
         try:
-            real = self.sandbox._resolve(target)
+            real = self.sandbox._resolve(self.sandbox.redirect_root_file(target))
             return os.path.isfile(real) and os.path.getsize(real) > 0
         except Exception:  # noqa: BLE001 - a path the sandbox refuses cannot count as present
             return False
@@ -631,6 +658,10 @@ class Supervisor:
         if not str(task or "").strip():
             return {"ok": False, "error": "task is required"}
         run = run if run is not None else self._new_run()
+        folder_plan = self.load_plan(project)
+        if not folder_plan.get("folder"):
+            self._assign_folder(folder_plan, str(task), [spec.name])
+            self.save_plan(folder_plan)
         before_files = set(run["files"])
         before_skipped = set(run.get("skipped", []))
         before_sources = set(run["sources"])
@@ -727,14 +758,19 @@ class Supervisor:
         return [{"role": r, "task": f"{r} step for: {goal}"} for r in fallback if r in self.roles]
 
     def start(self, goal: str, project: str, steps: list[dict] | None = None,
-              max_steps: int = 12, max_model_calls: int = 60) -> dict:
-        """Create (or restart) a plan queue for ``goal`` and run it."""
+              max_steps: int = 12, max_model_calls: int = 60, kind: str | None = None) -> dict:
+        """Create (or restart) a plan queue for ``goal`` and run it.
+
+        ``kind`` ('code' | 'research') picks the folder layout; by default it is detected from the goal.
+        """
         project = _slug(project)
         self._calls_total = 0
         plan = self.load_plan(project)
         plan.update(goal=str(goal)[:1000], status="running", steps=[], queue=[], revisions=0)
         plan["queue"] = [s for s in (steps or self._plan_steps(goal)) if s.get("role") in self.roles or s.get("team") in TEAMS]
         plan["model_calls"] = self._calls_total
+        queued = [s.get("role") or f"team:{s.get('team')}" for s in plan["queue"]]
+        self._assign_folder(plan, str(goal), queued, kind, legacy_ok=False)
         self.save_plan(plan)
         return self._execute(project, max_steps, max_model_calls)
 
@@ -849,7 +885,8 @@ class Supervisor:
             self._learn_procedure(plan)
         self._trace(project, "run_end", status=status, reason=reason, steps_run=executed, model_calls=self._calls_total)
         report = self._write_report(plan)
-        return {"ok": status == "completed", "status": status, "reason": reason, "steps_run": executed, "report": report}
+        return {"ok": status == "completed", "status": status, "reason": reason, "steps_run": executed,
+                "report": report, "folder": plan.get("folder", "")}
 
     def _learn_procedure(self, plan: dict) -> None:
         """Procedural memory: keep the role/task sequence that worked for this kind of goal."""
@@ -881,7 +918,9 @@ class Supervisor:
         lines = [
             f"# Report: {plan['project']}", "",
             f"- Status: **{plan['status']}**" + (f" ({plan['reason']})" if plan.get("reason") else ""),
-            f"- Generated: {_now()}", "", "## Goal", plan.get("goal", ""), "", "## Roles involved",
+            f"- Generated: {_now()}",
+            *([f"- Folder: `{plan['folder']}`"] if plan.get("folder") else []),
+            "", "## Goal", plan.get("goal", ""), "", "## Roles involved",
             *(f"- {r}" for r in roles or ["(none)"]), "", "## Files created/modified",
             *(f"- {k}: `{p}`" for p, k in files.items() or [("-", "none")]), "",
             "## Files skipped (already exist)",
@@ -898,6 +937,12 @@ class Supervisor:
             n += 1
             path = self._state_path(".reports", f"{stamp}-{n}.md")
         self._atomic_write(path, self._redact("\n".join(lines)))
+        plan["report"] = str(path)
+        try:  # the report is already safe on disk; bookkeeping must never fail the run
+            self.save_plan(plan)
+            _layout.update_index(self.root)
+        except Exception:  # noqa: BLE001
+            pass
         return str(path)
 
 
@@ -971,7 +1016,8 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
             if not goal:
                 return _json({"ok": False, "error": "task (the goal) is required"})
             _slug(project)
-            return _json(_start_background(project, lambda s: s.start(goal, project, **limits), supervisor))
+            kind = str(parameters.get("project_type") or "").strip() or None
+            return _json(_start_background(project, lambda s: s.start(goal, project, kind=kind, **limits), supervisor))
         if action == "resume":
             _slug(project)
             return _json(_start_background(project, lambda s: s.resume(project, **limits), supervisor))

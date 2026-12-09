@@ -38,6 +38,13 @@ def call(tool, **args):
     return json.dumps({"tool": tool, "args": args})
 
 
+def project_dir(root, name):
+    """The dated folder (Projects/<YYYY-MM-DD>_<name>) of a project."""
+    found = sorted((root / "Projects").glob(f"*_{name}"))
+    assert found, f"no project folder for {name}"
+    return found[0]
+
+
 def test_roles_load_with_declared_tools():
     roles = subagents.load_roles()
     assert {"researcher", "architect", "implementer", "reviewer", "prompt_engineer"} <= set(roles)
@@ -62,7 +69,7 @@ def test_writes_go_through_sandbox_and_are_audited(tmp_path):
         "## Files\n- src/a.py\n## Assumptions\n- python 3\n",
     ])
     out = sup.delegate("implementer", "write", project="p")
-    assert (root / "p" / "src" / "a.py").read_text() == "print(1)"
+    assert (project_dir(root, "p") / "src" / "a.py").read_text() == "print(1)"
     assert any(k == "created" for k in out["files"].values())
     assert out["assumptions"] == ["python 3"]
 
@@ -103,8 +110,8 @@ def test_implementer_prose_without_write_tool_fails(tmp_path):
 def test_workspace_prefix_is_stripped(tmp_path):
     sup, _, root = make(tmp_path, [call("fs_sandbox.write_file", path="workspace/test.md", content="hi"), "done"])
     sup.delegate("implementer", "write", project="p")
-    assert (root / "p" / "test.md").read_text() == "hi"
-    assert not (root / "p" / "workspace").exists()
+    assert (project_dir(root, "p") / "test.md").read_text() == "hi"
+    assert not (project_dir(root, "p") / "workspace").exists()
 
 
 def test_unknown_role_bad_project_no_provider(tmp_path):
@@ -228,7 +235,7 @@ def test_failed_step_is_retried_with_feedback(tmp_path):
         call("fs_sandbox.write_file", path="a.txt", content="ok"), "done",
     ])
     out = sup.start("g", "p", steps=[{"role": "implementer", "task": "write"}])
-    assert out["ok"] and (root / "p" / "a.txt").exists()
+    assert out["ok"] and (project_dir(root, "p") / "a.txt").exists()
     assert "previous attempt failed" in fake.seen[1][1]["content"]
     assert [s["status"] for s in sup.load_plan("p")["steps"]] == ["failed", "done"]
 

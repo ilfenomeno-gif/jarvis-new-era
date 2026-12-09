@@ -124,3 +124,16 @@ def test_plugin_run_returns_structured_json(tmp_path, monkeypatch):
     assert out["ok"] and out["bytes"] == 2 and out["paths"]
     bad = json.loads(fs_sandbox.run({"action": "write_file", "path": "../x", "content": "hi", "bogus": 1}))
     assert not bad["ok"] and "unknown parameters" in bad["error"]
+
+
+def test_root_level_files_are_redirected_to_projects_misc(sandbox, tmp_path):
+    ws = tmp_path / "ws"
+    out = sandbox.execute("write_file", path="note.txt", content="hi")
+    assert out["ok"] and (ws / "Projects" / "Misc" / "note.txt").read_text() == "hi"
+    assert out["redirected_from"] == "note.txt" and not (ws / "note.txt").exists()
+    assert sandbox.execute("append_file", path="note.txt", content="!")["ok"]
+    assert (ws / "Projects" / "Misc" / "note.txt").read_text() == "hi!"
+    # files already inside a folder, and the blocked patterns, are unaffected
+    nested = sandbox.execute("write_file", path="proj/a.txt", content="x")
+    assert (ws / "proj" / "a.txt").exists() and "redirected_from" not in nested
+    assert not sandbox.execute("write_file", path=".env", content="K=1")["ok"]
