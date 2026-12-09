@@ -176,6 +176,13 @@ def get_base_dir():
 BASE_DIR        = get_base_dir()
 API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
 PROMPT_PATH     = BASE_DIR / "core" / "prompt.txt"
+SWARM_POLICY = (
+    "Se l'utente chiede di fare una ricerca approfondita, creare progetti complessi o usare un "
+    "supervisore, NON usare i tuoi worker nativi. Usa invece il tool `run_swarm` passando "
+    "l'obiettivo (goal), il nome della cartella (project_name) e, se serve, i ruoli (roles; default "
+    "researcher, implementer, reviewer). Il tool restituisce il report finale: riassumilo all'utente. "
+    "Il ruolo 'supervisor' non è un worker nativo di delegate_task."
+)
 from runtime.command_queue import QueueCommandState as _QueueCommandState
 from runtime.live_session import (
     DEFAULT_LIVE_MODEL,
@@ -3891,6 +3898,9 @@ class JarvisLive:
                         ),
                     })
                     self._local_messages[0]["content"] += (
+                        "\n\nSWARM POLICY:\n" + SWARM_POLICY
+                    )
+                    self._local_messages[0]["content"] += (
                         "\n\nWEB RESEARCH POLICY:\n"
                         "When web_search or research_agent returns results, treat "
                         "them as source material and answer the user's actual question "
@@ -4843,6 +4853,7 @@ class JarvisLive:
             "answer. Never open God's Eye View for research unless the user "
             "explicitly asks to open the map."
         )
+        parts.append("[SWARM / SUPERVISORE]\n" + SWARM_POLICY)
         if getattr(self, "_task_orchestrator", None) is not None:
             parts.append(
                 "[BACKGROUND TASK WORKERS]\n"

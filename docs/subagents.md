@@ -104,6 +104,10 @@ Role `browser` drives `config/mcp_servers.json` > `playwright` through `mcp_gate
 - State: `workspace/.plan/<project>.json`, `workspace/.artifacts/<project>/`, final report `workspace/.reports/<timestamp>.md`, audit `workspace/.audit/fs.log`.
 - Demo: `.venv\Scripts\python.exe scripts/demo_subagents.py` (scripted, offline) or add `--real`.
 
+## `run_swarm` (Gemini Live entry point)
+
+`plugins/run_swarm.py` exposes the `Supervisor` to the Live UI: `run_swarm(goal, project_name, roles?, max_steps?, max_model_calls?)` (default roles `researcher, implementer, reviewer`; unknown roles are refused). It runs `Supervisor.start()` synchronously and returns JSON with `status`, `steps_run`, `report_path` and the report text (truncated to 6000 chars). The Live system instruction gets a `[SWARM / SUPERVISORE]` section (`SWARM_POLICY` in `main.py`; `core/prompt.txt` is protected and untouched), and `run_swarm`, `subagents`, `fs_sandbox`, `mcp_gateway` are in `core/tool_slim.KEEP_TOOLS` so Gemini can call them. Quick test: `.venv\Scripts\python.exe -c "from plugins import run_swarm; print(run_swarm.run({'goal':'...','project_name':'demo'}))"` (needs a configured provider), or `pytest tests\test_run_swarm.py`.
+
 ## MCP gateway runs in-process
 
 `plugins/mcp_gateway.py` declares `"sandboxed": False` (same manifest form as `gemini_chat`, `web_research`, `subagents`). Without it, `core/plugin_loader.py` runs the plugin through `core/plugin_sandbox.run_sandboxed`: a fresh subprocess per call with a scrubbed environment, so MCP sessions were lost on every call and `GHIDRA_INSTALL_DIR`, `JAVA_HOME` and API keys were invisible.
