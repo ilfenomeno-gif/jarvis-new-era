@@ -142,6 +142,14 @@ def _client(result=None, process_started=None):
     return client, process
 
 
+def test_bare_command_is_resolved_through_path(monkeypatch):
+    monkeypatch.setattr("plugins._gev_mcp_client.shutil.which", lambda name: r"C:\node\npx.cmd" if name == "npx" else None)
+    client = McpStdioClient(["npx", "-y", "pkg"], Path("."), lambda _m: None)
+    assert client._resolved_command() == [r"C:\node\npx.cmd", "-y", "pkg"]
+    other = McpStdioClient(["unknown-tool", "a"], Path("."), lambda _m: None)
+    assert other._resolved_command() == ["unknown-tool", "a"]
+
+
 def test_gev_path_resolution_prefers_existing_checkout_with_dependencies(tmp_path):
     plugin_file = (
         tmp_path

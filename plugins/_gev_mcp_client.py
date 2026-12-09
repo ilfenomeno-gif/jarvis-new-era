@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import threading
 from collections.abc import Callable
@@ -56,6 +57,12 @@ class McpStdioClient:
         process = self._process
         return process is not None and process.poll() is None
 
+    def _resolved_command(self) -> list[str]:
+        """Resolve the executable via PATH/PATHEXT: on Windows ``npx`` is really ``npx.cmd``,
+        which CreateProcess cannot start by bare name (WinError 2)."""
+        found = shutil.which(self._command[0]) if self._command else None
+        return [found, *self._command[1:]] if found else list(self._command)
+
     def start(self) -> tuple[dict, ...]:
         if self._process is not None and self._process.poll() is None and self._tools:
             return self._tools
@@ -67,7 +74,7 @@ class McpStdioClient:
         )
         with trusted_internal_subprocess():
             self._process = self._popen(
-                self._command,
+                self._resolved_command(),
                 cwd=self._cwd,
                 env=env,
                 stdin=subprocess.PIPE,

@@ -5,6 +5,7 @@ config/clipboard_history.json
 config/voice_settings.json
 config/n8n.json
 config/mcp_servers.json
+.playwright-mcp/
 config/fs_sandbox.json
 config/subagents.json
 /workspace/
