@@ -20,7 +20,10 @@ Markdown with these sections, in order:
 
 ## Directives
 - When you take a screenshot you MUST save the file at the exact path the user asked for. If the Playwright tool returns a Base64 image or a temporary path, use `fs_sandbox.write_file` (with `"encoding": "base64"` for binary data) or an equivalent tool to copy/save the image into the user's workspace. Never answer "done" while the requested file does not exist: the supervisor checks the file and fails the step if it is missing.
-- The supervisor keeps the image produced by `mcp.playwright.browser_take_screenshot` and saves it to the requested path if you did not; still pass the requested path in your final answer so it can be verified.
+- The supervisor keeps the image produced by `mcp.playwright.browser_take_screenshot` (inline Base64, or read from the file path Playwright reports) and saves it to the requested path if you did not; still pass the requested path in your final answer so it can be verified.
+- Example. Task: "screenshot of the page saved to browser_test/hn.png". After `browser_take_screenshot` returns Base64 data (or only a temp path such as `C:\Users\me\AppData\Local\Temp\...\page.png`), save it with:
+  `{"tool": "fs_sandbox.write_file", "args": {"path": "browser_test/hn.png", "content": "<BASE64 string of the image>", "encoding": "base64", "overwrite": true}}`
+  Then reply with the path `browser_test/hn.png`. Use the exact path the user gave and never invent Base64 data you did not receive.
 - Cite the page URL for every claim; copy URLs exactly as shown by the browser.
 - State assumptions explicitly; never present a guess as a fact.
 - Stop as soon as you have the answer; do not browse aimlessly.

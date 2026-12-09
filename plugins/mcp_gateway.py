@@ -9,7 +9,11 @@ server process inherits the JARVIS environment (e.g. GITHUB_TOKEN).
 from __future__ import annotations
 
 import atexit
+import base64
 import json
+import os
+import re
+import tempfile
 import threading
 from pathlib import Path
 
@@ -121,16 +125,61 @@ def _client_for(name: str, cfg: dict, logger) -> McpStdioClient:
 
 
 _last_image: dict | None = None
+_FILE_MIMES = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp",
+               "gif": "image/gif", "pdf": "application/pdf"}
+_MAX_CAPTURE_BYTES = 8 * 1024 * 1024
+_EXTS = r"(?:png|jpe?g|webp|gif|pdf)"
+# Windows absolute paths may contain spaces, so they are matched up to the extension; the other
+# pattern covers relative/POSIX paths and markdown links such as "(.playwright-mcp/page.png)".
+_PATH_RES = (
+    re.compile(r"[A-Za-z]:[\\/][^\r\n\"'<>|*?]*?\." + _EXTS + r"(?![A-Za-z0-9])", re.I),
+    re.compile(r"[^\s()\[\]\"'<>|*?]+\." + _EXTS + r"(?![A-Za-z0-9])", re.I),
+)
+
+
+def _read_reported_file(text: str) -> dict | None:
+    """Load the image/PDF whose path a tool only mentions in its text ("Screenshot saved to ...").
+
+    Tool text is untrusted, so only files inside the working dir or the temp dir are read.
+    """
+    roots = [os.path.realpath(r) for r in (BASE_DIR, Path.cwd(), tempfile.gettempdir())]
+    for regex in _PATH_RES:
+        for match in regex.findall(text):
+            candidate = Path(match.strip())
+            real = os.path.realpath(candidate if candidate.is_absolute() else BASE_DIR / candidate)
+            if not any(os.path.normcase(real).startswith(os.path.normcase(r) + os.sep) for r in roots):
+                continue
+            try:
+                if not os.path.isfile(real) or os.path.getsize(real) > _MAX_CAPTURE_BYTES:
+                    continue
+                with open(real, "rb") as handle:
+                    data = base64.b64encode(handle.read()).decode("ascii")
+            except OSError:
+                continue
+            mime = _FILE_MIMES.get(Path(real).suffix.lstrip(".").lower())
+            if mime and data:
+                return {"mime": mime, "data": data}
+    return None
 
 
 def _remember_image(result: dict) -> None:
-    """Keep the newest image block so a caller (e.g. the browser role) can save it to disk."""
+    """Keep the newest image so a caller (e.g. the browser role) can save it to disk.
+
+    Uses the inline image block when present; otherwise reads the file whose path the tool text reports.
+    """
     global _last_image
-    for entry in result.get("content", []):
-        if isinstance(entry, dict) and entry.get("type") == "image" and isinstance(entry.get("data"), str):
-            with _lock:
-                _last_image = {"mime": str(entry.get("mimeType") or "image/png"), "data": entry["data"]}
-            return
+    entries = [e for e in result.get("content", []) if isinstance(e, dict)]
+    image = next(
+        ({"mime": str(e.get("mimeType") or "image/png"), "data": e["data"]}
+         for e in entries if e.get("type") == "image" and isinstance(e.get("data"), str)),
+        None,
+    )
+    if image is None:
+        text = "\n".join(e["text"] for e in entries if isinstance(e.get("text"), str))
+        image = _read_reported_file(text) if text else None
+    if image is not None:
+        with _lock:
+            _last_image = image
 
 
 def take_last_image() -> dict | None:

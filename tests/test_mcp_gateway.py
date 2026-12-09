@@ -1,3 +1,4 @@
+import base64
 import json
 import sys
 
@@ -112,3 +113,40 @@ def test_image_result_is_captured_not_dumped():
     assert mcp_gateway.take_last_image() == {"mime": "image/png", "data": "QUJD"}
     assert mcp_gateway.take_last_image() is None
 
+
+def test_reported_file_path_is_read_and_exposed(tmp_path, monkeypatch):
+    mcp_gateway.take_last_image()
+    shots = tmp_path / "playwright out"  # a space in the folder must not break path detection
+    shots.mkdir()
+    png = shots / "page-1.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    monkeypatch.setattr(mcp_gateway.tempfile, "gettempdir", lambda: str(tmp_path))
+    result = {"content": [{"type": "text", "text": f"Screenshot saved to {png}\nDone."}]}
+    mcp_gateway._remember_image(result)
+    image = mcp_gateway.take_last_image()
+    assert image["mime"] == "image/png"
+    assert base64.b64decode(image["data"]) == png.read_bytes()
+    assert mcp_gateway.take_last_image() is None
+
+
+def test_reported_relative_markdown_path_is_resolved_in_base_dir(tmp_path, monkeypatch):
+    mcp_gateway.take_last_image()
+    (tmp_path / ".playwright-mcp").mkdir()
+    (tmp_path / ".playwright-mcp" / "shot.jpeg").write_bytes(b"jpegdata")
+    monkeypatch.setattr(mcp_gateway, "BASE_DIR", tmp_path)
+    result = {"content": [{"type": "text", "text": "- [Screenshot](.playwright-mcp/shot.jpeg)"}]}
+    mcp_gateway._remember_image(result)
+    assert mcp_gateway.take_last_image()["mime"] == "image/jpeg"
+
+
+def test_reported_path_outside_allowed_roots_is_ignored(tmp_path, monkeypatch):
+    mcp_gateway.take_last_image()
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    secret = tmp_path / "other" / "secret.png"
+    secret.parent.mkdir()
+    secret.write_bytes(b"private")
+    monkeypatch.setattr(mcp_gateway.tempfile, "gettempdir", lambda: str(allowed))
+    monkeypatch.setattr(mcp_gateway, "BASE_DIR", allowed)
+    mcp_gateway._remember_image({"content": [{"type": "text", "text": f"Saved to {secret}"}]})
+    assert mcp_gateway.take_last_image() is None
