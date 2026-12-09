@@ -2,6 +2,7 @@
 
 import base64
 import json
+from pathlib import Path
 
 import pytest
 
@@ -307,7 +308,8 @@ def test_browser_calls_write_file_with_base64_to_save_screenshot(tmp_path):
         "saved to browser_test/hn.png",
     ], gateway=ShotGateway())
     out = sup.delegate("browser", SHOT_TASK, project="p")
-    assert out["ok"] and (root / "p" / "browser_test" / "hn.png").read_bytes() == PNG
+    assert out["ok"] and (root / "browser_test" / "hn.png").read_bytes() == PNG
+    assert not (root / "p" / "browser_test").exists()
     assert '"tool": "fs_sandbox.write_file"' in fake.seen[-1][-2]["content"]
 
 
@@ -316,15 +318,21 @@ def test_supervisor_saves_captured_screenshot_when_agent_does_not(tmp_path):
     sup, _, root = make(tmp_path, [call("mcp.playwright.browser_take_screenshot"), "done"], gateway=gateway)
     out = sup.delegate("browser", SHOT_TASK, project="p")
     assert out["ok"]
-    assert (root / "p" / "browser_test" / "hn.png").read_bytes() == PNG
-    assert any(k == "created" for k in out["files"].values())
+    # exactly the requested workspace/browser_test/hn.png: no project folder, no doubled workspace/
+    assert (root / "browser_test" / "hn.png").read_bytes() == PNG
+    assert not (root / "p" / "browser_test").exists() and not (root / "workspace").exists()
+    # the report tells the supervisor, not the model, wrote it
+    assert list(out["files"].values()) == ["auto-saved by supervisor"]
+    assert [Path(p).name for p in out["files"]] == ["hn.png"]
+    report = Path(sup._write_report(sup.load_plan("p"))).read_text(encoding="utf-8")
+    assert "auto-saved by supervisor: " in report and "hn.png" in report
 
 
 def test_browser_fails_when_required_file_is_missing(tmp_path):
     sup, _, root = make(tmp_path, ["All done, screenshot taken."], gateway=ShotGateway())
     out = sup.delegate("browser", SHOT_TASK, project="p")
     assert not out["ok"] and "browser_test/hn.png" in out["error"]
-    assert not (root / "p" / "browser_test" / "hn.png").exists()
+    assert not (root / "browser_test" / "hn.png").exists()
     assert sup.load_plan("p")["steps"][0]["status"] == "failed"
 
 

@@ -112,6 +112,7 @@ _CAPTURE_TOOL_HINTS = ("screenshot", "pdf")
 _MIME_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif", "application/pdf": "pdf"}
 _EXT_ALIASES = {"jpeg": "jpg"}
 _MAX_CAPTURES = 5
+_AUTO_SAVED = "auto-saved by supervisor"
 
 
 @dataclass(frozen=True)
@@ -326,6 +327,8 @@ class Supervisor:
                 if isinstance(value, str):
                     # Models often prefix paths with the sandbox root; the project folder is added below.
                     value = params[key] = re.sub(r"^(?:\./)?workspace[/\\]+", "", value)
+                    if self._norm_rel(value) in run.get("exact_paths", ()):
+                        continue  # the user named this exact output path: do not nest it in the project folder
                 if isinstance(value, str) and value and not Path(value).is_absolute():
                     params[key] = f"{project}/{value}"
             existed = self._exists(params.get("path"))
@@ -399,16 +402,17 @@ class Supervisor:
 
     # -- required output files (browser role) ------------------------------------------
     @staticmethod
-    def _required_files(task: str) -> list[str]:
+    def _norm_rel(path: str) -> str:
+        """Sandbox-relative form of a user-given path: forward slashes, no ``./`` or ``workspace/`` prefix."""
+        return re.sub(r"^(?:\./)?(?:workspace/+)?", "", str(path).replace("\\", "/"), flags=re.I)
+
+    @classmethod
+    def _required_files(cls, task: str) -> list[str]:
         """Output files a task explicitly asks for (URLs removed first so hosts are not mistaken for files)."""
         text = _URL_RE.sub(" ", task)
         if not _OUTPUT_CUE_RE.search(text):
             return []
-        found = [re.sub(r"^(?:\./)?workspace[/\\]+", "", m.group(1)) for m in _OUTPUT_FILE_RE.finditer(text)]
-        return list(dict.fromkeys(found))
-
-    def _project_target(self, project: str, rel: str) -> str:
-        return rel if Path(rel).is_absolute() else f"{project}/{rel}"
+        return list(dict.fromkeys(cls._norm_rel(m.group(1)) for m in _OUTPUT_FILE_RE.finditer(text)))
 
     def _file_present(self, target: str) -> bool:
         try:
@@ -417,20 +421,23 @@ class Supervisor:
         except Exception:  # noqa: BLE001 - a path the sandbox refuses cannot count as present
             return False
 
-    def _missing_outputs(self, task: str, project: str, run: dict) -> list[str]:
-        """Required files still absent after trying to save the captured screenshot into them."""
+    def _missing_outputs(self, task: str, run: dict) -> list[str]:
+        """Required files still absent after trying to save the captured screenshot into them.
+
+        The file goes exactly where the task asked (sandbox-relative, no project folder added), and an
+        automatic save is recorded in the run as written by the supervisor, not by the model.
+        """
         missing: list[str] = []
         for rel in self._required_files(task):
-            target = self._project_target(project, rel)
-            if self._file_present(target):
+            if self._file_present(rel):
                 continue
             ext = _EXT_ALIASES.get(Path(rel).suffix.lstrip(".").lower(), Path(rel).suffix.lstrip(".").lower())
             capture = next((c for c in reversed(run.get("captures", [])) if c["ext"] == ext), None)
             if capture:
-                saved = self.sandbox.execute("write_file", path=target, content=capture["data"], encoding="base64", overwrite=True)
+                saved = self.sandbox.execute("write_file", path=rel, content=capture["data"], encoding="base64", overwrite=True)
                 if saved["ok"]:
                     for path in saved["paths"][:1]:
-                        run["files"].setdefault(path, "created")
+                        run["files"][path] = _AUTO_SAVED
                     continue
             missing.append(rel)
         return missing
@@ -476,6 +483,7 @@ class Supervisor:
             {"role": "system", "content": self._system_prompt(role)},
             {"role": "user", "content": f"{task}\n\n{('Context:' + chr(10) + context) if context else ''}".strip()},
         ]
+        run["exact_paths"] = set(self._required_files(task)) if role.name == "browser" else set()
         try:
             wrote = False
             for _ in range(_ROLE_TOOL_STEPS.get(role.name, _MAX_TOOL_STEPS) + 1):
@@ -500,7 +508,7 @@ class Supervisor:
                     reply = self._reflect(provider, role, task, reply, messages, run, project)
                 if role.name == "browser":
                     # Like the implementer check: "done" without the requested file would be a lie.
-                    missing = self._missing_outputs(task, project, run)
+                    missing = self._missing_outputs(task, run)
                     if missing:
                         return {"ok": False, "error": f"browser did not save the required file(s): {', '.join(missing)}",
                                 "output": self._redact(reply)}
