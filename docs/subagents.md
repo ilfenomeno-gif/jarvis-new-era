@@ -70,9 +70,37 @@ Free-model limits (per OpenRouter docs, may change): about 20 requests/minute an
   - il sandbox blocca la sovrascrittura di file esistenti: il run ripetuto non ha riscritto `todo.py` e il report diceva "none". Ora il report ha la sezione "Files skipped (already exist)";
   - una fonte nel report aveva un URL riscritto male dal modello (`argpareg`); il ruolo researcher ora deve copiare gli URL esattamente come restituiti dalla ricerca.
 
+## Orchestration patterns
+
+All patterns live in `plugins/subagents.py` and are bounded by `max_steps` / `max_model_calls`.
+
+- **Plan-and-Execute**: `start` asks the supervisor model for the whole plan first (roles the goal needs, others skipped) and persists it as a queue. Falls back to researcher > architect > implementer > reviewer.
+- **Conditional routing**: a failed step is retried once with the error as feedback (`max_retries`); a reviewer `## Verdict` of `reject` sends the work back to the implementer and then to a new review (`max_revisions`, default 1). If it is still rejected the run fails with that reason.
+- **Hierarchical supervisors**: the planner may emit `{"team": "code", "task": ...}`. The step is expanded by a sub-supervisor plan restricted to that team's roles (`TEAMS`: `research` = researcher + browser, `code` = architect + implementer + reviewer).
+- **Reflexion** (opt-in, `reflexion=true`): researcher/architect/prompt_engineer critique their draft (JSON verdict) and rewrite it once if the critique finds issues.
+- **Tree of Thoughts** (`delegate` with `branches=2..4`, read-only roles only): branches run with writing disabled, then a judge picks the best. Costs `branches + 1` model calls.
+
+## Browser automation (Playwright MCP / browser-use)
+
+Role `browser` drives `config/mcp_servers.json` > `playwright` through `mcp_gateway` with tool names `mcp.<server>.<tool>`; both the role's `## Tools` and the server's `allowed_tools` must list a tool. `browser_evaluate`, `browser_run_code` and `browser_file_upload` are deliberately not allowed.
+
+**Required output files**: if a browser task names an output file (e.g. "save a screenshot to workspace/browser_test/hn.png"), the step only succeeds if that file exists and is non-empty, like the implementer's write check. The gateway keeps the image returned by screenshot tools (`take_last_image`, also falls back to a file path under the MCP working dir or temp dir); if the agent did not save it, the supervisor writes it to the requested path through `fs_sandbox` (so sandbox rules and audit apply). Otherwise the step fails and is retried with that error. `fs_sandbox.write_file`/`append_file` accept `"encoding": "base64"` for binary data.
+
+`browser-use` ([mcp-browser-use](https://github.com/Saik0s/mcp-browser-use)) is configured but **disabled**: it runs an HTTP daemon, so start `uv run mcp-server-browser-use server` (port 8383, needs an LLM key such as `GEMINI_API_KEY`), then set `"enabled": true`. The gateway reaches it through the `mcp-remote` stdio proxy. Exposes `run_browser_agent` (confirmation required) and `run_deep_research`.
+
+## Safety and observability
+
+- **Untrusted content**: results of `web_research.*`, `mcp.*` and `fs_sandbox.read_file` are screened (instruction-like phrases such as "ignore previous instructions" or forged `{"tool": ...}` are removed) and fenced in `<untrusted_content>`; the system prompt says it is data. `mcp_gateway` screens its results the same way. This is defence in depth, not a guarantee.
+- **Human-in-the-loop**: tools listed in a server's `confirm_tools` need `confirmed=true`. The gateway refuses otherwise; the supervisor calls its `approver(role, tool, args)` callback and denies when none is set (unattended runs). Currently: `playwright.browser_fill_form`, `browser-use.run_browser_agent`.
+- **Tracing**: every model call, tool call, routing decision and step is appended to `workspace/.traces/<project>.jsonl` (redacted, with latency and `injection_flagged`); read it with `subagents` action `trace`.
+
+## Structured memory
+
+`memory/structured_memory.py` (SQLite + FTS5, `data/structured_memory.db`): items have a kind (`semantic`, `episodic`, `procedural`), a provenance (`user` / `agent` / `external`), an origin and a confidence. Recall ranks BM25 × confidence, so user statements outrank agent inferences; `reinforce`/`contradict` adjust confidence. `forget` wipes the content, keeps only a hash in the audit table, and `verify_forgotten` checks it is gone. The supervisor records each step as an episode, learns the role sequence of completed projects as a procedure, and injects recalled items (with provenance) into agent context. Vector/reranked hybrid retrieval is not implemented here.
+
 ## Usage
 
-- `subagents` actions: `roles`, `delegate` (role, task, context_refs, project), `plan`, `start` (task = goal, max_steps, max_model_calls), `resume`, `stop`.
+- `subagents` actions: `roles`, `delegate` (role, task, context_refs, project, branches, reflexion), `plan`, `trace`, `start` (task = goal, max_steps, max_model_calls, reflexion), `resume`, `stop`.
 - State: `workspace/.plan/<project>.json`, `workspace/.artifacts/<project>/`, final report `workspace/.reports/<timestamp>.md`, audit `workspace/.audit/fs.log`.
 - Demo: `.venv\Scripts\python.exe scripts/demo_subagents.py` (scripted, offline) or add `--real`.
 

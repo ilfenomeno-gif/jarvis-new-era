@@ -13,6 +13,8 @@ add blocked patterns and tune limits; it can never remove the default patterns.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import fnmatch
 import json
 import os
@@ -64,7 +66,8 @@ PLUGIN = {
                 "description": "mkdir | write_file | append_file | list_dir | read_file | move | copy",
             },
             "path": {"type": "STRING", "description": "Target path (relative = inside workspace/)"},
-            "content": {"type": "STRING", "description": "Text for write_file/append_file"},
+            "content": {"type": "STRING", "description": "Text (or base64 data when encoding='base64') for write_file/append_file"},
+            "encoding": {"type": "STRING", "description": "'utf-8' (default) or 'base64' to write binary files such as screenshots"},
             "overwrite": {"type": "BOOLEAN", "description": "Allow replacing an existing file (default false)"},
             "src": {"type": "STRING", "description": "Source path for move/copy"},
             "dst": {"type": "STRING", "description": "Destination path for move/copy"},
@@ -210,11 +213,19 @@ class FsSandbox:
         self._audit("mkdir", real, True, existed=existed)
         return {"paths": [real]}
 
-    def _write(self, path: str, content: str, mode: str, overwrite: bool) -> dict:
+    def _write(self, path: str, content: str, mode: str, overwrite: bool, encoding: str = "utf-8") -> dict:
         if not isinstance(content, str):
             raise FsSandboxError("content must be a string")
         real = self._resolve(path)
-        data = content.encode("utf-8")
+        if encoding == "base64":
+            try:
+                data = base64.b64decode(content, validate=True)
+            except (ValueError, binascii.Error) as exc:
+                raise FsSandboxError(f"content is not valid base64: {exc}") from exc
+        elif encoding == "utf-8":
+            data = content.encode("utf-8")
+        else:
+            raise FsSandboxError("encoding must be 'utf-8' or 'base64'")
         exists = os.path.exists(real)
         if exists and os.path.isdir(real):
             raise FsSandboxError("path is a directory")
@@ -236,11 +247,11 @@ class FsSandbox:
             handle.write(data)
         return {"paths": [real], "bytes": len(data)}
 
-    def _do_write_file(self, path: str, content: str = "", overwrite: bool = False) -> dict:
-        return self._write(path, content, "w", bool(overwrite))
+    def _do_write_file(self, path: str, content: str = "", overwrite: bool = False, encoding: str = "utf-8") -> dict:
+        return self._write(path, content, "w", bool(overwrite), encoding)
 
-    def _do_append_file(self, path: str, content: str = "") -> dict:
-        return self._write(path, content, "a", False)
+    def _do_append_file(self, path: str, content: str = "", encoding: str = "utf-8") -> dict:
+        return self._write(path, content, "a", False, encoding)
 
     def _do_list_dir(self, path: str = ".") -> dict:
         real = self._resolve(path)
@@ -339,7 +350,7 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
     """Plugin entry point: returns the structured result as a JSON string."""
     params = dict(parameters or {})
     action = params.pop("action", "")
-    allowed = {"path", "content", "overwrite", "src", "dst", "max_bytes"}
+    allowed = {"path", "content", "overwrite", "src", "dst", "max_bytes", "encoding"}
     unknown = set(params) - allowed
     if unknown:
         return json.dumps(
