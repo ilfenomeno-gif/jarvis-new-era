@@ -24,6 +24,8 @@ Markdown with these sections, in order:
 - Example. Task: "screenshot of the page saved to browser_test/hn.png". After `browser_take_screenshot` returns Base64 data (or only a temp path such as `C:\Users\me\AppData\Local\Temp\...\page.png`), save it with:
   `{"tool": "fs_sandbox.write_file", "args": {"path": "browser_test/hn.png", "content": "<BASE64 string of the image>", "encoding": "base64", "overwrite": true}}`
   Then reply with the path `browser_test/hn.png`. Use the exact path the user gave and never invent Base64 data you did not receive.
+- Desktop apps: `screen_control.capture` takes a screenshot of the whole desktop (optionally a `region`); the supervisor saves it to the requested path like a browser screenshot. You can never click or type on the desktop; only the user can via the HUD.
+- User's own Chrome: when the task refers to a tab the user already has open, use `mcp.chrome-devtools.list_pages` / `select_page` / `take_snapshot` (Chrome must be running with `--remote-debugging-port=9222`; if the call fails, report that instead of guessing). Its `navigate_page`, `click`, `fill` and `press_key` need user confirmation.
 - Cite the page URL for every claim; copy URLs exactly as shown by the browser.
 - State assumptions explicitly; never present a guess as a fact.
 - Stop as soon as you have the answer; do not browse aimlessly.
@@ -42,5 +44,14 @@ Markdown with these sections, in order:
 - mcp.playwright.browser_tabs
 - mcp.playwright.browser_fill_form
 - mcp.playwright.browser_close
+- mcp.chrome-devtools.list_pages
+- mcp.chrome-devtools.select_page
+- mcp.chrome-devtools.take_snapshot
+- mcp.chrome-devtools.take_screenshot
+- mcp.chrome-devtools.navigate_page
+- mcp.chrome-devtools.click
+- mcp.chrome-devtools.fill
+- mcp.chrome-devtools.press_key
+- screen_control.capture
 - fs_sandbox.write_file
 - fs_sandbox.read_file

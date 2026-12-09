@@ -98,6 +98,15 @@ _TOOL_DOCS = {
     "mcp.playwright.browser_type": '{"element": str, "ref": str, "text": str, "submit": bool}',
     "mcp.playwright.browser_wait_for": '{"time": number} or {"text": str}',
     "mcp.playwright.browser_fill_form": '{"fields": [{"name": str, "type": str, "ref": str, "value": str}]} (needs user confirmation)',
+    "mcp.chrome-devtools.list_pages": "{} (tabs of the user's already-open Chrome)",
+    "mcp.chrome-devtools.select_page": '{"pageIdx": int}',
+    "mcp.chrome-devtools.take_snapshot": "{}",
+    "mcp.chrome-devtools.take_screenshot": '{"fullPage": bool} (the supervisor saves the image to the path the user asked for)',
+    "mcp.chrome-devtools.navigate_page": '{"type": "url", "url": str} (needs user confirmation)',
+    "mcp.chrome-devtools.click": '{"uid": str} (needs user confirmation)',
+    "mcp.chrome-devtools.fill": '{"uid": str, "value": str} (needs user confirmation)',
+    "mcp.chrome-devtools.press_key": '{"key": str} (needs user confirmation)',
+    "screen_control.capture": '{"region": [left, top, width, height]} optional; whole-desktop screenshot (the supervisor saves it to the requested path)',
 }
 _FS_PATH_KEYS = ("path", "src", "dst")
 _FS_ARG_KEYS = {"path", "content", "overwrite", "src", "dst", "max_bytes", "encoding"}
@@ -191,6 +200,7 @@ class Supervisor:
         self._factory = provider_factory or _agent_llm.build_provider
         self._web = web
         self._gateway = gateway
+        self._screen = None
         self.memory = memory
         # approver(role, tool, args) -> bool: human-in-the-loop for confirm-required MCP tools.
         # No approver means such tools are denied (safe default for unattended runs).
@@ -217,6 +227,13 @@ class Supervisor:
 
             self._gateway = mcp_gateway
         return self._gateway
+
+    def _screen_module(self):
+        if self._screen is None:
+            from plugins import screen_control
+
+            self._screen = screen_control
+        return self._screen
 
     # -- tracing ----------------------------------------------------------------
     def _trace(self, project: str, event: str, **data) -> None:
@@ -371,7 +388,27 @@ class Supervisor:
             return result
         if name.startswith("mcp."):
             return self._exec_mcp(role, name, args, run)
+        if name == "screen_control.capture":
+            return self._exec_screen_capture(args, run)
         return {"ok": False, "error": f"unknown tool '{name}'"}
+
+    def _exec_screen_capture(self, args: dict, run: dict) -> dict:
+        """Desktop screenshot for sub-agents. Input actions (click/type/...) are never exposed here."""
+        screen = self._screen_module()
+        try:
+            info = screen.capture(args.get("region"))
+            with open(info["path"], "rb") as handle:
+                data = base64.b64encode(handle.read()).decode("ascii")
+        except Exception as exc:  # noqa: BLE001 - report capture failures to the model
+            return {"ok": False, "error": str(exc)}
+        captures = run.setdefault("captures", [])
+        captures.append({"ext": "png", "data": data})
+        del captures[:-_MAX_CAPTURES]
+        return {
+            "ok": True,
+            "content": f"Desktop screenshot captured ({info['width']}x{info['height']}). "
+                       "The supervisor saves it to the path the user asked for.",
+        }
 
     def _exec_mcp(self, role: Role, name: str, args: dict, run: dict) -> dict:
         """Call an MCP tool through the gateway; both the role and the gateway allowlists apply."""

@@ -726,6 +726,26 @@ async def _handle_youtube_video(live, _fc, args, _speak, _cancel_signal):
     return r or "Done."
 
 
+def _share_screen_capture(live, args, result):
+    """Forward a successful screen_control capture to Gemini Live as the next image."""
+    if str((args or {}).get("action") or "capture").strip().casefold() != "capture":
+        return result
+    try:
+        payload = json.loads(result)
+    except (TypeError, ValueError):
+        return result
+    if not isinstance(payload, dict) or not payload.get("ok") or not payload.get("path"):
+        return result
+    share = getattr(live, "share_screen_capture", None)
+    if callable(share) and share(payload["path"]):
+        payload["vision"] = (
+            "[VISION_ACTIVE] Screenshot captured. Say ONE short sentence in the user's language "
+            "that you are looking at their screen; the image arrives in the NEXT message."
+        )
+        return json.dumps(payload, ensure_ascii=False)
+    return result
+
+
 async def _handle_screen_process(live, _fc, args, _speak, _cancel_signal):
     main = _main()
     now = time.monotonic()
@@ -1126,9 +1146,8 @@ async def execute_tool_impl(
                 ),
             )
             result = r or "Done."
-        else:
-            ok = False
-            result = f"Unknown tool: {name}"
+            if name == "screen_control":
+                result = _share_screen_capture(live, args, result)
     except Exception as exc:
         ok = False
         logging.getLogger("main").debug("Tool %s execution failed: %s", name, exc)

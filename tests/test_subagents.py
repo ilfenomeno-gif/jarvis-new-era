@@ -348,6 +348,34 @@ def test_browser_without_file_request_is_not_checked(tmp_path):
     assert sup.delegate("browser", "Read the front page of https://example.org/index.html", project="p")["ok"]
 
 
+class FakeScreen:
+    def __init__(self, tmp_path):
+        self.path = tmp_path / "latest.png"
+        self.regions = []
+
+    def capture(self, region=None):
+        self.regions.append(region)
+        self.path.write_bytes(PNG)
+        return {"ok": True, "path": str(self.path), "width": 10, "height": 5}
+
+
+def test_browser_desktop_capture_is_saved_to_requested_path(tmp_path):
+    sup, _, root = make(tmp_path, [call("screen_control.capture"), "done"], gateway=ShotGateway())
+    screen = sup._screen = FakeScreen(tmp_path)
+    out = sup.delegate("browser", "Save a screenshot of the desktop to desktop/now.png", project="p")
+    assert out["ok"] and screen.regions == [None]
+    assert (root / "desktop" / "now.png").read_bytes() == PNG
+
+
+def test_browser_cannot_click_or_type_on_the_desktop(tmp_path):
+    sup, _, _ = make(tmp_path, [call("screen_control.click", x=1, y=1), "done"], gateway=ShotGateway())
+    sup._screen = FakeScreen(tmp_path)
+    run = {"sources": {}, "files": {}}
+    role = sup.roles["browser"]
+    assert not sup._exec_tool(role, "screen_control.click", {"x": 1, "y": 1}, "p", run)["ok"]
+    assert "chrome-devtools" in " ".join(role.tools) and "screen_control.capture" in role.tools
+
+
 def test_sandbox_rejects_invalid_base64(tmp_path):
     sup, fake, root = make(tmp_path, [
         call("fs_sandbox.write_file", path="a.png", content="not base64!!", encoding="base64"), "done",

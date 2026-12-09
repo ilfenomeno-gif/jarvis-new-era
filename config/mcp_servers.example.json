@@ -6,6 +6,26 @@
       "allowed_tools": ["browser_navigate", "browser_snapshot"],
       "timeout_seconds": 60
     },
+    "chrome-devtools": {
+      "enabled": true,
+      "command": ["npx", "-y", "chrome-devtools-mcp@latest", "--browser-url=http://127.0.0.1:9222"],
+      "allowed_tools": [
+        "list_pages",
+        "select_page",
+        "take_snapshot",
+        "take_screenshot",
+        "navigate_page",
+        "click",
+        "fill",
+        "press_key",
+        "list_console_messages",
+        "list_network_requests",
+        "performance_start_trace",
+        "performance_stop_trace"
+      ],
+      "confirm_tools": ["navigate_page", "click", "fill", "press_key"],
+      "timeout_seconds": 90
+    },
     "rea": {
       "enabled": false,
       "command": ["node", "<PERCORSO_NODE_MODULES>\\rea-agents\\scripts\\rea.mjs", "mcp"],

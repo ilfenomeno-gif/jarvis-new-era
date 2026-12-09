@@ -88,6 +88,7 @@ Role `browser` drives `config/mcp_servers.json` > `playwright` through `mcp_gate
 
 `browser-use` ([mcp-browser-use](https://github.com/Saik0s/mcp-browser-use)) is configured but **disabled**: it runs an HTTP daemon, so start `uv run mcp-server-browser-use server` (port 8383, needs an LLM key such as `GEMINI_API_KEY`), then set `"enabled": true`. The gateway reaches it through the `mcp-remote` stdio proxy. Exposes `run_browser_agent` (confirmation required) and `run_deep_research`.
 
+`chrome-devtools` is enabled and attaches to a Chrome you already started with `--remote-debugging-port=9222`; the `browser` role can also take whole-desktop screenshots with `screen_control.capture` (never click/type). See [screen_control.md](screen_control.md) for the Chrome launch commands and the human-in-the-loop model.
 ## Safety and observability
 
 - **Untrusted content**: results of `web_research.*`, `mcp.*` and `fs_sandbox.read_file` are screened (instruction-like phrases such as "ignore previous instructions" or forged `{"tool": ...}` are removed) and fenced in `<untrusted_content>`; the system prompt says it is data. `mcp_gateway` screens its results the same way. This is defence in depth, not a guarantee.
