@@ -502,7 +502,8 @@ class ParallelProvider:
             if self.tmp_probe:
                 self.tmp_probe()
             self.synth_prompt = user
-            return "SYNTHESIS: BTC, ETH and SOL compared" + ("\nFonte: https://example.com/crypto" if self.invent_source else "")
+            return "SYNTHESIS: BTC, ETH and SOL compared" + (
+                "\nI'm sorry, I could not access the data for ETH.\nFonte: https://example.com/crypto" if self.invent_source else "")
         topic = user.split("\n", 1)[0].strip()
         if topic in self.fail_on:
             raise subagents._agent_llm.ProviderError("provider returned HTTP 429")
@@ -624,11 +625,36 @@ def test_reported_error_detection():
     assert subagents.Supervisor._reported_error("Findings about BTC (no errors)") == ""
 
 
-def test_parallel_all_failed_writes_no_final_report(tmp_path):
-    sup, root = make_parallel(tmp_path, ParallelProvider(hold=0, fail_on={"BTC", "ETH", "SOL"}), max_retries=0)
+def test_parallel_all_failed_still_writes_a_clean_final_report_with_only_the_failures(tmp_path):
+    provider = ParallelProvider(hold=0, fail_on={"BTC"}, error_on={"ETH", "SOL"}, invent_source=True)
+    sup, root = make_parallel(tmp_path, provider, max_retries=0)
     out = sup.start_parallel("analizza", "allfail", COINS)
-    assert out["status"] == "failed" and "all 3" in out["reason"]
-    assert not list(root.glob("Projects/*_allfail/final_report.md"))
+    assert out["status"] == "failed" and "all 3" in out["reason"] and out["final_report"]
+    text = (project_dir(root, "allfail") / "final_report.md").read_text(encoding="utf-8")
+    assert text.count("fallito:") == 3 and "## Task falliti" in text and "Parallel tasks completed: 0/3" in text
+    assert "## Synthesis" not in text and "## Detailed results" not in text and "Findings about" not in text
+    assert "example.com" not in text and "sorry" not in text.lower() and not hasattr(provider, "synth_prompt")
+
+
+def test_parallel_two_of_three_failed_report_has_only_the_success_and_the_notes(tmp_path):
+    provider = ParallelProvider(hold=0, fail_on={"BTC"}, error_on={"SOL"}, invent_source=True)
+    sup, root = make_parallel(tmp_path, provider, max_retries=0)
+    out = sup.start_parallel("analizza", "twofail", COINS)
+    assert out["status"] == "failed" and "2/3" in out["reason"]
+    assert {t["index"]: t["status"] for t in out["tasks"]} == {1: "failed", 2: "done", 3: "failed"}
+    text = (project_dir(root, "twofail") / "final_report.md").read_text(encoding="utf-8")
+    assert "Findings about ETH" in text and "Parallel tasks completed: 1/3" in text
+    assert "Task 1 fallito: provider returned HTTP 429" in text and "Task 3 fallito: blocked executable npx.cmd" in text
+    assert "Findings about BTC" not in text and "Findings about SOL" not in text and "ERRORE" not in text
+    assert "example.com" not in text and "http" not in text.replace("HTTP 429", "") and "sorry" not in text.lower()
+    assert not list((root / ".tmp").glob("twofail*")) and not (root / ".tmp" / "twofail").exists()
+
+
+def test_report_filter_removes_placeholder_sources_and_apologies_in_both_languages():
+    clean = subagents._clean_report_text(
+        "ok line\nSee https://example.org/x\n> I apologize, but I cannot browse.\nMi dispiace, non riesco.\n"
+        "Purtroppo non posso leggere la pagina.\nreal https://docs.python.org/3/\n")
+    assert clean == "ok line\nreal https://docs.python.org/3/\n"
 
 
 @pytest.mark.parametrize("tasks", [

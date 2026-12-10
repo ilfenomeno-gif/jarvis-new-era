@@ -60,6 +60,15 @@ _SYNTH_EXCERPT_CHARS = 2500
 _SYNTH_ROLES = ("architect", "implementer")
 # Reserved placeholder domains are never a real source: a synthesized line citing one is a hallucination.
 _PLACEHOLDER_URL_LINE = re.compile(r"(?im)^.*\bexample\.(?:com|org|net)\b.*(?:\r?\n|$)")
+# Model excuses (English and Italian) are noise, not findings.
+_APOLOGY_LINE = re.compile(
+    r"(?im)^[ \t>*_-]*(?:i['’]?m sorry|i am sorry|sorry,|i apologi[sz]e|my apologies|unfortunately,? i (?:was|am|could|can)|"
+    r"as an ai\b|i (?:cannot|can['’]?t|could not|couldn['’]?t) (?:access|browse|read|retrieve|provide)|"
+    r"mi dispiace|scusa(?:te|mi)?\b|purtroppo non (?:posso|sono riuscit)).*(?:\r?\n|$)")
+
+
+def _clean_report_text(text: str) -> str:
+    return _APOLOGY_LINE.sub("", _PLACEHOLDER_URL_LINE.sub("", text))
 # Sub-supervisor teams for hierarchical delegation: a team step is expanded into its own plan.
 TEAMS: dict[str, tuple[str, ...]] = {
     "research": ("researcher", "browser"),
@@ -1055,20 +1064,25 @@ class Supervisor:
                     {"role": "user", "content": f"GOAL:\n{goal}\n\nPARTIAL RESULTS:\n\n{excerpts}"
                      + ("\n\nFAILED TASKS (already noted in the report, do not describe them):\n" + "\n".join(notes) if notes else "")},
                 ], run, project, role, "synthesis").strip()
-                summary = _PLACEHOLDER_URL_LINE.sub("", summary).strip()
             except Interrupted as exc:
                 return {"interrupted": True, "error": str(exc)}
             except _agent_llm.ProviderError as exc:
                 error = str(exc)
         done = len(parts)
-        content = self._redact("\n".join([
-            f"# Final report: {project}", "",
-            f"- Goal: {goal}", f"- Generated: {_now()}", f"- Parallel tasks completed: {done}/{len(results)}", "",
+        body = [] if not parts else [
             "## Synthesis", "",
             summary or f"(synthesis unavailable: {error or 'empty reply'}; the detailed results follow)", "",
-            *(["## Task falliti", "", *(f"- {n}" for n in notes), ""] if notes else []),
-            "## Detailed results", "", "\n\n".join(parts) or "(none)", "",
-        ]))
+        ]
+        if notes:
+            body += ["## Task falliti", "", *(f"- {n}" for n in notes), ""]
+        if parts:
+            body += ["## Detailed results", "", "\n\n".join(parts), ""]
+        # Same filter for every outcome (1, 2 or all tasks failed): placeholder sources and apologies never ship.
+        content = self._redact(_clean_report_text("\n".join([
+            f"# Final report: {project}", "",
+            f"- Goal: {goal}", f"- Generated: {_now()}", f"- Parallel tasks completed: {done}/{len(results)}", "",
+            *body,
+        ])))
         plan = self.load_plan(project)
         target = f"{plan.get('folder') or _slug(project)}/final_report.md"
         written = self.sandbox.execute("write_file", path=target, content=content, overwrite=True)
@@ -1139,8 +1153,6 @@ class Supervisor:
         status, reason, final = "completed", "", ""
         if interrupted or self._stop.is_set():
             status, reason = "interrupted", (interrupted or {}).get("error") or "stop requested"
-        elif len(failed) == len(results):
-            status, reason = "failed", f"all {len(results)} parallel tasks failed"
         else:
             synth = self._synthesize(project, str(goal), results, synth_role)
             if synth.get("interrupted"):
@@ -1151,8 +1163,11 @@ class Supervisor:
                 final = synth["path"]
                 if failed:
                     status = "failed"
-                    reason = (f"{len(failed)}/{len(results)} parallel task(s) failed ("
-                              + "; ".join(f"{r['index']}: {str(r['error'])[:80]}" for r in failed) + "); partial final_report.md written")
+                    details = "; ".join(f"{r['index']}: {str(r['error'])[:80]}" for r in failed)
+                    if len(failed) == len(results):
+                        reason = f"all {len(results)} parallel tasks failed ({details}); final_report.md lists the failures"
+                    else:
+                        reason = f"{len(failed)}/{len(results)} parallel task(s) failed ({details}); partial final_report.md written"
                 shutil.rmtree(self._state_path(".tmp", project), ignore_errors=True)
         with self._plan_lock:
             plan = self.load_plan(project)
