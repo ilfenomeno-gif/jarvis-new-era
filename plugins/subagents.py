@@ -846,7 +846,7 @@ class Supervisor:
         project = _slug(project)
         self._calls_total = 0
         plan = self.load_plan(project)
-        plan.update(goal=str(goal)[:1000], status="running", steps=[], queue=[], revisions=0)
+        plan.update(goal=str(goal)[:1000], status="running", steps=[], queue=[], revisions=0, started=_now())
         # Only a supervisor-made plan is held to the "file really written" check; explicit steps are the caller's choice.
         plan["enforce_output"] = not steps and self.goal_requires_output(goal)
         plan["queue"] = [s for s in (steps or self._plan_steps(goal)) if s.get("role") in self.roles or s.get("team") in TEAMS]

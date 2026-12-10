@@ -174,3 +174,81 @@ def test_run_swarm_is_a_valid_plugin_and_reaches_gemini():
 def test_swarm_policy_mentions_run_swarm():
     assert "NON usare i tuoi worker nativi" in main.SWARM_POLICY
     assert "`run_swarm`" in main.SWARM_POLICY
+    assert "action='status'" in main.SWARM_POLICY
+
+
+class FakeThread:
+    def __init__(self, alive=True):
+        self.alive = alive
+
+    def is_alive(self):
+        return self.alive
+
+
+class PlanSupervisor:
+    def __init__(self, plan):
+        self.plan = plan
+
+    def load_plan(self, project):
+        return self.plan
+
+
+def _plan(done, queued, started="2026-01-01T10:00:00", **extra):
+    return {"project": "p", "status": "running", "started": started,
+            "steps": [{"role": "researcher", "task": "t", "status": "done"} for _ in range(done)],
+            "queue": [{"role": "implementer", "task": "scrivi il file"} for _ in range(queued)], **extra}
+
+
+def test_status_computes_percentage_elapsed_and_current_step(monkeypatch):
+    plan = _plan(2, 2)
+    monkeypatch.setattr(subagents, "_RUNS", {"busy": (PlanSupervisor(plan), FakeThread()),
+                                             "dead": (PlanSupervisor(plan), FakeThread(False))})
+    monkeypatch.setattr(run_swarm, "_now", lambda: run_swarm._stamp("2026-01-01T10:01:30"))
+    out = json.loads(run_swarm.run({"action": "status"}))
+    assert out["active_processes"] == 1 and "recent" not in out
+    proc = out["processes"][0]
+    assert proc["project_name"] == "busy"
+    assert proc["progress_percentage"] == 50.0 and (proc["steps_done"], proc["steps_total"]) == (2, 4)
+    assert proc["elapsed_time"] == 90.0
+    assert proc["current_step"] == "implementer: scrivi il file"
+
+
+def test_status_falls_back_to_thread_start_time(monkeypatch):
+    monkeypatch.setattr(subagents, "_RUNS", {"nostamp": (PlanSupervisor(_plan(0, 1, started=None)), FakeThread())})
+    monkeypatch.setattr(run_swarm, "_STARTED", {"nostamp": 1000.0})
+    monkeypatch.setattr(run_swarm, "_now", lambda: 1030.0)
+    proc = json.loads(run_swarm.status())["processes"][0]
+    assert proc["elapsed_time"] == 30.0 and proc["progress_percentage"] == 0.0
+
+
+def test_status_without_active_returns_last_three_finished(monkeypatch, tmp_path):
+    class Box:
+        roots = [tmp_path]
+
+    monkeypatch.setattr(run_swarm, "FsSandbox", Box)
+    monkeypatch.setattr(subagents, "_RUNS", {})
+    (tmp_path / ".plan").mkdir()
+    for i in range(4):
+        plan = {"project": f"old{i}", "status": "completed", "started": "2026-01-01T10:00:00",
+                "updated": f"2026-01-01T10:0{i + 1}:00", "steps": [{"status": "done"}], "queue": [], "report": f"r{i}.md"}
+        (tmp_path / ".plan" / f"old{i}.json").write_text(json.dumps(plan), encoding="utf-8")
+    dead = {"project": "dead", "status": "running", "started": "2026-01-01T10:00:00",
+            "updated": "2026-01-01T10:00:30", "steps": [], "queue": [{"role": "researcher", "task": "x"}]}
+    (tmp_path / ".plan" / "dead.json").write_text(json.dumps(dead), encoding="utf-8")
+    out = json.loads(run_swarm.run({"action": "status"}))
+    assert out["active_processes"] == 0
+    assert [r["project_name"] for r in out["recent"]] == ["old3", "old2", "old1"]
+    assert out["recent"][0]["status"] == "completed" and out["recent"][0]["elapsed_time"] == 240.0
+    assert out["recent"][0]["progress_percentage"] == 100.0 and out["recent"][0]["report"] == "r3.md"
+
+
+def test_run_swarm_logs_active_count_and_lists_status_action(monkeypatch):
+    _patch(monkeypatch)
+    player = FakePlayer()
+    run_swarm.run({"goal": "g", "project_name": "swarm-count"}, player=player)
+    assert "SYS: Swarm attivi: 1" in player.logs
+    FakeSupervisor.gate.set()
+    assert player.done.wait(WAIT)
+    _join("swarm-count")
+    assert "SYS: Swarm attivi: 0" in player.logs
+    assert "'status'" in json.loads(run_swarm.run({"action": "nope"}))["error"]

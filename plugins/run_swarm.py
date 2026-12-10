@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import json
 import threading
+import time
+from datetime import datetime
+from pathlib import Path
 
 from plugins import _workspace_layout as _layout
 from plugins.fs_sandbox import FsSandbox
@@ -18,12 +21,13 @@ PLUGIN = {
     "description": (
         "Start the multi-agent supervisor (researcher/architect/implementer/reviewer/browser) in background on a goal. "
         "Returns at once; the user is notified with the report path when done. Projects live in "
-        "workspace/Projects/<date>_<project_name>/. action='index' rebuilds workspace/INDEX.md."
+        "workspace/Projects/<date>_<project_name>/. action='index' rebuilds workspace/INDEX.md. "
+        "action='status' reports running tasks (count, elapsed seconds, progress %, current step) or the last 3 finished."
     ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "description": "start (default) | index (rebuild workspace/INDEX.md)"},
+            "action": {"type": "STRING", "description": "start (default) | status (running tasks) | index (rebuild workspace/INDEX.md)"},
             "goal": {"type": "STRING", "description": "The objective to achieve."},
             "project_name": {"type": "STRING", "description": "Project name (workspace/Projects/<date>_<project_name>)."},
             "project_type": {"type": "STRING", "description": "'code' | 'research' (default: detected from the goal)."},
@@ -80,6 +84,7 @@ def _notification(project: str, outcome: dict) -> str:
 def _notify(player, project: str, outcome: dict) -> None:
     """Best effort: a failing UI/Live channel must never break the worker thread."""
     text = _notification(project, outcome)
+    _log_active(player)
     log = getattr(player, "write_log", None)
     if callable(log):
         try:
@@ -122,15 +127,110 @@ def _index() -> str:
     return _json({"ok": True, "index": str(path)})
 
 
+# -- status monitor ---------------------------------------------------------------------------
+_STARTED: dict[str, float] = {}  # fallback start time (thread launch) when the plan has no timestamp
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _stamp(value) -> float | None:
+    try:
+        return datetime.fromisoformat(str(value)).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _active_runs(exclude_current: bool = False) -> list[tuple[str, object]]:
+    from plugins import subagents
+
+    me = threading.current_thread()
+    return [
+        (project, sup) for project, (sup, thread) in list(subagents._RUNS.items())
+        if thread.is_alive() and not (exclude_current and thread is me)
+    ]
+
+
+def _describe(project: str, plan: dict, running: bool) -> dict:
+    steps, queue = plan.get("steps") or [], plan.get("queue") or []
+    done = sum(1 for s in steps if s.get("status") == "done")
+    total = len(steps) + len(queue)
+    start = _stamp(plan.get("started")) or _STARTED.get(project) or _stamp(plan.get("created"))
+    end = _now() if running else (_stamp(plan.get("updated")) or _now())
+    head = queue[0] if queue else None
+    current = None
+    if running and head:
+        current = f"{head.get('role') or 'team:' + str(head.get('team'))}: {str(head.get('task', ''))[:120]}"
+    info = {
+        "project_name": project,
+        "status": "running" if running else plan.get("status", "unknown"),
+        "elapsed_time": round(max(0.0, end - start), 1) if start else None,
+        "progress_percentage": round(done / total * 100, 1) if total else 0.0,
+        "steps_done": done,
+        "steps_total": total,
+        "current_step": current,
+    }
+    if not running:
+        info.update(reason=plan.get("reason", ""), report=plan.get("report", ""))
+    return info
+
+
+def _recent_finished(limit: int = 3) -> list[dict]:
+    plans = []
+    for path in Path(FsSandbox().roots[0], ".plan").glob("*.json"):
+        try:
+            plan = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if plan.get("status") in (None, "new") or not plan.get("project"):
+            continue
+        plans.append(plan)
+    plans.sort(key=lambda p: _stamp(p.get("updated")) or 0.0, reverse=True)
+    # A plan still marked "running" with no live thread died with the previous process.
+    return [_describe(p["project"], dict(p, status="interrupted" if p["status"] == "running" else p["status"]), False)
+            for p in plans[:limit]]
+
+
+def status() -> str:
+    """Live view of the background tasks: how many, for how long and how far along."""
+    active = []
+    for project, sup in _active_runs():
+        try:
+            plan = sup.load_plan(project)
+        except Exception:  # noqa: BLE001 - a plan being rewritten must not break the monitor
+            plan = {}
+        active.append(_describe(project, plan, True))
+    out: dict = {"ok": True, "active_processes": len(active), "processes": active}
+    if not active:
+        out["recent"] = _recent_finished()
+    return _json(out)
+
+
+def _log_active(player) -> None:
+    """Show the live number of running swarm tasks in the UI log (best effort)."""
+    log = getattr(player, "write_log", None)
+    if callable(log):
+        try:
+            log(f"SYS: Swarm attivi: {len(_active_runs(exclude_current=True))}")
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def run(parameters: dict, player=None, session_memory=None) -> str:
     action = str(parameters.get("action") or "start").strip().lower()
+    if action == "status":
+        try:
+            return status()
+        except Exception as exc:  # noqa: BLE001
+            return _json({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
     if action == "index":
         try:
             return _index()
         except Exception as exc:  # noqa: BLE001
             return _json({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
     if action != "start":
-        return _json({"ok": False, "error": "action must be 'start' or 'index'"})
+        return _json({"ok": False, "error": "action must be 'start', 'status' or 'index'"})
     goal = str(parameters.get("goal") or "").strip()
     project = str(parameters.get("project_name") or parameters.get("project") or "").strip()
     if not goal:
@@ -162,7 +262,9 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
             daemon=True,
         )
         subagents._RUNS[project] = (sup, thread)  # lets `subagents stop` interrupt it
+        _STARTED[project] = _now()
         thread.start()
+        _log_active(player)
         return _json({
             "ok": True,
             "started": project,

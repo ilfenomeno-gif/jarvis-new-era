@@ -183,7 +183,10 @@ SWARM_POLICY = (
     "l'obiettivo (goal), il nome della cartella (project_name) e, se serve, i ruoli (roles; default "
     "researcher, implementer, reviewer). Il tool parte in background e risponde subito: dì all'utente "
     "che il task è stato avviato; riceverai una notifica con il percorso del report al termine. "
-    "Il ruolo 'supervisor' non è un worker nativo di delegate_task."
+    "Il ruolo 'supervisor' non è un worker nativo di delegate_task. "
+    "Se l'utente chiede lo stato dei task o cosa stai facendo, usa il tool `run_swarm` con "
+    "`action='status'` per dargli le informazioni precise (task attivi, tempo trascorso, percentuale, "
+    "passo corrente; se nessuno è attivo, gli ultimi 3 completati)."
 )
 SCREEN_POLICY = (
     "Se l'utente dice 'guarda lo schermo', 'cosa vedo' o simili, chiama il tool `screen_control` con "
