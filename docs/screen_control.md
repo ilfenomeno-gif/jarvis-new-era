@@ -52,6 +52,14 @@ errore esplicito (nessun effetto). Per disattivare: `"enabled": false` nella voc
 
 Prova da Python:
 
+Per Gemini Live esiste il wrapper `chrome_reader` (`action=read_active_page`): fa `list_pages` + `take_snapshot` in una sola chiamata (sola lettura, scheda selezionata o prima della lista; `page_index` opzionale).
+
+```powershell
+.venv\Scripts\python.exe -c "from plugins import chrome_reader as c; print(c.run({'action':'read_active_page'})[:500])"
+```
+
+Prova diretta del gateway:
+
 ```powershell
 .venv\Scripts\python.exe -c "import json; from plugins import mcp_gateway as g; print(g.run({'action':'call','server':'chrome-devtools','tool':'list_pages','arguments_json':'{}'}))"
 ```
