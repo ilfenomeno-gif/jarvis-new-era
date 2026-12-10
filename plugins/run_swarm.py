@@ -192,8 +192,12 @@ def _recent_finished(limit: int = 3) -> list[dict]:
             for p in plans[:limit]]
 
 
-def status() -> str:
-    """Live view of the background tasks: how many, for how long and how far along."""
+def status(include_recent: bool = False) -> str:
+    """Live view of the background tasks: how many, for how long and how far along.
+
+    The last 3 finished plans are added when nothing is running, or always with ``include_recent``
+    (the HUD widget needs them to tell how a task that just ended finished while others still run).
+    """
     active = []
     for project, sup in _active_runs():
         try:
@@ -202,7 +206,7 @@ def status() -> str:
             plan = {}
         active.append(_describe(project, plan, True))
     out: dict = {"ok": True, "active_processes": len(active), "processes": active}
-    if not active:
+    if not active or include_recent:
         out["recent"] = _recent_finished()
     return _json(out)
 
@@ -217,11 +221,21 @@ def _log_active(player) -> None:
             pass
 
 
+def _track_in_ui(player, project: str) -> None:
+    """Ask the HUD to show a live progress widget for the task (it marshals itself onto the Qt thread)."""
+    track = getattr(player, "track_background_task", None)
+    if callable(track):
+        try:
+            track(project)
+        except Exception:  # noqa: BLE001 - the UI is optional, never fail the task for it
+            pass
+
+
 def run(parameters: dict, player=None, session_memory=None) -> str:
     action = str(parameters.get("action") or "start").strip().lower()
     if action == "status":
         try:
-            return status()
+            return status(include_recent=bool(parameters.get("include_recent")))
         except Exception as exc:  # noqa: BLE001
             return _json({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
     if action == "index":
@@ -265,6 +279,7 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
         _STARTED[project] = _now()
         thread.start()
         _log_active(player)
+        _track_in_ui(player, project)
         return _json({
             "ok": True,
             "started": project,

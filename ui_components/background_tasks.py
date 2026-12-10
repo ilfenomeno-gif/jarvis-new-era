@@ -1,0 +1,246 @@
+"""Live progress widget for background swarm tasks, shown under the chat log of the native HUD.
+
+The widget polls ``run_swarm`` (``action='status'``) from a ``QTimer`` that lives on the GUI thread, so every
+widget update already happens on the Qt main thread. ``request_track`` is the only entry point meant for other
+threads: it goes through a Qt signal, which Qt queues onto the GUI thread.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+from collections.abc import Callable
+from pathlib import Path
+
+from PyQt6.QtCore import QTimer, QUrl, Qt, pyqtSignal
+from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout, QWidget
+
+from ui_components.mark58_deck import M58
+
+POLL_INTERVAL_MS = 1000
+MAX_ROWS = 5
+MISSES_BEFORE_GIVING_UP = 3
+
+_FINAL = {
+    "completed": ("Completato", M58.GREEN),
+    "failed": ("Fallito", M58.MUTED),
+    "interrupted": ("Interrotto", M58.AMB),
+}
+
+
+def format_elapsed(seconds) -> str:
+    """mm:ss (minutes keep counting past 59)."""
+    try:
+        total = max(0, int(float(seconds)))
+    except (TypeError, ValueError):
+        return "--:--"
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def default_poll() -> dict:
+    from plugins import run_swarm
+
+    return json.loads(run_swarm.run({"action": "status", "include_recent": True}))
+
+
+class TaskRow(QFrame):
+    """One background task: title + percentage, progress bar, elapsed time, current step / report link."""
+
+    dismissed = pyqtSignal(str)
+
+    def __init__(self, project: str, opener: Callable[[QUrl], object] | None = None, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.project = project
+        self.finished = False
+        self.report = ""
+        self._opener = opener or QDesktopServices.openUrl
+        self.setStyleSheet(
+            f"TaskRow {{ background: {M58.PANEL}; border: 1px solid {M58.BORDER}; border-radius: 3px; }} "
+            "QLabel { border: 0; background: transparent; }"
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(6, 4, 6, 4)
+        lay.setSpacing(3)
+
+        head = QHBoxLayout()
+        head.setSpacing(6)
+        self.title = QLabel(project)
+        self.title.setStyleSheet(f"color: {M58.WHITE}; font-family: 'Consolas'; font-size: 10px; font-weight: bold;")
+        self.percent = QLabel("0%")
+        self.percent.setStyleSheet(f"color: {M58.PRI}; font-family: 'Consolas'; font-size: 10px;")
+        self.close_btn = QPushButton("×")
+        self.close_btn.setFlat(True)
+        self.close_btn.setFixedSize(14, 14)
+        self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.close_btn.setStyleSheet(f"QPushButton {{ color: {M58.TEXT_DIM}; border: 0; font-size: 12px; }}")
+        self.close_btn.clicked.connect(lambda: self.dismissed.emit(self.project))
+        self.close_btn.hide()
+        head.addWidget(self.title, stretch=1)
+        head.addWidget(self.percent)
+        head.addWidget(self.close_btn)
+        lay.addLayout(head)
+
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(6)
+        lay.addWidget(self.bar)
+        self._paint_bar(M58.PRI)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        self.elapsed = QLabel("00:00")
+        self.elapsed.setStyleSheet(f"color: {M58.AMB}; font-family: 'Consolas'; font-size: 9.5px;")
+        self.step = QLabel("In avvio…")
+        self.step.setStyleSheet(f"color: {M58.TEXT_DIM}; font-family: 'Consolas'; font-size: 9.5px;")
+        self.step.setMinimumWidth(0)
+        self.step.setTextFormat(Qt.TextFormat.RichText)
+        self.step.linkActivated.connect(self._open_report)
+        foot.addWidget(self.elapsed)
+        foot.addWidget(self.step, stretch=1)
+        lay.addLayout(foot)
+
+    def _paint_bar(self, color: str) -> None:
+        self.bar.setStyleSheet(
+            f"QProgressBar {{ background: {M58.PANEL2}; border: 0; border-radius: 2px; }} "
+            f"QProgressBar::chunk {{ background: {color}; border-radius: 2px; }}"
+        )
+
+    def _set_step(self, text: str) -> None:
+        # The label clips long steps (minimum width 0); the tooltip keeps the full text.
+        self.step.setText(html.escape(text))
+        self.step.setToolTip(text)
+
+    def update_running(self, info: dict) -> None:
+        pct = max(0, min(100, int(round(float(info.get("progress_percentage") or 0)))))
+        self.bar.setValue(pct)
+        self.percent.setText(f"{pct}%")
+        self.elapsed.setText(format_elapsed(info.get("elapsed_time")))
+        self._set_step(str(info.get("current_step") or "In esecuzione…"))
+
+    def finish(self, info: dict) -> None:
+        """Freeze the row: final state, last elapsed time and a link to the report."""
+        self.finished = True
+        label, color = _FINAL.get(str(info.get("status")), ("Terminato", M58.TEXT_DIM))
+        done = label == "Completato"
+        self.bar.setValue(100 if done else max(self.bar.value(), 0))
+        self._paint_bar(color)
+        self.percent.setText(label)
+        self.percent.setStyleSheet(f"color: {color}; font-family: 'Consolas'; font-size: 10px; font-weight: bold;")
+        if info.get("elapsed_time") is not None:
+            self.elapsed.setText(format_elapsed(info.get("elapsed_time")))
+        self.report = str(info.get("report") or "")
+        if self.report:
+            href = html.escape(QUrl.fromLocalFile(self.report).toString(), quote=True)
+            self.step.setText(f'<a style="color:{M58.PRI}" href="{href}">Apri il report</a>')
+            self.step.setToolTip(self.report)
+        else:
+            self._set_step(str(info.get("reason") or "Nessun report disponibile"))
+        self.close_btn.show()
+
+    def _open_report(self, _href: str = "") -> None:
+        path = Path(self.report)
+        # Only the report file the backend recorded for this task is opened, never an arbitrary link.
+        if self.report and path.suffix.lower() == ".md" and path.is_file():
+            self._opener(QUrl.fromLocalFile(str(path)))
+
+
+class BackgroundTaskPanel(QWidget):
+    """Stack of ``TaskRow`` widgets, refreshed by a timer while at least one tracked task is running."""
+
+    track_requested = pyqtSignal(str)
+
+    def __init__(
+        self,
+        poll: Callable[[], dict] | None = None,
+        interval_ms: int = POLL_INTERVAL_MS,
+        parent: QWidget | None = None,
+        opener: Callable[[QUrl], object] | None = None,
+    ):
+        super().__init__(parent)
+        self._poll = poll or default_poll
+        self._opener = opener
+        self._rows: dict[str, TaskRow] = {}
+        self._misses: dict[str, int] = {}
+        self.setStyleSheet("background: transparent; border: 0;")
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(0, 4, 0, 0)
+        self._lay.setSpacing(4)
+        self._timer = QTimer(self)
+        self._timer.setInterval(interval_ms)
+        self._timer.timeout.connect(self.refresh)
+        # Emitted from a worker thread, this is delivered on the GUI thread (queued connection).
+        self.track_requested.connect(self.track)
+        self.hide()
+
+    @property
+    def rows(self) -> dict[str, TaskRow]:
+        return self._rows
+
+    def request_track(self, project: str) -> None:
+        """Thread-safe entry point."""
+        self.track_requested.emit(str(project))
+
+    def track(self, project: str) -> None:
+        project = str(project or "").strip()
+        if not project:
+            return
+        old = self._rows.get(project)
+        if old is not None and not old.finished:
+            return
+        if old is not None:
+            self._remove(project)
+        row = TaskRow(project, opener=self._opener)
+        row.dismissed.connect(self._remove)
+        self._rows[project] = row
+        self._misses[project] = 0
+        self._lay.addWidget(row)
+        self._trim()
+        self.show()
+        self._timer.start()
+        self.refresh()
+
+    def _trim(self) -> None:
+        for name in [n for n, r in self._rows.items() if r.finished]:
+            if len(self._rows) <= MAX_ROWS:
+                break
+            self._remove(name)
+
+    def _remove(self, project: str) -> None:
+        row = self._rows.pop(project, None)
+        self._misses.pop(project, None)
+        if row is not None:
+            self._lay.removeWidget(row)
+            row.hide()
+            row.deleteLater()
+        if not self._rows:
+            self._timer.stop()
+            self.hide()
+
+    def refresh(self) -> None:
+        try:
+            data = self._poll()
+        except Exception:  # noqa: BLE001 - a failed poll keeps the last state, the next tick retries
+            return
+        if not isinstance(data, dict) or not data.get("ok", True):
+            return
+        active = {p.get("project_name"): p for p in data.get("processes") or []}
+        recent = {p.get("project_name"): p for p in data.get("recent") or []}
+        for name, row in list(self._rows.items()):
+            if row.finished:
+                continue
+            if name in active:
+                self._misses[name] = 0
+                row.update_running(active[name])
+            elif name in recent:
+                row.finish(recent[name])
+            else:
+                self._misses[name] = self._misses.get(name, 0) + 1
+                if self._misses[name] >= MISSES_BEFORE_GIVING_UP:
+                    row.finish({"status": "unknown"})
+        if all(row.finished for row in self._rows.values()):
+            self._timer.stop()
+
+    def stop_timers(self) -> None:
+        self._timer.stop()

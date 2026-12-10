@@ -52,6 +52,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from ui_components.background_tasks import BackgroundTaskPanel
 from ui_components.hud_host import open_chat_link, use_hybrid_html_center
 from ui_components.hud_widgets import (
     DigitalClockWidget,
@@ -850,6 +851,9 @@ class NativeJarvisHud(QWidget):
         )
         self._chat_view.viewport().setStyleSheet("background: transparent;")
         self.m58_comms.body.addWidget(self._chat_view, stretch=1)
+        # Live progress of background swarm tasks, right under the latest Jarvis messages.
+        self.bg_tasks = BackgroundTaskPanel()
+        self.m58_comms.body.addWidget(self.bg_tasks)
         right_cockpit_lay.addWidget(self.m58_comms, stretch=1)
 
         self.m58_cmd = Mark58Panel("COMMAND", "07", tag="INPUT", code_on_right=True)
@@ -2257,6 +2261,9 @@ class NativeJarvisHud(QWidget):
         if action == "set_task":
             self.set_task_progress(kwargs.get("progress", 0), str(kwargs.get("status", "idle")))
             return True
+        if action == "track_task" and kwargs.get("project"):
+            self.bg_tasks.track(str(kwargs["project"]))
+            return True
         if action == "map_view":
             self.set_hud_visible(True)
             return True
@@ -2392,6 +2399,8 @@ class NativeJarvisHud(QWidget):
         self._scenario_timer.stop()
         self._audio_flush_timer.stop()
         self._stats_timer.stop()
+        if hasattr(self, "bg_tasks"):
+            self.bg_tasks.stop_timers()
         if hasattr(self, "_bg_timer"):
             self._bg_timer.stop()
         if hasattr(self, "clock_widget"):

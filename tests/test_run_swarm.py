@@ -252,3 +252,38 @@ def test_run_swarm_logs_active_count_and_lists_status_action(monkeypatch):
     _join("swarm-count")
     assert "SYS: Swarm attivi: 0" in player.logs
     assert "'status'" in json.loads(run_swarm.run({"action": "nope"}))["error"]
+
+
+def test_run_swarm_asks_the_ui_to_track_the_started_task(monkeypatch):
+    _patch(monkeypatch)
+    player = FakePlayer()
+    tracked = []
+    player.track_background_task = tracked.append
+    assert json.loads(run_swarm.run({"goal": "g", "project_name": "swarm-ui"}, player=player))["ok"]
+    assert tracked == ["swarm-ui"]
+    FakeSupervisor.gate.set()
+    assert player.done.wait(WAIT)
+    _join("swarm-ui")
+
+    class BrokenUi(FakePlayer):
+        def track_background_task(self, project):
+            raise RuntimeError("no hud")
+
+    FakeSupervisor.gate.set()
+    assert json.loads(run_swarm.run({"goal": "g", "project_name": "swarm-ui2"}, player=BrokenUi()))["ok"]
+    _join("swarm-ui2")
+
+
+def test_status_include_recent_even_while_tasks_run(monkeypatch, tmp_path):
+    class Box:
+        roots = [tmp_path]
+
+    monkeypatch.setattr(run_swarm, "FsSandbox", Box)
+    monkeypatch.setattr(subagents, "_RUNS", {"busy": (PlanSupervisor(_plan(1, 1)), FakeThread())})
+    (tmp_path / ".plan").mkdir()
+    done = {"project": "fin", "status": "completed", "started": "2026-01-01T10:00:00",
+            "updated": "2026-01-01T10:01:00", "steps": [{"status": "done"}], "queue": [], "report": "r.md"}
+    (tmp_path / ".plan" / "fin.json").write_text(json.dumps(done), encoding="utf-8")
+    assert "recent" not in json.loads(run_swarm.run({"action": "status"}))
+    out = json.loads(run_swarm.run({"action": "status", "include_recent": True}))
+    assert out["active_processes"] == 1 and out["recent"][0]["project_name"] == "fin"
