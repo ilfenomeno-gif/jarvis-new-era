@@ -674,3 +674,88 @@ def test_parallel_accepts_bare_strings_defaulting_to_researcher(tmp_path):
     assert sup.normalize_parallel_tasks(["BTC", {"task": "ETH", "role": "Reviewer"}]) == [
         {"role": "researcher", "task": "BTC"}, {"role": "reviewer", "task": "ETH"}]
     assert sup.normalize_parallel_tasks('[{"task": "SOL"}]') == [{"role": "researcher", "task": "SOL"}]
+
+
+# -- MCP gateway: one caller at a time per server ---------------------------------------------
+class _SlowMcpClient:
+    """Fake chrome-devtools session: breaks (like the real server) if two calls overlap."""
+
+    tools = ({"name": "take_snapshot"},)
+    is_running = True
+
+    def __init__(self, hold=0.15, fail=False):
+        self.hold, self.fail = hold, fail
+        self.active = self.peak = self.calls = 0
+        self.order: list[tuple[str, str]] = []
+        self.lock = threading.Lock()
+
+    def call_tool(self, tool, arguments):
+        with self.lock:
+            self.active += 1
+            self.calls += 1
+            self.peak = max(self.peak, self.active)
+            self.order.append(("start", arguments["n"]))
+        try:
+            time.sleep(self.hold)
+            if self.fail:
+                raise OSError("crashed")
+            return {"content": [{"type": "text", "text": f"snapshot {arguments['n']}"}]}
+        finally:
+            with self.lock:
+                self.active -= 1
+                self.order.append(("end", arguments["n"]))
+
+
+def _gateway_with(monkeypatch, client, **cfg):
+    from plugins import mcp_gateway
+    config = {"enabled": True, "command": ["x"], "allowed_tools": ["take_snapshot"], **cfg}
+    monkeypatch.setattr(mcp_gateway, "_load_servers", lambda: {"chrome-devtools": config, "other": dict(config)})
+    monkeypatch.setattr(mcp_gateway, "_client_for", lambda name, cfg, logger: client)
+    monkeypatch.setattr(mcp_gateway, "_server_locks", {})
+    return mcp_gateway
+
+
+def _call(gateway, n, server="chrome-devtools"):
+    return gateway.run({"action": "call", "server": server, "tool": "take_snapshot", "arguments_json": json.dumps({"n": n})})
+
+
+def test_three_threads_calling_the_same_mcp_server_run_one_after_the_other(monkeypatch):
+    client = _SlowMcpClient()
+    gateway = _gateway_with(monkeypatch, client)
+    results: dict[str, str] = {}
+    threads = [threading.Thread(target=lambda n=n: results.__setitem__(n, _call(gateway, n))) for n in "abc"]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert client.peak == 1 and client.calls == 3  # never two Chrome calls at once
+    assert results == {n: f"snapshot {n}" for n in "abc"}  # all three succeed, none is dropped
+    pairs = [client.order[i:i + 2] for i in range(0, 6, 2)]
+    assert all(p[0][0] == "start" and p[1] == ("end", p[0][1]) for p in pairs)  # strictly start/end, start/end, ...
+
+
+def test_mcp_server_lock_is_per_server_and_released_after_a_crash(monkeypatch):
+    client = _SlowMcpClient(hold=0.3)
+    gateway = _gateway_with(monkeypatch, client)
+    first = threading.Thread(target=_call, args=(gateway, "a"))
+    first.start()
+    time.sleep(0.05)
+    _call(gateway, "b", server="other")  # a different server is not queued behind chrome-devtools
+    assert client.peak == 2  # both calls were in flight together
+    first.join(5)
+    client.fail = True
+    assert "crashed" in _call(gateway, "c")
+    client.fail = False
+    assert _call(gateway, "d") == "snapshot d"  # the failed call released the lock
+
+
+def test_mcp_call_waiting_longer_than_the_queue_timeout_gets_a_clear_error(monkeypatch):
+    client = _SlowMcpClient(hold=0.5)
+    gateway = _gateway_with(monkeypatch, client, queue_timeout_seconds=0.1)
+    holder = threading.Thread(target=_call, args=(gateway, "a"))
+    holder.start()
+    time.sleep(0.05)
+    assert "busy with another task" in _call(gateway, "b") and client.calls == 1
+    holder.join(5)
+    assert _call(gateway, "c") == "snapshot c"
+    assert gateway.QUEUE_TIMEOUT_S == 30.0

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import contextlib
 import json
 import os
 import re
@@ -64,6 +65,31 @@ PLUGIN = {
 
 _clients: dict[str, McpStdioClient] = {}
 _lock = threading.Lock()
+# One lock per MCP server: servers such as chrome-devtools drive a single browser and crash or time out on
+# concurrent requests, so parallel swarm tasks take turns instead of hitting the same session together.
+_server_locks: dict[str, threading.Lock] = {}
+QUEUE_TIMEOUT_S = 30.0
+
+
+def _server_lock(name: str) -> threading.Lock:
+    with _lock:
+        return _server_locks.setdefault(name, threading.Lock())
+
+
+@contextlib.contextmanager
+def _server_access(name: str, cfg: dict):
+    """Serialise use of one MCP server; a caller that waits longer than the queue timeout gets a clear error."""
+    try:
+        timeout = float(cfg.get("queue_timeout_seconds", QUEUE_TIMEOUT_S))
+    except (TypeError, ValueError):
+        timeout = QUEUE_TIMEOUT_S
+    lock = _server_lock(name)
+    if not lock.acquire(timeout=max(0.0, timeout)):
+        raise TimeoutError(f"server '{name}' is busy with another task (waited {timeout:g}s); retry shortly")
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def close_all() -> None:
@@ -258,10 +284,12 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
             if cfg is None:
                 return f"Sir, MCP server '{name}' is not configured or not enabled."
             allowed = set(cfg.get("allowed_tools") or [])
-            client = _client_for(name, cfg, log)
+            with _server_access(name, cfg):
+                client = _client_for(name, cfg, log)
+                tools = list(client.tools)
             return "; ".join(
                 f"{t['name']}: {t.get('description', '')[:120]}"
-                for t in client.tools
+                for t in tools
                 if t["name"] in allowed
             ) or "Sir, no allowed tool is exposed by this server."
         if action != "call":
@@ -284,11 +312,12 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
         if not isinstance(arguments, dict):
             return "Sir, arguments_json must be a JSON object."
 
-        client = _client_for(name, cfg, log)
-        known = {t.get("name") for t in client.tools}
-        if tool not in known:
-            return f"Sir, server '{name}' does not expose tool '{tool}'."
-        raw_result = client.call_tool(tool, arguments)
+        with _server_access(name, cfg):
+            client = _client_for(name, cfg, log)
+            known = {t.get("name") for t in client.tools}
+            if tool not in known:
+                return f"Sir, server '{name}' does not expose tool '{tool}'."
+            raw_result = client.call_tool(tool, arguments)
         _remember_image(raw_result)
         result = _format(raw_result)
         log(f"MCP {name}.{tool} completed")
