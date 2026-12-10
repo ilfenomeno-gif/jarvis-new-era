@@ -318,30 +318,31 @@ def test_spoken_notification_is_delayed_and_task_is_no_longer_active_meanwhile(m
     assert "swarm-delay" not in run_swarm._NOTIFYING
 
 
-def test_plugin_say_returns_at_once_queues_and_waits_for_gemini_to_stop_speaking(monkeypatch):
+def test_plugin_say_injects_on_the_live_loop_thread_with_send_client_content(monkeypatch):
     loop = asyncio.new_event_loop()
     runner = threading.Thread(target=loop.run_forever, daemon=True)
     runner.start()
-    sent: list[str] = []
+    calls: list[tuple[str, str, int, bool]] = []
 
     async def fake_send(live, method, **payload):
-        sent.append(payload["turns"]["parts"][0]["text"])
+        calls.append((method, payload["turns"]["parts"][0]["text"], threading.get_ident(), payload["turn_complete"]))
         return True
 
     monkeypatch.setattr(main.JarvisLive, "_send_live", staticmethod(fake_send))
-    live = SimpleNamespace(_loop=loop, session=object(), _is_speaking=True, _SAY_IDLE_WAIT_S=3.0, _SAY_GAP_S=0.0)
+    live = SimpleNamespace(_loop=loop, session=object())
     try:
         start = time.monotonic()
         main.JarvisLive.plugin_say(live, "uno")
         main.JarvisLive.plugin_say(live, "due")
-        assert time.monotonic() - start < 0.2
-        time.sleep(0.4)
-        assert sent == []  # Gemini is still speaking: nothing injected over it
-        live._is_speaking = False
+        assert time.monotonic() - start < 0.2  # the caller thread is never blocked
         deadline = time.monotonic() + WAIT
-        while len(sent) < 2 and time.monotonic() < deadline:
+        while len(calls) < 2 and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert sent == ["uno", "due"]
+        assert [(m, t, done) for m, t, _, done in calls] == [
+            ("send_client_content", "uno", True),
+            ("send_client_content", "due", True),
+        ]
+        assert {ident for *_, ident, _ in calls} == {runner.ident}  # always on the Live loop thread
         main.JarvisLive.plugin_say(SimpleNamespace(_loop=None, session=None), "ignored")  # no session: no-op
     finally:
         loop.call_soon_threadsafe(loop.stop)

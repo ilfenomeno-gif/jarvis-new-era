@@ -2063,10 +2063,6 @@ class JarvisLive:
         self._pending_vision = (buffer.getvalue(), "image/jpeg", question, "screen")
         return True
 
-    # Plugin notifications are spoken one at a time, never over Gemini's own speech.
-    _SAY_IDLE_WAIT_S = 8.0
-    _SAY_GAP_S = 0.4
-
     def plugin_say(self, instruction: str) -> None:
         """
         Thread-safe speech channel for plugins: lets a plugin ask JARVIS to
@@ -2076,47 +2072,29 @@ class JarvisLive:
         exactly like a proactive check-in; Gemini phrases it naturally in the
         user's language. Silently a no-op when no session is connected.
 
-        The call returns at once: the text is queued (asyncio.Queue on the Live
-        loop) and a single pump sends it when Gemini is not speaking, so a
-        notification never stalls the audio stream or talks over the model.
+        The coroutine always runs on the Live loop via run_coroutine_threadsafe
+        (the same path the audio/WASAPI session uses); the call itself returns
+        immediately, so it never blocks the calling thread.
         """
         loop = getattr(self, "_loop", None)
         if not loop or not self.session:
             return
-        try:
-            loop.call_soon_threadsafe(JarvisLive._enqueue_say, self, instruction)
-        except Exception as e:
-            print(f"[PluginSay] {e}")
 
-    def _enqueue_say(self, instruction: str) -> None:
-        """Runs on the Live event loop."""
-        queue = getattr(self, "_say_queue", None)
-        if queue is None:
-            queue = self._say_queue = asyncio.Queue()
-        queue.put_nowait(instruction)
-        pump = getattr(self, "_say_pump_task", None)
-        if pump is None or pump.done():
-            self._say_pump_task = asyncio.ensure_future(JarvisLive._say_pump(self))
-
-    async def _say_pump(self) -> None:
-        queue = self._say_queue
-        while not queue.empty():
-            instruction = queue.get_nowait()
+        async def _say():
             try:
-                deadline = time.monotonic() + self._SAY_IDLE_WAIT_S
-                while getattr(self, "_is_speaking", False) and time.monotonic() < deadline:
-                    await asyncio.sleep(0.1)
-                if self.session:
-                    await JarvisLive._send_live(
-                        self, "send_client_content",
-                        turns={"parts": [{"text": instruction}]},
-                        turn_complete=True,
-                    )
-                await asyncio.sleep(self._SAY_GAP_S)
-            except asyncio.CancelledError:
-                raise
+                sent = await JarvisLive._send_live(
+                    self, "send_client_content",
+                    turns={"parts": [{"text": instruction}]},
+                    turn_complete=True,
+                )
+                logging.getLogger("main").info("plugin_say sent=%s", sent)
             except Exception as e:
                 print(f"[PluginSay] {e}")
+
+        try:
+            asyncio.run_coroutine_threadsafe(_say(), loop)
+        except Exception as e:
+            print(f"[PluginSay] {e}")
 
     def request_reconnect(self, keep_context: bool = True, reason: str = ""):
         """Thread-safe: ask the run loop to tear down and rebuild the Live

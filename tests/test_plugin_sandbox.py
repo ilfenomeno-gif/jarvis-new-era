@@ -133,3 +133,26 @@ def test_loader_marks_and_routes_sandboxed_plugin(tmp_path):
     assert registry.run("sand", {}) == "sandboxed result"
     assert registry.run("default_sand", {}) == "default sandboxed result"
     assert registry.run("inline", {}) == "inline result"
+
+
+def test_parallel_first_calls_never_see_a_half_loaded_plugin(tmp_path):
+    import threading
+
+    _write_plugin(tmp_path, "slow_import", '''
+        import time
+        time.sleep(0.3)
+        PLUGIN = {"name": "slow_import", "description": "d",
+                  "parameters": {"type": "OBJECT", "properties": {}},
+                  "sandboxed": False}
+        def run(parameters):
+            return "ok"
+    ''')
+    registry = discover_plugins(tmp_path, core_tool_names=set(), logger=lambda m: None)
+    results: list[str] = []
+    threads = [threading.Thread(target=lambda: results.append(registry.run("slow_import", {}))) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    sys.modules.pop("jarvis_plugin_slow_import", None)
+    assert results == ["ok"] * 4

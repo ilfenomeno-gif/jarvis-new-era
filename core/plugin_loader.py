@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import tomllib
 import traceback
 from collections.abc import Callable
@@ -35,6 +36,9 @@ def get_plugin_enabled(name: str) -> bool:
 
 _NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
 _DEFAULT_PARAMS = {"type": "OBJECT", "properties": {}}
+
+# Parallel tool calls must not observe a plugin module that another thread is still executing.
+_LOAD_LOCK = threading.RLock()
 
 
 @dataclass
@@ -142,6 +146,12 @@ class PluginRegistry:
 
     def _ensure_loaded(self, rec: PluginRecord) -> None:
         if rec._loaded or rec.sandboxed or not rec.file:
+            return
+        with _LOAD_LOCK:
+            self._load_module(rec)
+
+    def _load_module(self, rec: PluginRecord) -> None:
+        if rec._loaded:
             return
         if rec.run is not None:
             rec._loaded = True
