@@ -34,6 +34,15 @@ class FakeSupervisor:
     def load_plan(self, project):
         return {"project": project}
 
+    normalize_parallel_tasks = subagents.Supervisor.normalize_parallel_tasks
+
+    def start_parallel(self, goal, project, tasks, kind=None, max_model_calls=None):
+        FakeSupervisor.calls.append({"goal": goal, "project": project, "tasks": tasks, "kind": kind,
+                                     "max_model_calls": max_model_calls})
+        assert FakeSupervisor.gate.wait(WAIT)
+        return {"ok": True, "status": "completed", "reason": "", "report": self.report,
+                "folder": f"Projects/2026-01-01_{project}", "final_report": "Projects/x/final_report.md"}
+
     def save_plan(self, plan):
         self.plans.append(plan)
 
@@ -376,3 +385,87 @@ def test_plugin_say_injects_on_the_live_loop_thread_with_send_client_content(mon
         loop.call_soon_threadsafe(loop.stop)
         runner.join(WAIT)
         loop.close()
+
+
+def test_parallel_action_starts_one_background_swarm_and_tracks_it(monkeypatch):
+    _patch(monkeypatch)
+    player = FakePlayer()
+    tracked = []
+    player.track_background_task = tracked.append
+    out = json.loads(run_swarm.run({
+        "action": "parallel", "goal": "analizza 3 coin", "project_name": "swarm-par", "max_model_calls": 30,
+        "tasks": [{"role": "researcher", "task": "BTC"}, {"role": "writer", "task": "ETH"}, "SOL"],
+    }, player=player))
+    assert out["ok"] and out["tasks"] == 3 and "3 task in parallelo" in out["message"]
+    assert subagents._RUNS["swarm-par"][1].is_alive() and tracked == ["swarm-par"]
+
+    FakeSupervisor.gate.set()
+    assert player.done.wait(WAIT)
+    _join("swarm-par")
+    call = FakeSupervisor.calls[0]
+    assert call["tasks"] == [{"role": "researcher", "task": "BTC"}, {"role": "implementer", "task": "ETH"},
+                             {"role": "researcher", "task": "SOL"}]  # 'writer' mapped, bare string defaults
+    assert call["max_model_calls"] == 30
+    assert "final_report.md" in player.said[0]
+
+
+def test_parallel_action_rejects_bad_tasks_before_starting(monkeypatch):
+    _patch(monkeypatch)
+    for tasks in ([], [{"role": "browser", "task": "x"}], [{"role": "researcher"}]):
+        out = json.loads(run_swarm.run({"action": "parallel", "goal": "g", "project_name": "swarm-badpar", "tasks": tasks}))
+        assert not out["ok"] and "browser" not in out["available"]
+    assert "swarm-badpar" not in subagents._RUNS and not FakeSupervisor.calls
+    # Without a goal, the task list itself becomes the goal.
+    FakeSupervisor.gate.set()
+    player = FakePlayer()
+    assert json.loads(run_swarm.run({"action": "parallel", "project_name": "swarm-nogoal", "tasks": ["BTC", "ETH"]}, player=player))["ok"]
+    assert player.done.wait(WAIT)
+    _join("swarm-nogoal")
+    assert FakeSupervisor.calls[0]["goal"] == "BTC; ETH"
+
+
+def test_status_reports_combined_progress_and_each_parallel_thread(monkeypatch):
+    tasks = [{"index": 1, "role": "researcher", "task": "BTC", "status": "done"},
+             {"index": 2, "role": "researcher", "task": "ETH", "status": "running"},
+             {"index": 3, "role": "researcher", "task": "SOL", "status": "running"}]
+    plan = {"project": "par", "status": "running", "started": "2026-01-01T10:00:00",
+            "steps": [{"role": "researcher", "task": "BTC", "status": "done"}],
+            "queue": [{"role": "researcher", "task": "ETH", "pindex": 2}, {"role": "researcher", "task": "SOL", "pindex": 3},
+                      {"role": "architect", "task": "synthesizer", "synth": True}],
+            "parallel": {"tasks": tasks, "final_report": ""}}
+    monkeypatch.setattr(subagents, "_RUNS", {"par": (PlanSupervisor(plan), FakeThread())})
+    monkeypatch.setattr(run_swarm, "_now", lambda: run_swarm._stamp("2026-01-01T10:00:30"))
+    proc = json.loads(run_swarm.status())["processes"][0]
+    assert proc["progress_percentage"] == 25.0 and proc["elapsed_time"] == 30.0
+    assert proc["parallel"]["finished"] == 1 and proc["parallel"]["total"] == 3 and proc["parallel"]["running"] == 2
+    assert [t["status"] for t in proc["parallel"]["tasks"]] == ["done", "running", "running"]
+    assert proc["current_step"].startswith("1/3 completati - in corso: researcher: ETH")
+
+
+def test_parallel_end_to_end_respects_the_semaphore_and_merges_the_results(monkeypatch, tmp_path):
+    from plugins.fs_sandbox import FsSandbox as Box
+    from tests.test_subagents import COINS, ParallelProvider
+
+    provider = ParallelProvider()
+    root = tmp_path / "workspace"
+    root.mkdir()
+    monkeypatch.setattr(subagents, "_LLM_SLOTS", threading.Semaphore(2))
+    monkeypatch.setattr(subagents, "_default_memory", lambda: None)
+    monkeypatch.setattr(run_swarm, "NOTIFY_DELAY_S", 0)
+
+    class RealSupervisor(subagents.Supervisor):
+        def __init__(self, memory=None, **kwargs):
+            super().__init__(sandbox=Box(allowed_roots=[str(root)], config_path=tmp_path / "none.json"), config={},
+                             provider_factory=lambda name, cfg, model=None: provider, **kwargs)
+
+    monkeypatch.setattr(subagents, "Supervisor", RealSupervisor)
+    player = FakePlayer()
+    out = json.loads(run_swarm.run({"action": "parallel", "goal": "analizza 3 coin", "project_name": "swarm-e2e",
+                                    "tasks": COINS}, player=player))
+    assert out["ok"]
+    assert player.done.wait(WAIT * 4)
+    _join("swarm-e2e")
+    assert provider.peak == 2 and provider.calls == 4
+    final = next(root.glob("Projects/*_swarm-e2e/final_report.md")).read_text(encoding="utf-8")
+    assert all(f"Findings about {c}" in final for c in ("BTC", "ETH", "SOL")) and "SYNTHESIS" in final
+    assert "completato con successo" in player.said[0] and "final_report.md" in player.said[0]

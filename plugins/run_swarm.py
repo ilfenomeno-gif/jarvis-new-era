@@ -26,13 +26,27 @@ PLUGIN = {
         "Start the multi-agent supervisor (researcher/architect/implementer/reviewer/browser) in background on a goal. "
         "Returns at once; the user is notified with the report path when done. Projects live in "
         "workspace/Projects/<date>_<project_name>/. action='index' rebuilds workspace/INDEX.md. "
-        "action='status' reports running tasks (count, elapsed seconds, progress %, current step) or the last 3 finished."
+        "action='status' reports running tasks (count, elapsed seconds, progress %, current step) or the last 3 finished. "
+        "action='parallel' runs several independent tasks at the same time (one thread each, max 2 model calls at once) "
+        "and merges them into final_report.md: pass `tasks`."
     ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "description": "start (default) | status (running tasks) | index (rebuild workspace/INDEX.md)"},
+            "action": {"type": "STRING", "description": "start (default) | parallel (same job on several items at once) | status (running tasks) | index (rebuild workspace/INDEX.md)"},
             "goal": {"type": "STRING", "description": "The objective to achieve."},
+            "tasks": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "role": {"type": "STRING", "enum": ["researcher", "architect", "implementer", "reviewer", "prompt_engineer"], "description": "Default researcher. Never 'browser'."},
+                        "task": {"type": "STRING", "description": "What this one thread must do, e.g. 'Analizza BTC'."},
+                    },
+                    "required": ["task"],
+                },
+                "description": "Only for action='parallel': one entry per item, e.g. [{role:'researcher', task:'BTC'}, {role:'researcher', task:'ETH'}]. Max 8.",
+            },
             "project_name": {"type": "STRING", "description": "Project name (workspace/Projects/<date>_<project_name>)."},
             "project_type": {"type": "STRING", "description": "'code' | 'research' (default: detected from the goal)."},
             "roles": {
@@ -75,6 +89,19 @@ def _roles(value) -> list[str]:
     return roles or list(DEFAULT_ROLES)
 
 
+def _alias_task_roles(value):
+    """Same safety net as ``_roles`` for the per-task roles of action='parallel'."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return value
+    if not isinstance(value, list):
+        return value
+    return [dict(t, role=ROLE_ALIASES.get(str(t["role"]).strip().lower(), t["role"]))
+            if isinstance(t, dict) and t.get("role") else t for t in value]
+
+
 def _int(value, default: int) -> int:
     try:
         return max(1, int(value))
@@ -85,6 +112,8 @@ def _int(value, default: int) -> int:
 def _notification(project: str, outcome: dict) -> str:
     report = outcome.get("report") or "non disponibile"
     folder = f" Cartella del progetto: {outcome['folder']}." if outcome.get("folder") else ""
+    if outcome.get("final_report"):
+        folder += f" Report finale unito: {outcome['final_report']}."
     if outcome.get("ok"):
         state = "completato con successo"
     else:
@@ -125,15 +154,19 @@ def _notify(player, project: str, outcome: dict) -> None:
         _NOTIFYING.discard(project)
 
 
-def _worker(sup, goal: str, project: str, steps: list[dict], limits: dict, player, kind=None) -> None:
+def _worker(sup, goal: str, project: str, steps: list[dict], limits: dict, player, kind=None, tasks=None) -> None:
     try:
-        result = sup.start(goal, project, steps=steps, kind=kind, **limits)
+        if tasks:
+            result = sup.start_parallel(goal, project, tasks, kind=kind, max_model_calls=limits.get("max_model_calls"))
+        else:
+            result = sup.start(goal, project, steps=steps, kind=kind, **limits)
         outcome = {
             "ok": bool(result.get("ok")),
             "status": result.get("status"),
             "reason": result.get("reason", ""),
             "report": str(result.get("report") or ""),
             "folder": str(result.get("folder") or ""),
+            "final_report": str(result.get("final_report") or ""),
         }
     except Exception as exc:  # noqa: BLE001 - recorded, reported, never propagated to the UI
         outcome = {"ok": False, "status": "failed", "reason": f"{type(exc).__name__}: {exc}", "report": "", "folder": ""}
@@ -197,9 +230,33 @@ def _describe(project: str, plan: dict, running: bool) -> dict:
         "steps_total": total,
         "current_step": current,
     }
+    parallel = _parallel_info(plan)
+    if parallel:
+        info["parallel"] = parallel
+        if running and parallel["finished"] < parallel["total"]:
+            live = [f"{t['role']}: {t['task'][:40]}" for t in parallel["tasks"] if t["status"] == "running"]
+            info["current_step"] = f"{parallel['finished']}/{parallel['total']} completati" + (f" - in corso: {', '.join(live)}" if live else "")
     if not running:
         info.update(reason=plan.get("reason", ""), report=plan.get("report", ""))
+        if parallel and parallel.get("final_report"):
+            info["final_report"] = parallel["final_report"]
     return info
+
+
+def _parallel_info(plan: dict) -> dict | None:
+    """Per-thread view of a swarm-mode plan: ``finished`` counts done and failed tasks ("2/3 completati")."""
+    par = plan.get("parallel")
+    tasks = par.get("tasks") if isinstance(par, dict) else None
+    if not tasks:
+        return None
+    return {
+        "total": len(tasks),
+        "finished": sum(1 for t in tasks if t.get("status") in ("done", "failed")),
+        "running": sum(1 for t in tasks if t.get("status") == "running"),
+        "tasks": [{"index": t.get("index"), "role": t.get("role"), "task": str(t.get("task", ""))[:80],
+                   "status": t.get("status")} for t in tasks],
+        "final_report": par.get("final_report", ""),
+    }
 
 
 def _recent_finished(limit: int = 3) -> list[dict]:
@@ -269,9 +326,13 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
             return _index()
         except Exception as exc:  # noqa: BLE001
             return _json({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
-    if action != "start":
-        return _json({"ok": False, "error": "action must be 'start', 'status' or 'index'"})
+    if action not in ("start", "parallel"):
+        return _json({"ok": False, "error": "action must be 'start', 'parallel', 'status' or 'index'"})
+    parallel = action == "parallel"
+    raw_tasks = parameters.get("tasks")
     goal = str(parameters.get("goal") or "").strip()
+    if parallel and not goal and isinstance(raw_tasks, list):
+        goal = "; ".join(str(t.get("task") if isinstance(t, dict) else t) for t in raw_tasks)[:500]
     project = str(parameters.get("project_name") or parameters.get("project") or "").strip()
     if not goal:
         return _json({"ok": False, "error": "goal is required"})
@@ -286,18 +347,28 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
         if existing and existing[1].is_alive():
             return _json({"ok": False, "error": f"project '{project}' is already running"})
         sup = subagents.Supervisor(memory=subagents._default_memory())
-        roles = _roles(parameters.get("roles"))
-        unknown = [r for r in roles if r not in sup.roles]
-        if unknown:
-            return _json({"ok": False, "error": f"unknown roles: {', '.join(unknown)}", "available": sorted(sup.roles)})
-        steps = [{"role": r, "task": f"{r} step for: {goal}"} for r in roles]
-        limits = {
-            "max_steps": _int(parameters.get("max_steps"), 12),
-            "max_model_calls": _int(parameters.get("max_model_calls"), 60),
-        }
+        tasks = None
+        if parallel:
+            try:
+                tasks = sup.normalize_parallel_tasks(_alias_task_roles(raw_tasks))
+            except ValueError as exc:
+                return _json({"ok": False, "error": str(exc), "available": [r for r in sorted(sup.roles) if r != "browser"]})
+            steps, limits = [], {"max_model_calls": parameters.get("max_model_calls")}
+            if limits["max_model_calls"] is not None:
+                limits["max_model_calls"] = _int(limits["max_model_calls"], 60)
+        else:
+            roles = _roles(parameters.get("roles"))
+            unknown = [r for r in roles if r not in sup.roles]
+            if unknown:
+                return _json({"ok": False, "error": f"unknown roles: {', '.join(unknown)}", "available": sorted(sup.roles)})
+            steps = [{"role": r, "task": f"{r} step for: {goal}"} for r in roles]
+            limits = {
+                "max_steps": _int(parameters.get("max_steps"), 12),
+                "max_model_calls": _int(parameters.get("max_model_calls"), 60),
+            }
         thread = threading.Thread(
             target=_worker,
-            args=(sup, goal, project, steps, limits, player, kind),
+            args=(sup, goal, project, steps, limits, player, kind, tasks),
             name=f"run-swarm-{project}",
             daemon=True,
         )
@@ -306,10 +377,9 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
         thread.start()
         _log_active(player)
         _track_in_ui(player, project)
-        return _json({
-            "ok": True,
-            "started": project,
-            "message": "Task avviato in background con successo. Ti avviserò al termine.",
-        })
+        message = (f"Swarm avviato: {len(tasks)} task in parallelo (al massimo {subagents.MAX_LLM_CONCURRENCY} chiamate "
+                   "al modello alla volta), poi sintesi in final_report.md. Ti avviserò al termine."
+                   if tasks else "Task avviato in background con successo. Ti avviserò al termine.")
+        return _json({"ok": True, "started": project, "message": message, **({"tasks": len(tasks)} if tasks else {})})
     except Exception as exc:  # noqa: BLE001 - structured error back to the model
         return _json({"ok": False, "error": f"{type(exc).__name__}: {exc}"})

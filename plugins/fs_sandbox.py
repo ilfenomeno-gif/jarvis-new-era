@@ -44,6 +44,7 @@ DEFAULT_BLOCKED_PATTERNS: tuple[str, ...] = (
     ".plan",  # supervisor state: plans, artifacts and reports are internal
     ".artifacts",
     ".reports",
+    ".tmp",  # per-task partial outputs of parallel swarm runs
     ".screen",  # desktop screenshots are private to the Gemini Live session
 )
 DEFAULT_MAX_FILE_SIZE_MB = 2.0

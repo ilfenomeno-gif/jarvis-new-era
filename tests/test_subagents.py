@@ -2,6 +2,8 @@
 
 import base64
 import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -473,3 +475,152 @@ def test_non_append_task_gets_no_append_hint(tmp_path):
     sup.delegate("implementer", "scrivi a.md", project="plain")
     assert "Do NOT overwrite" not in fake.seen[0][1]["content"]
     assert "append_file" in subagents.load_roles()["implementer"].prompt
+
+
+# -- swarm mode: parallel tasks ---------------------------------------------------------------
+class ParallelProvider:
+    """Thread-safe fake model: records how many chat() calls overlap and answers per topic."""
+
+    def __init__(self, hold=0.1, fail_on=(), tmp_probe=None):
+        self.hold, self.fail_on, self.tmp_probe = hold, set(fail_on), tmp_probe
+        self.active = self.peak = self.calls = 0
+        self.lock = threading.Lock()
+
+    def chat(self, messages, max_tokens=2048):
+        user = messages[-1]["content"]
+        with self.lock:
+            self.active += 1
+            self.calls += 1
+            self.peak = max(self.peak, self.active)
+        try:
+            time.sleep(self.hold)
+        finally:
+            with self.lock:
+                self.active -= 1
+        if "PARTIAL RESULTS" in user:
+            if self.tmp_probe:
+                self.tmp_probe()
+            return "SYNTHESIS: BTC, ETH and SOL compared"
+        topic = user.split("\n", 1)[0].strip()
+        if topic in self.fail_on:
+            raise subagents._agent_llm.ProviderError("provider returned HTTP 429")
+        return f"Findings about {topic}"
+
+
+def make_parallel(tmp_path, provider, **kwargs):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    sup = subagents.Supervisor(
+        sandbox=FsSandbox(allowed_roots=[str(root)], config_path=tmp_path / "none.json"),
+        config={}, provider_factory=lambda name, cfg, model=None: provider, **kwargs,
+    )
+    return sup, root
+
+
+COINS = [{"role": "researcher", "task": coin} for coin in ("BTC", "ETH", "SOL")]
+
+
+def test_llm_semaphore_caps_concurrent_model_calls_across_parallel_tasks(tmp_path, monkeypatch):
+    monkeypatch.setattr(subagents, "_LLM_SLOTS", threading.Semaphore(2))
+    provider = ParallelProvider()
+    sup, _ = make_parallel(tmp_path, provider)
+    out = sup.start_parallel("analizza 4 coin", "caps", [*COINS, {"role": "researcher", "task": "ADA"}])
+    assert out["ok"], out
+    assert provider.peak == 2  # four threads, never more than two model calls at once
+    assert provider.calls == 5  # 4 tasks + the synthesis
+
+
+def test_a_third_model_call_waits_for_a_free_slot(tmp_path, monkeypatch):
+    slots = threading.Semaphore(2)
+    monkeypatch.setattr(subagents, "_LLM_SLOTS", slots)
+    provider = ParallelProvider(hold=0)
+    sup, _ = make_parallel(tmp_path, provider)
+    slots.acquire()
+    slots.acquire()  # both slots are taken by "other tasks"
+    worker = threading.Thread(target=lambda: sup.delegate("researcher", "BTC", project="wait"))
+    worker.start()
+    time.sleep(0.4)
+    assert provider.calls == 0 and worker.is_alive()
+    slots.release()
+    worker.join(5)
+    assert provider.calls == 1 and not worker.is_alive()
+    slots.release()
+
+
+def test_a_waiting_task_still_obeys_stop(tmp_path, monkeypatch):
+    monkeypatch.setattr(subagents, "_LLM_SLOTS", threading.Semaphore(0))
+    sup, _ = make_parallel(tmp_path, ParallelProvider(hold=0))
+    results = []
+    worker = threading.Thread(target=lambda: results.append(sup.delegate("researcher", "BTC", project="stopwait")))
+    worker.start()
+    time.sleep(0.3)
+    sup.stop()
+    worker.join(5)
+    assert not worker.is_alive() and results[0].get("interrupted")
+
+
+def test_parallel_threads_write_own_temp_files_and_synthesizer_merges_them(tmp_path):
+    seen = {}
+    holder = {}
+
+    def probe():  # runs inside the synthesis call: the per-thread files must exist by then
+        tmp = holder["root"] / ".tmp" / "coins"
+        seen["files"] = sorted(p.name for p in tmp.glob("*.md"))
+        seen["first"] = (tmp / "1.md").read_text(encoding="utf-8")
+
+    provider = ParallelProvider(hold=0.02, tmp_probe=probe)
+    sup, root = make_parallel(tmp_path, provider)
+    holder["root"] = root
+    out = sup.start_parallel("analizza 3 criptovalute", "coins", COINS)
+
+    assert out["ok"] and out["status"] == "completed" and out["steps_run"] == 3
+    assert seen["files"] == ["1.md", "2.md", "3.md"] and "Findings about BTC" in seen["first"]
+    final = project_dir(root, "coins") / "final_report.md"
+    assert Path(out["final_report"]) == final
+    text = final.read_text(encoding="utf-8")
+    for expected in ("SYNTHESIS: BTC, ETH and SOL compared", "Findings about BTC", "Findings about ETH",
+                     "Findings about SOL", "Parallel tasks completed: 3/3"):
+        assert expected in text
+    assert not (root / ".tmp" / "coins").exists()  # temp files are cleaned once merged
+    plan = sup.load_plan("coins")
+    assert plan["status"] == "completed" and plan["queue"] == []
+    assert [s["id"] for s in plan["steps"]] == [1, 2, 3, 4]  # concurrent appends never lose or duplicate a step
+    assert [t["status"] for t in plan["parallel"]["tasks"]] == ["done"] * 3
+    assert str(final) in plan["steps"][-1]["files"]
+    assert "final_report.md" in Path(out["report"]).read_text(encoding="utf-8")
+
+
+def test_parallel_failed_task_is_reported_but_the_rest_is_still_merged(tmp_path):
+    provider = ParallelProvider(hold=0, fail_on={"ETH"})
+    sup, root = make_parallel(tmp_path, provider, max_retries=0)
+    out = sup.start_parallel("analizza", "partial", COINS)
+    assert not out["ok"] and out["status"] == "failed" and "1/3" in out["reason"]
+    text = (project_dir(root, "partial") / "final_report.md").read_text(encoding="utf-8")
+    assert "Findings about BTC" in text and "Findings about SOL" in text
+    assert "FAILED: provider returned HTTP 429" in text and "Parallel tasks completed: 2/3" in text
+
+
+def test_parallel_all_failed_writes_no_final_report(tmp_path):
+    sup, root = make_parallel(tmp_path, ParallelProvider(hold=0, fail_on={"BTC", "ETH", "SOL"}), max_retries=0)
+    out = sup.start_parallel("analizza", "allfail", COINS)
+    assert out["status"] == "failed" and "all 3" in out["reason"]
+    assert not list(root.glob("Projects/*_allfail/final_report.md"))
+
+
+@pytest.mark.parametrize("tasks", [
+    [], "", [{"role": "browser", "task": "x"}], [{"role": "writer", "task": "x"}], [{"role": "researcher"}],
+    [{"task": f"t{i}"} for i in range(9)],
+])
+def test_parallel_rejects_invalid_tasks_without_starting(tmp_path, tasks):
+    provider = ParallelProvider(hold=0)
+    sup, root = make_parallel(tmp_path, provider)
+    out = sup.start_parallel("g", "bad", tasks)
+    assert not out["ok"] and out["reason"] and provider.calls == 0
+    assert not (root / ".plan" / "bad.json").exists()
+
+
+def test_parallel_accepts_bare_strings_defaulting_to_researcher(tmp_path):
+    sup, _ = make_parallel(tmp_path, ParallelProvider(hold=0))
+    assert sup.normalize_parallel_tasks(["BTC", {"task": "ETH", "role": "Reviewer"}]) == [
+        {"role": "researcher", "task": "BTC"}, {"role": "reviewer", "task": "ETH"}]
+    assert sup.normalize_parallel_tasks('[{"task": "SOL"}]') == [{"role": "researcher", "task": "SOL"}]

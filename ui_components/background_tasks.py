@@ -54,6 +54,55 @@ def default_poll() -> dict:
     return json.loads(run_swarm.run({"action": "status", "include_recent": True}))
 
 
+class _ThreadStrip(QWidget):
+    """Swarm mode: one thin bar per parallel task (queued / running / done / failed), shown under the combined bar."""
+
+    _LOOK = {
+        "queued": ("·", M58.TEXT_DIM, 0),
+        "running": ("▶", M58.PRI, 50),
+        "done": ("✓", M58.GREEN, 100),
+        "failed": ("✗", M58.MUTED, 100),
+        "interrupted": ("■", M58.AMB, 100),
+    }
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 2, 0, 0)
+        lay.setSpacing(2)
+        self._lay = lay
+        self._rows: dict[int, tuple[QLabel, QProgressBar]] = {}
+
+    def set_tasks(self, tasks: list[dict]) -> None:
+        for task in tasks:
+            index = int(task.get("index") or 0)
+            mark, color, value = self._LOOK.get(str(task.get("status")), self._LOOK["queued"])
+            if index not in self._rows:
+                line = QHBoxLayout()
+                line.setSpacing(6)
+                label = QLabel()
+                label.setMinimumWidth(0)
+                label.setStyleSheet(f"color: {M58.TEXT_DIM}; font-family: 'Consolas'; font-size: 9px;")
+                bar = QProgressBar()
+                bar.setRange(0, 100)
+                bar.setTextVisible(False)
+                bar.setFixedSize(70, 4)
+                line.addWidget(label, stretch=1)
+                line.addWidget(bar)
+                self._lay.addLayout(line)
+                self._rows[index] = (label, bar)
+            label, bar = self._rows[index]
+            text = f"{mark} {task.get('role')}: {task.get('task')}"
+            label.setText(html.escape(text))
+            label.setToolTip(text)
+            bar.setValue(value)
+            bar.setStyleSheet(
+                f"QProgressBar {{ background: {M58.PANEL2}; border: 0; border-radius: 2px; }} "
+                f"QProgressBar::chunk {{ background: {color}; border-radius: 2px; }}"
+            )
+        self.setVisible(bool(self._rows))
+
+
 class TaskRow(QFrame):
     """One background task: title + percentage, progress bar, elapsed time, current step / report link."""
 
@@ -110,6 +159,9 @@ class TaskRow(QFrame):
         foot.addWidget(self.elapsed)
         foot.addWidget(self.step, stretch=1)
         lay.addLayout(foot)
+        self.threads = _ThreadStrip()
+        self.threads.hide()
+        lay.addWidget(self.threads)
 
     def _paint_bar(self, color: str) -> None:
         self.bar.setStyleSheet(
@@ -128,6 +180,12 @@ class TaskRow(QFrame):
         self.percent.setText(f"{pct}%")
         self.elapsed.setText(format_elapsed(info.get("elapsed_time")))
         self._set_step(str(info.get("current_step") or "In esecuzione…"))
+        self._show_threads(info)
+
+    def _show_threads(self, info: dict) -> None:
+        parallel = info.get("parallel")
+        if isinstance(parallel, dict) and parallel.get("tasks"):
+            self.threads.set_tasks(parallel["tasks"])
 
     def finish(self, info: dict) -> None:
         """Freeze the row: final state, last elapsed time and a link to the report."""
@@ -137,13 +195,15 @@ class TaskRow(QFrame):
         self.bar.setValue(100 if done else max(self.bar.value(), 0))
         self._paint_bar(color)
         self.percent.setText(label)
+        self._show_threads(info)
         self.percent.setStyleSheet(f"color: {color}; font-family: 'Consolas'; font-size: 10px; font-weight: bold;")
         if info.get("elapsed_time") is not None:
             self.elapsed.setText(format_elapsed(info.get("elapsed_time")))
-        self.report = str(info.get("report") or "")
+        final = str(info.get("final_report") or "")
+        self.report = final or str(info.get("report") or "")
         if self.report:
             href = html.escape(QUrl.fromLocalFile(self.report).toString(), quote=True)
-            self.step.setText(f'<a style="color:{M58.PRI}" href="{href}">Apri il report</a>')
+            self.step.setText(f'<a style="color:{M58.PRI}" href="{href}">{"Apri il report finale" if final else "Apri il report"}</a>')
             self.step.setToolTip(self.report)
         else:
             self._set_step(str(info.get("reason") or "Nessun report disponibile"))

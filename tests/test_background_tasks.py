@@ -299,3 +299,39 @@ def test_chat_stream_scrolls_to_the_newest_message(monkeypatch):
         chat.close()
         chat.deleteLater()
         app.processEvents()
+
+
+def test_parallel_task_shows_one_bar_per_thread_and_a_combined_counter(monkeypatch, tmp_path):
+    app = _app(monkeypatch)
+    from ui_components.background_tasks import BackgroundTaskTracker
+
+    def par(*statuses):
+        return {"total": 3, "finished": sum(s in ("done", "failed") for s in statuses), "running": statuses.count("running"),
+                "tasks": [{"index": i, "role": "researcher", "task": c, "status": s}
+                          for i, (c, s) in enumerate(zip(("BTC", "ETH", "SOL"), statuses, strict=True), 1)]}
+
+    final = tmp_path / "final_report.md"
+    final.write_text("# f", encoding="utf-8")
+    feed = Feed()
+    feed.processes = [dict(_running("coins", 25, 10, "1/3 completati - in corso: researcher: ETH"),
+                           parallel=par("done", "running", "running"))]
+    panel = BackgroundTaskTracker(poll=feed)
+    try:
+        panel.track("coins")
+        row = panel.rows["coins"]
+        bars = row.threads._rows
+        assert len(bars) == 3 and not row.threads.isHidden() and "1/3 completati" in row.step.text()
+        assert [bars[i][1].value() for i in (1, 2, 3)] == [100, 50, 50]
+
+        feed.processes = [dict(_running("coins", 75, 20, "researcher: sintesi"), parallel=par("done", "done", "failed"))]
+        panel.refresh()
+        assert [bars[i][1].value() for i in (1, 2, 3)] == [100, 100, 100] and "✗" in bars[3][0].text()
+
+        feed.processes = []
+        feed.recent = [{"project_name": "coins", "status": "completed", "elapsed_time": 30, "report": "r.md",
+                        "final_report": str(final), "parallel": par("done", "done", "done")}]
+        panel.refresh()
+        assert row.finished and "Apri il report finale" in row.step.text() and row.report == str(final)
+        assert all("✓" in bars[i][0].text() for i in (1, 2, 3))  # the per-thread bars stay in the finished message
+    finally:
+        _close(panel, app)
