@@ -57,3 +57,6 @@ third_party/stable-fast-3d/
 # PyInstaller output
 dist/
 build/
+
+# plugins written by Jarvis at runtime (self_extension)
+/plugins/auto_generated/

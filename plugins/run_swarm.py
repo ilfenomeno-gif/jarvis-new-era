@@ -18,7 +18,7 @@ from plugins.fs_sandbox import FsSandbox
 
 # PLUGIN must stay a static literal (parsed without importing), so the schema enum repeats this list;
 # tests/test_run_swarm.py checks both against prompts/agents/*.md.
-VALID_ROLES = ("researcher", "architect", "implementer", "reviewer", "browser", "prompt_engineer")
+VALID_ROLES = ("researcher", "architect", "implementer", "reviewer", "browser", "prompt_engineer", "plugin_writer")
 
 PLUGIN = {
     "name": "run_swarm",
@@ -37,8 +37,8 @@ PLUGIN = {
             "project_type": {"type": "STRING", "description": "'code' | 'research' (default: detected from the goal)."},
             "roles": {
                 "type": "ARRAY",
-                "items": {"type": "STRING", "enum": ["researcher", "architect", "implementer", "reviewer", "browser", "prompt_engineer"]},
-                "description": "researcher | architect | implementer | reviewer | browser | prompt_engineer. ONLY these; no 'writer'/'critic'. Default: researcher, implementer, reviewer.",
+                "items": {"type": "STRING", "enum": ["researcher", "architect", "implementer", "reviewer", "browser", "prompt_engineer", "plugin_writer"]},
+                "description": "researcher | architect | implementer | reviewer | browser | prompt_engineer | plugin_writer. ONLY these; no 'writer'/'critic'. Default: researcher, implementer, reviewer.",
             },
             "max_steps": {"type": "INTEGER", "description": "Step budget (default 12)."},
             "max_model_calls": {"type": "INTEGER", "description": "Model-call budget (default 60)."},

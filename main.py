@@ -137,8 +137,8 @@ from core.hud_bridge import HudBridge
 from core.intent_router import route_tool
 from core.passive_reads import is_passive_read
 from core.page_reader import PAGE_READ_MODES
-from core.plugin_loader import discover_plugins
-from core.paths import get_base_path
+from core.paths import get_base_path, get_writable_path
+from core.plugin_loader import discover_plugins, set_active_registry
 from core.proactive_engine import ProactiveEngine, parse_pause_command
 from core.prompt_router import PromptRouter
 from core.stt import (
@@ -184,14 +184,23 @@ SWARM_POLICY = (
     "researcher, implementer, reviewer). I ruoli disponibili per il tool run_swarm sono SOLO: "
     "researcher (per cercare), implementer (per scrivere file), reviewer (per controllare), "
     "architect (per progettare), browser (per navigare e usare lo schermo), prompt_engineer (per "
-    "scrivere prompt). NON inventare altri ruoli come 'writer', 'critic', 'planner' o 'supervisor': "
+    "scrivere prompt), plugin_writer (per scrivere nuovi plugin Python). NON inventare altri ruoli come 'writer', 'critic', 'planner' o 'supervisor': "
     "per scrivere o salvare file usa 'implementer', per criticare/controllare usa 'reviewer'; nel "
     "dubbio ometti `roles` e vale il default. Il tool parte in background e risponde subito: dì all'utente "
     "che il task è stato avviato; riceverai una notifica con il percorso del report al termine. "
     "Il ruolo 'supervisor' non è un worker nativo di delegate_task. "
     "Se l'utente chiede lo stato dei task o cosa stai facendo, usa il tool `run_swarm` con "
     "`action='status'` per dargli le informazioni precise (task attivi, tempo trascorso, percentuale, "
-    "passo corrente; se nessuno è attivo, gli ultimi 3 completati)."
+    "passo corrente; se nessuno è attivo, gli ultimi 3 completati). "
+    "Se l'utente ti chiede di fare qualcosa e non hai un tool per farlo, NON arrenderti. Usa il tool "
+    "`self_extension.create_plugin` (tool `self_extension`, action='create_plugin') per scrivere un nuovo "
+    "plugin Python che risolva il problema. Il codice deve seguire il formato standard dei plugin: genera "
+    "SEMPRE il codice completo (mai frammenti) con `PLUGIN = {\"name\", \"description\", \"parameters\": "
+    "{\"type\": \"OBJECT\", ...}}` letterale (name uguale a plugin_name) e `def run(parameters): ...` che "
+    "restituisce una stringa; solo libreria standard (preferisci urllib a requests), vietati os, subprocess, "
+    "sys, shutil, socket, open, eval, exec, __import__. Se il codice viene rifiutato, correggi gli errori "
+    "indicati e riprova. Dopo la creazione usalo subito con `self_extension` action='call_plugin' "
+    "(plugin_name, arguments_json); non dire all'utente di fare nulla a mano."
 )
 SCREEN_POLICY = (
     "Se l'utente dice 'guarda lo schermo', 'cosa vedo' o simili, chiama il tool `screen_control` con "
@@ -1631,7 +1640,9 @@ class JarvisLive:
             plugins_dir=get_base_path() / "plugins",
             core_tool_names=_core_names,
             logger=_log_plugin_msg,
+            auto_dir=get_writable_path() / "plugins" / "auto_generated",
         )
+        set_active_registry(self._plugin_registry)
         boot_ms = km.mark_phase_ready("discovery")
         boot_summary = km.format_boot_summary()
         logging.getLogger("kernel.metrics").info("%s (%.1fms)", boot_summary, boot_ms)
@@ -4659,7 +4670,10 @@ class JarvisLive:
         from core.task_orchestrator import TASK_TOOL_DECLARATIONS as _task_tools
 
         if tool_slim.enabled():
-            slimmed = tool_slim.slim_declarations(everything, {t["name"] for t in _task_tools})
+            slimmed = tool_slim.slim_declarations(
+                everything,
+                {t["name"] for t in _task_tools} | self._plugin_registry.auto_generated_names(),
+            )
             _live_log(
                 f"[JARVIS] ✂️ Tool diet: {len(slimmed)}/{len(everything)} tool "
                 f"({len(json.dumps(slimmed))}/{len(json.dumps(everything))} byte)"

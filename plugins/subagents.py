@@ -108,6 +108,7 @@ _TOOL_DOCS = {
     "mcp.chrome-devtools.press_key": '{"key": str} (needs user confirmation)',
     "screen_control.capture": '{"region": [left, top, width, height]} optional; whole-desktop screenshot (the supervisor saves it to the requested path)',
     "chrome_reader.read_active_page": '{"page_index": int} optional; reads the text of the tab the user has open in Chrome (use this, not web_research.search, whenever the goal mentions the browser, the active page or Chrome)',
+    "self_extension.create_plugin": '{"plugin_name": str (snake_case, equals PLUGIN["name"]), "description": str, "code": str (COMPLETE plugin file: PLUGIN dict + def run(parameters); stdlib only, no os/subprocess/open/eval)}',
 }
 _FS_PATH_KEYS = ("path", "src", "dst")
 _FS_ARG_KEYS = {"path", "content", "overwrite", "src", "dst", "max_bytes", "encoding"}
@@ -416,6 +417,10 @@ class Supervisor:
             if result.get("ok"):
                 return {"ok": True, "content": result.get("snapshot", "")}
             return {"ok": False, "error": result.get("error", "chrome_reader failed")}
+        if name == "self_extension.create_plugin":
+            from plugins import self_extension
+
+            return self_extension.create_plugin(args.get("plugin_name"), args.get("description"), args.get("code"))
         return {"ok": False, "error": f"unknown tool '{name}'"}
 
     def _exec_screen_capture(self, args: dict, run: dict) -> dict:

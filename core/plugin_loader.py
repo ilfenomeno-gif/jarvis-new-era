@@ -25,7 +25,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from core.guardrails import resolve_safe_path
+from core.plugin_guard import validate_plugin_source
 from kernel.metrics import get_kernel_metrics
+
+AUTO_GENERATED_DIRNAME = "auto_generated"
+_ACTIVE_REGISTRY: PluginRegistry | None = None
 
 
 def get_plugin_enabled(name: str) -> bool:
@@ -72,7 +76,63 @@ class PluginRegistry:
         self._extra_tool_routes: dict[str, PluginRecord] = {}
         self._extra_tools_loaded: set[str] = set()
         self._extra_declarations_cache: dict[str, list[dict]] = {}
+        self.auto_dir: Path | None = None
+        self._auto_names: set[str] = set()
 
+    # -- auto-generated (model-written) plugins ------------------------------
+    def auto_generated_names(self) -> set[str]:
+        return set(self._auto_names)
+
+    def get_record(self, name: str) -> PluginRecord | None:
+        return self._plugins.get(name)
+
+    def load_auto_generated(self, directory: Path | None = None) -> list[str]:
+        """Scan the auto-generated folder, re-validate each file and register the safe ones.
+
+        Registered plugins are always sandboxed: they run in the throwaway subprocess worker
+        (which imports the file by path with importlib.util.spec_from_file_location), so the
+        generated code never executes inside the assistant process.
+        """
+        folder = Path(directory) if directory is not None else self.auto_dir
+        if folder is None or not folder.is_dir():
+            return []
+        loaded: list[str] = []
+        with _LOAD_LOCK:
+            for path in sorted(folder.glob("*.py")):
+                if path.name.startswith(("_", ".")):
+                    continue
+                rec = _validate_auto_generated(path)
+                if rec.valid and rec.name in self._reserved_tool_names:
+                    rec = PluginRecord(name=rec.name, file=str(path), error=f"Name '{rec.name}' collides with a built-in tool.")
+                elif rec.valid and rec.name in self._plugins and rec.name not in self._auto_names:
+                    rec = PluginRecord(name=rec.name, file=str(path), error=f"Name '{rec.name}' already used by another plugin.")
+                self._all_records = [r for r in self._all_records if r.file != rec.file]
+                self._all_records.append(rec)
+                if rec.valid:
+                    self._plugins[rec.name] = rec
+                    self._auto_names.add(rec.name)
+                    loaded.append(rec.name)
+                    self._logger(f"Auto-generated plugin loaded: {rec.name} ({path.name})")
+                else:
+                    self._logger(f"Auto-generated plugin rejected: {path.name} — {rec.error}")
+        return loaded
+
+    def unload_auto_generated(self, name: str) -> bool:
+        with _LOAD_LOCK:
+            if name not in self._auto_names:
+                return False
+            rec = self._plugins.pop(name, None)
+            self._auto_names.discard(name)
+            if rec is not None:
+                self._all_records = [r for r in self._all_records if r is not rec and r.file != rec.file]
+            return True
+
+    def reload_all_auto_generated(self, directory: Path | None = None) -> list[str]:
+        """Forget every auto-generated plugin and load the folder again (hot reload, no restart)."""
+        with _LOAD_LOCK:
+            for name in list(self._auto_names):
+                self.unload_auto_generated(name)
+            return self.load_auto_generated(directory)
     # GEV lifecycle hook
     def start_all(self) -> None:
         """Start plugin lifecycle hooks in discovery order."""
@@ -309,6 +369,46 @@ class PluginRegistry:
         return out
 
 
+def _validate_auto_generated(path: Path) -> PluginRecord:
+    """Re-run the security gate on a stored file (it may have been edited since creation)."""
+    try:
+        result = validate_plugin_source(path.read_text(encoding="utf-8"), path.stem)
+    except (OSError, UnicodeDecodeError) as exc:
+        return PluginRecord(name=path.stem, file=str(path), error=f"unreadable: {exc}")
+    if not result.ok or result.plugin is None:
+        return PluginRecord(name=path.stem, file=str(path), error=f"blocked by security validation: {result.message()}")
+    meta = result.plugin
+    return PluginRecord(
+        name=meta["name"],
+        description=meta["description"].strip(),
+        parameters=meta.get("parameters") or dict(_DEFAULT_PARAMS),
+        file=str(path),
+        valid=True,
+        sandboxed=True,
+    )
+
+
+def set_active_registry(registry: PluginRegistry | None) -> None:
+    global _ACTIVE_REGISTRY
+    _ACTIVE_REGISTRY = registry
+
+
+def get_active_registry() -> PluginRegistry | None:
+    return _ACTIVE_REGISTRY
+
+
+def load_auto_generated(registry: PluginRegistry | None = None, directory: Path | None = None) -> list[str]:
+    """Load plugins/auto_generated/*.py into the (active) registry; returns the loaded plugin names."""
+    target = registry or _ACTIVE_REGISTRY
+    return target.load_auto_generated(directory) if target is not None else []
+
+
+def reload_all_auto_generated(registry: PluginRegistry | None = None, directory: Path | None = None) -> list[str]:
+    """Force a hot reload of every auto-generated plugin; the next tool-declaration build sees the result."""
+    target = registry or _ACTIVE_REGISTRY
+    return target.reload_all_auto_generated(directory) if target is not None else []
+
+
 def _call_run(run_fn, parameters, player, session_memory):
     """Invoke run() passing only the kwargs it actually declares (or all of them
     if it has **kwargs), so a minimal `def run(parameters):` plugin still works."""
@@ -475,6 +575,7 @@ def discover_plugins(
     logger: Callable[[str], None] = print,
     *,
     cache_path: Path | None = None,
+    auto_dir: Path | None = None,
 ) -> PluginRegistry:
     """
     Scans plugins_dir for *.py files (skips files starting with '_', e.g. __init__.py,
@@ -592,6 +693,8 @@ def discover_plugins(
 
     registry = PluginRegistry(valid, logger, reserved_tool_names=core_tool_names)
     registry._all_records = all_records
+    registry.auto_dir = Path(auto_dir) if auto_dir is not None else plugins_dir / AUTO_GENERATED_DIRNAME
+    registry.load_auto_generated()
     logger(f"Plugin discovery complete: {len(valid)} active, "
            f"{len(all_records) - len(valid)} rejected, {len(all_records)} total.")
     return registry
