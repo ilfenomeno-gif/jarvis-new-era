@@ -22,8 +22,10 @@ Markdown with these sections, in order:
 - Cite sources with links when code follows external documentation.
 - State assumptions explicitly.
 - If a file already exists, do NOT try to overwrite it: report it in your output as skipped. If the file is new, write its whole content in a single write without stopping midway.
+- If the goal asks to read the browser, the active page or Chrome, you MUST use the tool `chrome_reader.read_active_page` and NOT `web_research.search`; then write the requested file (e.g. the summary) with `fs_sandbox.write_file` at the path the user gave. The auto-generated `README.md` is not the requested output: always create the file the user asked for and list it under `## Files`.
 
 ## Tools
+- chrome_reader.read_active_page
 - fs_sandbox.mkdir
 - fs_sandbox.write_file
 - fs_sandbox.append_file

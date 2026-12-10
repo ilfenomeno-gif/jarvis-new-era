@@ -383,3 +383,70 @@ def test_sandbox_rejects_invalid_base64(tmp_path):
     sup.delegate("implementer", "write", project="p")
     assert "not valid base64" in fake.seen[-1][-1]["content"]
     assert not (root / "p" / "a.png").exists()
+
+
+# -- planner must not skip the implementer when a file has to be written --------------
+
+WRITE_GOAL = "Leggi la pagina attiva del browser e scrivi un riassunto in summary.md"
+PLAN_NO_IMPLEMENTER = '{"steps": [{"role": "researcher", "task": "read the page"}, {"role": "reviewer", "task": "check"}]}'
+
+
+class FakeChrome:
+    def __init__(self):
+        self.calls = 0
+
+    def read_active_page(self, page_index=None):
+        self.calls += 1
+        return {"ok": True, "page_id": 1, "snapshot": "uid=1 heading 'Hello world'"}
+
+
+def test_planner_inserts_implementer_when_goal_writes_a_file(tmp_path):
+    sup, _, _ = make(tmp_path, [PLAN_NO_IMPLEMENTER])
+    roles = [s["role"] for s in sup._plan_steps(WRITE_GOAL)]
+    assert roles == ["researcher", "implementer", "reviewer"]
+
+
+def test_planner_leaves_read_only_goals_alone(tmp_path):
+    sup, _, _ = make(tmp_path, [PLAN_NO_IMPLEMENTER])
+    assert [s["role"] for s in sup._plan_steps("Leggi la pagina attiva del browser")] == ["researcher", "reviewer"]
+
+
+def test_planner_keeps_an_implementer_it_already_planned(tmp_path):
+    plan = '{"steps": [{"role": "implementer", "task": "write it"}]}'
+    sup, _, _ = make(tmp_path, [plan])
+    assert [s["role"] for s in sup._plan_steps("salva il testo in a.txt")] == ["implementer"]
+
+
+def test_researcher_and_implementer_may_read_the_active_page():
+    roles = subagents.load_roles()
+    for name in ("researcher", "implementer"):
+        assert "chrome_reader.read_active_page" in roles[name].tools
+        assert "NOT `web_research.search`" in roles[name].prompt
+
+
+def test_swarm_reads_chrome_and_really_writes_the_summary(tmp_path):
+    chrome = FakeChrome()
+    sup, _, root = make(tmp_path, [
+        PLAN_NO_IMPLEMENTER,
+        call("chrome_reader.read_active_page"), "## Findings\n- Hello world",
+        call("fs_sandbox.write_file", path="summary.md", content="Hello world"), "## Files\n- summary.md",
+        "## Verdict\napprove",
+    ], chrome=chrome)
+    out = sup.start(WRITE_GOAL, "sum")
+    folder = project_dir(root, "sum")
+    assert out["ok"] and chrome.calls == 1
+    assert (folder / "summary.md").read_text(encoding="utf-8") == "Hello world"
+    report = Path(out["report"]).read_text(encoding="utf-8")
+    files_section = report.split("## Files created/modified")[1].split("##")[0]
+    assert "summary.md" in files_section and "`README.md`:" not in files_section
+    assert "`summary.md`: present" in report
+
+
+def test_planned_write_goal_fails_when_the_requested_file_is_missing(tmp_path):
+    sup, _, root = make(tmp_path, [
+        '{"steps": [{"role": "implementer", "task": "write"}]}',
+        call("fs_sandbox.write_file", path="other.md", content="x"), "done",
+    ])
+    out = sup.start("scrivi il riassunto in summary.md", "miss")
+    assert not out["ok"] and "summary.md" in out["reason"]
+    assert "MISSING" in Path(out["report"]).read_text(encoding="utf-8")

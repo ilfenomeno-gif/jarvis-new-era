@@ -75,6 +75,8 @@ Free-model limits (per OpenRouter docs, may change): about 20 requests/minute an
 All patterns live in `plugins/subagents.py` and are bounded by `max_steps` / `max_model_calls`.
 
 - **Plan-and-Execute**: `start` asks the supervisor model for the whole plan first (roles the goal needs, others skipped) and persists it as a queue. Falls back to researcher > architect > implementer > reviewer.
+- **Mandatory implementer**: if the goal asks to write/save/create a file (`scrivi`, `salva`, `crea un file`, `write`, `save`...), the planner cannot skip the `implementer`: it is inserted before the reviewer when missing. A supervisor-planned run is then `failed` unless the requested file(s) exist (the auto-generated `README.md` never counts); the report lists them under "Files created/modified" and "Requested outputs".
+- **Reading the user's browser**: `researcher` and `implementer` have `chrome_reader.read_active_page` (the open Chrome tab) and are told to use it, not `web_research.search`, when the goal mentions the browser, the active page or Chrome.
 - **Conditional routing**: a failed step is retried once with the error as feedback (`max_retries`); a reviewer `## Verdict` of `reject` sends the work back to the implementer and then to a new review (`max_revisions`, default 1). If it is still rejected the run fails with that reason.
 - **Hierarchical supervisors**: the planner may emit `{"team": "code", "task": ...}`. The step is expanded by a sub-supervisor plan restricted to that team's roles (`TEAMS`: `research` = researcher + browser, `code` = architect + implementer + reviewer).
 - **Reflexion** (opt-in, `reflexion=true`): researcher/architect/prompt_engineer critique their draft (JSON verdict) and rewrite it once if the critique finds issues.

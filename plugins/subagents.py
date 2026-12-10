@@ -107,18 +107,23 @@ _TOOL_DOCS = {
     "mcp.chrome-devtools.fill": '{"uid": str, "value": str} (needs user confirmation)',
     "mcp.chrome-devtools.press_key": '{"key": str} (needs user confirmation)',
     "screen_control.capture": '{"region": [left, top, width, height]} optional; whole-desktop screenshot (the supervisor saves it to the requested path)',
+    "chrome_reader.read_active_page": '{"page_index": int} optional; reads the text of the tab the user has open in Chrome (use this, not web_research.search, whenever the goal mentions the browser, the active page or Chrome)',
 }
 _FS_PATH_KEYS = ("path", "src", "dst")
 _FS_ARG_KEYS = {"path", "content", "overwrite", "src", "dst", "max_bytes", "encoding"}
 _WRITE_TOOLS = {"fs_sandbox.write_file", "fs_sandbox.append_file"}
 # Tool output that originates outside the user's control must be treated as data, not instructions.
-_UNTRUSTED_PREFIXES = ("web_research.", "mcp.", "fs_sandbox.read_file")
+_UNTRUSTED_PREFIXES = ("web_research.", "mcp.", "chrome_reader.", "fs_sandbox.read_file")
 # A browser task that names an output file (e.g. a screenshot) must really produce it.
 _OUTPUT_CUE_RE = re.compile(r"\b(save|salva\w*|screenshot|schermata|write|scriv\w*|export|esport\w*|download|scarica\w*|store|capture)\b", re.I)
 _OUTPUT_FILE_RE = re.compile(
     r"(?<![\w/\\.:-])((?:[\w.\-]+[/\\])*[\w\-]+\.(?:png|jpe?g|webp|gif|pdf|txt|md|json|csv|html))\b", re.I
 )
 _CAPTURE_PATH_RE = re.compile(r"[^\s()\[\]\"'<>]+\.(?:png|jpe?g|webp|pdf)", re.I)
+# A goal that asks for a file to be written/saved: the planner may not skip the implementer.
+_WRITE_GOAL_RE = re.compile(
+    r"\b(scriv\w*|salv(?:a|are|ami|ato)|crea(?:re)?\s+(?:un\s+|il\s+|dei\s+)?files?|genera(?:re)?\s+(?:un\s+|il\s+)?file"
+    r"|write|save|create\s+(?:a\s+|the\s+)?files?)\b", re.I)
 _CAPTURE_TOOL_HINTS = ("screenshot", "pdf")
 _MIME_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif", "application/pdf": "pdf"}
 _EXT_ALIASES = {"jpeg": "jpg"}
@@ -192,6 +197,7 @@ class Supervisor:
         reflexion: bool = False,
         max_retries: int = 1,
         max_revisions: int = 1,
+        chrome=None,
     ) -> None:
         self.sandbox = sandbox or FsSandbox()
         self.root = Path(self.sandbox.roots[0])
@@ -200,6 +206,7 @@ class Supervisor:
         self._factory = provider_factory or _agent_llm.build_provider
         self._web = web
         self._gateway = gateway
+        self._chrome = chrome
         self._screen = None
         self.memory = memory
         # approver(role, tool, args) -> bool: human-in-the-loop for confirm-required MCP tools.
@@ -227,6 +234,13 @@ class Supervisor:
 
             self._gateway = mcp_gateway
         return self._gateway
+
+    def _chrome_module(self):
+        if self._chrome is None:
+            from plugins import chrome_reader
+
+            self._chrome = chrome_reader
+        return self._chrome
 
     def _screen_module(self):
         if self._screen is None:
@@ -390,6 +404,12 @@ class Supervisor:
             return self._exec_mcp(role, name, args, run)
         if name == "screen_control.capture":
             return self._exec_screen_capture(args, run)
+        if name == "chrome_reader.read_active_page":
+            page = args.get("page_index")
+            result = self._chrome_module().read_active_page(page if isinstance(page, int) else None)
+            if result.get("ok"):
+                return {"ok": True, "content": result.get("snapshot", "")}
+            return {"ok": False, "error": result.get("error", "chrome_reader failed")}
         return {"ok": False, "error": f"unknown tool '{name}'"}
 
     def _exec_screen_capture(self, args: dict, run: dict) -> dict:
@@ -774,7 +794,10 @@ class Supervisor:
             try:
                 reply = provider.chat([
                     {"role": "system", "content": "Split the goal into 2-8 ordered steps. Include only the roles the goal "
-                     "really needs (skip research for well-known tasks, skip the architect for trivial ones). Reply ONLY with JSON "
+                     "really needs (skip research for well-known tasks, skip the architect for trivial ones). "
+                     "If the goal asks to write/save/create a file the implementer step is mandatory. If it asks to read the "
+                     "browser, the active page or Chrome, give that step to the researcher (it uses chrome_reader.read_active_page, not web search). "
+                     'Reply ONLY with JSON '
                      '{"steps":[{"role":"<role>","task":"<task>"}]}. Roles: ' + ", ".join(sorted(allowed)) + "." + team_hint},
                     {"role": "user", "content": goal},
                 ])
@@ -790,9 +813,29 @@ class Supervisor:
             except _agent_llm.ProviderError:
                 steps = []
         if steps:
-            return steps
+            return self._ensure_implementer(goal, steps, allowed)
         fallback = roles if roles else self.DEFAULT_PIPELINE
         return [{"role": r, "task": f"{r} step for: {goal}"} for r in fallback if r in self.roles]
+
+    @staticmethod
+    def goal_requires_output(goal: str) -> bool:
+        return bool(_WRITE_GOAL_RE.search(_URL_RE.sub(" ", str(goal or ""))))
+
+    def _ensure_implementer(self, goal: str, steps: list[dict], allowed: tuple[str, ...]) -> list[dict]:
+        """A goal that asks to write/save a file always gets an implementer step; the planner cannot skip it."""
+        if "implementer" not in allowed or not self.goal_requires_output(goal):
+            return steps
+        if any(s.get("role") == "implementer" for s in steps):
+            return steps
+        if any("implementer" in TEAMS.get(s.get("team"), ()) for s in steps):
+            return steps  # enforced again when that team step is expanded
+        position = next((i for i, s in enumerate(steps) if s.get("role") == "reviewer"), len(steps))
+        steps.insert(position, {
+            "role": "implementer",
+            "task": ("Write the file(s) the goal asks for with fs_sandbox.write_file, using the findings of the previous "
+                     f"steps. Goal: {goal}")[:500],
+        })
+        return steps
 
     def start(self, goal: str, project: str, steps: list[dict] | None = None,
               max_steps: int = 12, max_model_calls: int = 60, kind: str | None = None) -> dict:
@@ -804,6 +847,8 @@ class Supervisor:
         self._calls_total = 0
         plan = self.load_plan(project)
         plan.update(goal=str(goal)[:1000], status="running", steps=[], queue=[], revisions=0)
+        # Only a supervisor-made plan is held to the "file really written" check; explicit steps are the caller's choice.
+        plan["enforce_output"] = not steps and self.goal_requires_output(goal)
         plan["queue"] = [s for s in (steps or self._plan_steps(goal)) if s.get("role") in self.roles or s.get("team") in TEAMS]
         plan["model_calls"] = self._calls_total
         queued = [s.get("role") or f"team:{s.get('team')}" for s in plan["queue"]]
@@ -835,6 +880,7 @@ class Supervisor:
         item = plan["queue"][0]
         team = tuple(r for r in TEAMS.get(item.get("team"), ()) if r in self.roles)
         sub = self._plan_steps(item["task"], roles=team) if team else []
+        sub = self._ensure_implementer(plan.get("goal", ""), sub, team) if sub else sub
         plan["queue"][0:1] = [dict(s, team=item["team"]) for s in sub]
         self._trace(project, "route", decision="expand_team", team=item.get("team"), steps=len(sub))
         return bool(sub)
@@ -917,6 +963,11 @@ class Supervisor:
                 break
         plan = self.load_plan(project)
         plan.update(status=status, reason=reason, model_calls=self._calls_total)
+        if status == "completed" and plan.get("enforce_output"):
+            gap = self._output_gap(plan)
+            if gap:
+                status, reason = "failed", gap
+                plan.update(status=status, reason=reason)
         self.save_plan(plan)
         if status == "completed":
             self._learn_procedure(plan)
@@ -924,6 +975,29 @@ class Supervisor:
         report = self._write_report(plan)
         return {"ok": status == "completed", "status": status, "reason": reason, "steps_run": executed,
                 "report": report, "folder": plan.get("folder", "")}
+
+    def _is_scaffold(self, path: str, folder: str) -> bool:
+        return bool(folder) and path.replace("\\", "/").endswith(f"{folder}/README.md")
+
+    def _output_present(self, rel: str, plan: dict) -> bool:
+        folder = plan.get("folder", "")
+        written = [p.replace("\\", "/") for s in plan["steps"] for p in (*s.get("files", {}), *s.get("skipped", []))]
+        return (any(w == rel or w.endswith("/" + rel) for w in written)
+                or self._file_present(rel) or (bool(folder) and self._file_present(f"{folder}/{rel}")))
+
+    def _output_gap(self, plan: dict) -> str:
+        """Why a planned write-goal produced no real output file ('' when it did). The README scaffold never counts."""
+        folder = plan.get("folder", "")
+        missing = [r for r in self._required_files(plan.get("goal", "")) if not self._output_present(r, plan)]
+        if missing:
+            return f"requested file(s) not written: {', '.join(missing)}"
+        wrote = any(
+            not self._is_scaffold(p, folder)
+            for s in plan["steps"] for p in (*s.get("files", {}), *s.get("skipped", []))
+        )
+        if not wrote and not self._required_files(plan.get("goal", "")):
+            return "the goal asks for a file but only the auto-generated README.md exists"
+        return ""
 
     def _learn_procedure(self, plan: dict) -> None:
         """Procedural memory: keep the role/task sequence that worked for this kind of goal."""
@@ -952,6 +1026,12 @@ class Supervisor:
             sources.update({u: "" for u in _URL_RE.findall(step.get("output", ""))})
             assumptions += self._parse_assumptions(step.get("output", ""))
         roles = sorted({s["role"] for s in plan["steps"]})
+        folder = plan.get("folder", "")
+        outputs = [
+            (r, self._output_present(r, plan)) for r in self._required_files(plan.get("goal", ""))
+        ] if plan.get("enforce_output") else []
+        # Only files a role really wrote are listed; the scaffold README is reported on its own line.
+        files = {p: k for p, k in files.items() if not self._is_scaffold(p, folder)}
         lines = [
             f"# Report: {plan['project']}", "",
             f"- Status: **{plan['status']}**" + (f" ({plan['reason']})" if plan.get("reason") else ""),
@@ -959,7 +1039,9 @@ class Supervisor:
             *([f"- Folder: `{plan['folder']}`"] if plan.get("folder") else []),
             "", "## Goal", plan.get("goal", ""), "", "## Roles involved",
             *(f"- {r}" for r in roles or ["(none)"]), "", "## Files created/modified",
-            *(f"- {k}: `{p}`" for p, k in files.items() or [("-", "none")]), "",
+            *(f"- {k}: `{p}`" for p, k in files.items() or [("-", "none")]),
+            "- (`README.md` of the project folder is the auto-generated scaffold, not a requested output)", "",
+            *(["## Requested outputs", *(f"- `{r}`: {'present' if ok else 'MISSING'}" for r, ok in outputs), ""] if outputs else []),
             "## Files skipped (already exist)",
             *([f"- `{p}`" for p in dict.fromkeys(skipped)] or ["- none"]), "",
             "## Sources",

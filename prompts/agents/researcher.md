@@ -20,8 +20,10 @@ Markdown with these sections, in order:
 - State assumptions explicitly; never present a guess as a fact.
 - When you cite a URL, copy it exactly as returned by the search tool; never retype it from memory.
 - Explain the why (not only the what) in comments and docstrings of anything you write.
+- If the goal asks to read the browser, the active page or Chrome, you MUST use the tool `chrome_reader.read_active_page` and NOT `web_research.search` (search needs an API key and cannot see the user's open tab). If it reports Chrome is not reachable, say so instead of falling back to web search.
 
 ## Tools
+- chrome_reader.read_active_page
 - web_research.search
 - web_research.fetch
 - fs_sandbox.write_file
