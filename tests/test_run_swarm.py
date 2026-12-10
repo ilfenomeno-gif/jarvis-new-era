@@ -387,6 +387,44 @@ def test_plugin_say_injects_on_the_live_loop_thread_with_send_client_content(mon
         loop.close()
 
 
+def test_plugin_say_serializes_simultaneous_notices_with_a_gap(monkeypatch):
+    loop = asyncio.new_event_loop()
+    runner = threading.Thread(target=loop.run_forever, daemon=True)
+    runner.start()
+    monkeypatch.setattr(main, "PLUGIN_SAY_GAP_S", 0.2)
+    state = {"active": 0, "peak": 0}
+    spans: list[tuple[str, float, float]] = []
+
+    async def fake_send(live, method, **payload):
+        state["active"] += 1
+        state["peak"] = max(state["peak"], state["active"])
+        begin = time.monotonic()
+        await asyncio.sleep(0.05)  # a send that yields to the loop: unserialized notices would overlap here
+        state["active"] -= 1
+        spans.append((payload["turns"]["parts"][0]["text"], begin, time.monotonic()))
+        return True
+
+    monkeypatch.setattr(main.JarvisLive, "_send_live", staticmethod(fake_send))
+    live = SimpleNamespace(_loop=loop, session=object())
+    try:
+        threads = [threading.Thread(target=main.JarvisLive.plugin_say, args=(live, f"n{i}")) for i in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(WAIT)
+        deadline = time.monotonic() + WAIT
+        while len(spans) < 3 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert len(spans) == 3 and state["peak"] == 1
+        spans.sort(key=lambda s: s[1])
+        for (_, _, end), (_, start, _) in zip(spans, spans[1:]):
+            assert start - end >= 0.18  # PLUGIN_SAY_GAP_S between consecutive notices
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        runner.join(WAIT)
+        loop.close()
+
+
 def test_parallel_action_starts_one_background_swarm_and_tracks_it(monkeypatch):
     _patch(monkeypatch)
     player = FakePlayer()

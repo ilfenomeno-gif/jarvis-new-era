@@ -759,3 +759,71 @@ def test_mcp_call_waiting_longer_than_the_queue_timeout_gets_a_clear_error(monke
     holder.join(5)
     assert _call(gateway, "c") == "snapshot c"
     assert gateway.QUEUE_TIMEOUT_S == 30.0
+
+
+# -- prompt-driven browser ban -----------------------------------------------------------------
+class BanProvider:
+    """Records the tool catalog it is shown and tries to call chrome_reader once per agent."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.systems: list[str] = []
+        self.tool_results: list[str] = []
+        self.attempted: set[str] = set()
+
+    def chat(self, messages, max_tokens=2048):
+        topic = messages[1]["content"].split("\n", 1)[0].strip()
+        with self.lock:
+            if len(messages) == 2:
+                self.systems.append(messages[0]["content"])
+            if topic not in self.attempted:
+                self.attempted.add(topic)
+                return call("chrome_reader.read_active_page")
+            self.tool_results.append(messages[-1]["content"])
+        return f"Findings about {topic}"
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("analizza BTC. NON usare Chrome", subagents._CHROME_TOOLS),
+    ("fai tutto senza chrome", subagents._CHROME_TOOLS),
+    ("no chrome please", subagents._CHROME_TOOLS),
+    ("do not use Chrome", subagents._CHROME_TOOLS),
+    ("cerca senza browser", subagents._BROWSER_TOOLS),
+    ("leggi la pagina attiva di Chrome", ()),
+])
+def test_browser_ban_detection(text, expected):
+    assert subagents.browser_ban(text) == expected
+
+
+def test_restrict_role_drops_only_browser_tools_and_adds_the_fallback_note():
+    researcher = subagents.load_roles()["researcher"]
+    assert "chrome_reader.read_active_page" in researcher.tools
+    assert subagents.restrict_role(researcher, "cerca e basta") is researcher
+    limited = subagents.restrict_role(researcher, "NON usare Chrome")
+    assert "chrome_reader.read_active_page" not in limited.tools
+    assert "web_research.search" in limited.tools
+    assert "web_research.search" in limited.prompt and "ERRORE" in limited.prompt
+    assert "chrome_reader.read_active_page" in researcher.tools  # the shared role is untouched
+
+
+def test_parallel_goal_forbidding_chrome_removes_the_tool_and_denies_calls(tmp_path):
+    provider = BanProvider()
+    sup, root = make_parallel(tmp_path, provider, max_retries=0)
+    out = sup.start_parallel("analizza le monete, NON usare Chrome", "nochrome", COINS)
+    assert out["status"] == "completed"
+    assert len(provider.systems) >= 3
+    researcher_catalogs = [s for s in provider.systems if "web_research.search" in s]
+    assert len(researcher_catalogs) == 3
+    assert all("chrome_reader" not in s.split("Allowed tools:")[1] for s in researcher_catalogs)
+    assert len(provider.tool_results) == 3 and all("not declared for role" in r for r in provider.tool_results)
+    assert not (root / ".tmp" / "nochrome").exists()
+
+
+def test_parallel_goal_without_ban_keeps_chrome_reader_available(tmp_path):
+    provider = BanProvider()
+    sup, _ = make_parallel(tmp_path, provider, max_retries=0)
+    sup.start_parallel("analizza le monete", "withchrome", COINS)
+    researcher_catalogs = [s for s in provider.systems if "web_research.search" in s]
+    assert len(researcher_catalogs) == 3
+    assert all("chrome_reader.read_active_page" in s.split("Allowed tools:")[1] for s in researcher_catalogs)
+    assert not any("not declared for role" in r for r in provider.tool_results)

@@ -21,6 +21,7 @@ Markdown with these sections, in order:
 - When you cite a URL, copy it exactly as returned by the search tool; never retype it from memory.
 - Explain the why (not only the what) in comments and docstrings of anything you write.
 - If the goal asks to read the browser, the active page or Chrome, you MUST use the tool `chrome_reader.read_active_page` and NOT `web_research.search` (search needs an API key and cannot see the user's open tab). If it reports Chrome is not reachable, say so instead of falling back to web search.
+- If you have no access to the browser or the task forbids using it, you MUST use `web_research.search`. If that fails too, write `ERRORE: <message>` and stop.
 - If a tool fails, report the EXACT error. NEVER invent URLs (e.g. example.com) and NEVER write apologies or excuses. Write only `ERRORE: <message>` (the tool's message, verbatim) as your whole answer; the supervisor then marks the task as failed.
 
 ## Tools

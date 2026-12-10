@@ -24,7 +24,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -184,6 +184,43 @@ def load_roles(directory: Path = ROLES_DIR) -> dict[str, Role]:
                 tools.append(line.lstrip()[2:].strip().strip("`"))
         roles[path.stem] = Role(path.stem, text, tuple(tools))
     return roles
+
+
+# The user can forbid the browser in the goal/task ("NON usare Chrome", "senza browser"): that has to be enforced in
+# code, because a prompt line alone does not stop a sub-agent from calling the tool.
+_NO_CHROME_RE = re.compile(
+    r"(?:\bnon\s+(?:usare|utilizzare|usi|aprire|toccare|aprirlo)\s+(?:il\s+|l['’])?(?:google\s+)?chrome"
+    r"|\bsenza\s+(?:usare\s+)?(?:il\s+|l['’])?(?:google\s+)?chrome|\bno\s+chrome"
+    r"|\b(?:do\s+not|don['’]?t|never)\s+use\s+(?:the\s+)?(?:google\s+)?chrome|\bwithout\s+(?:using\s+)?(?:google\s+)?chrome)",
+    re.IGNORECASE)
+_NO_BROWSER_RE = re.compile(
+    r"(?:\bnon\s+(?:usare|utilizzare|usi|aprire)\s+(?:il\s+|un\s+|nessun\s+)?browser|\bsenza\s+(?:usare\s+)?(?:il\s+|un\s+)?browser"
+    r"|\bno\s+browser|\b(?:do\s+not|don['’]?t|never)\s+use\s+(?:the\s+|a\s+)?browser|\bwithout\s+(?:using\s+)?(?:a\s+|the\s+)?browser)",
+    re.IGNORECASE)
+_CHROME_TOOLS = ("chrome_reader.", "mcp.chrome-devtools.")
+_BROWSER_TOOLS = (*_CHROME_TOOLS, "mcp.playwright.", "mcp.browser-use.")
+_BROWSER_BAN_NOTE = (
+    "\n\n## Browser forbidden for this task\nThe user forbade the browser: its tools are removed and any instruction above to use "
+    "`chrome_reader` or browser tools no longer applies. "
+    "Use `web_research.search` instead; if that fails too, write `ERRORE: <message>` and stop."
+)
+
+
+def browser_ban(*texts: str) -> tuple[str, ...]:
+    """Tool prefixes to withhold when the goal/task forbids Chrome (Chrome tools) or any browser (all browser tools)."""
+    joined = "\n".join(str(t or "") for t in texts)
+    if _NO_BROWSER_RE.search(joined):
+        return _BROWSER_TOOLS
+    return _CHROME_TOOLS if _NO_CHROME_RE.search(joined) else ()
+
+
+def restrict_role(role: Role, *texts: str) -> Role:
+    """The role without the browser tools when the user forbade them (same role object when nothing is banned)."""
+    banned = browser_ban(*texts)
+    tools = tuple(t for t in role.tools if not t.startswith(banned)) if banned else role.tools
+    if tools == role.tools:
+        return role
+    return replace(role, tools=tools, prompt=role.prompt + _BROWSER_BAN_NOTE)
 
 
 def _slug(value: str) -> str:
@@ -772,6 +809,7 @@ class Supervisor:
             return {"ok": False, "error": "task is required"}
         run = run if run is not None else self._new_run()
         folder_plan = self.load_plan(project)
+        spec = restrict_role(spec, folder_plan.get("goal"), task)
         if not folder_plan.get("folder"):
             self._assign_folder(folder_plan, str(task), [spec.name])
             self.save_plan(folder_plan)

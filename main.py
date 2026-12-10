@@ -177,6 +177,7 @@ def get_base_dir():
 BASE_DIR        = get_base_dir()
 API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
 PROMPT_PATH     = BASE_DIR / "core" / "prompt.txt"
+PLUGIN_SAY_GAP_S = 0.5  # pause between two spoken plugin notices (e.g. swarms finishing together)
 SWARM_POLICY = (
     "Se l'utente chiede di fare una ricerca approfondita, creare progetti complessi o usare un "
     "supervisore, NON usare i tuoi worker nativi. Usa invece il tool `run_swarm` passando "
@@ -2095,22 +2096,31 @@ class JarvisLive:
 
         The coroutine always runs on the Live loop via run_coroutine_threadsafe
         (the same path the audio/WASAPI session uses); the call itself returns
-        immediately, so it never blocks the calling thread.
+        immediately, so it never blocks the calling thread. Notices are sent one
+        at a time (asyncio.Lock, FIFO) with PLUGIN_SAY_GAP_S between them, so
+        several swarms finishing together never hit send_client_content / the
+        WASAPI session concurrently.
         """
         loop = getattr(self, "_loop", None)
         if not loop or not self.session:
             return
 
         async def _say():
-            try:
-                sent = await JarvisLive._send_live(
-                    self, "send_client_content",
-                    turns={"parts": [{"text": instruction}]},
-                    turn_complete=True,
-                )
-                logging.getLogger("main").info("plugin_say sent=%s", sent)
-            except Exception as e:
-                print(f"[PluginSay] {e}")
+            # Created lazily on the Live loop (single thread, no await in between), so it belongs to that loop.
+            lock = getattr(self, "_say_lock", None)
+            if lock is None:
+                lock = self._say_lock = asyncio.Lock()
+            async with lock:
+                try:
+                    sent = await JarvisLive._send_live(
+                        self, "send_client_content",
+                        turns={"parts": [{"text": instruction}]},
+                        turn_complete=True,
+                    )
+                    logging.getLogger("main").info("plugin_say sent=%s", sent)
+                except Exception as e:
+                    print(f"[PluginSay] {e}")
+                await asyncio.sleep(PLUGIN_SAY_GAP_S)
 
         try:
             asyncio.run_coroutine_threadsafe(_say(), loop)
