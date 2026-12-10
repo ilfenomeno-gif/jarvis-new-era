@@ -450,3 +450,26 @@ def test_planned_write_goal_fails_when_the_requested_file_is_missing(tmp_path):
     out = sup.start("scrivi il riassunto in summary.md", "miss")
     assert not out["ok"] and "summary.md" in out["reason"]
     assert "MISSING" in Path(out["report"]).read_text(encoding="utf-8")
+
+
+def test_append_task_tells_implementer_not_to_overwrite_and_keeps_both_texts(tmp_path):
+    sup, fake, root = make(tmp_path, [
+        call("fs_sandbox.write_file", path="saggio.md", content="# Introduzione\n"),
+        call("fs_sandbox.append_file", path="saggio.md", content="## Sfide etiche\n"),
+        call("fs_sandbox.append_file", path="saggio.md", content="## Conclusione\n"),
+        "## Files\n- saggio.md\n## Assumptions\n- none\n",
+    ])
+    out = sup.delegate("implementer", "Fase 1: introduzione. Fase 2: aggiungi (append) le sfide etiche. Fase 3: append conclusione", project="essay")
+    assert out["ok"]
+    text = (project_dir(root, "essay") / "saggio.md").read_text(encoding="utf-8")
+    assert text == "# Introduzione\n## Sfide etiche\n## Conclusione\n"
+    first_prompt = fake.seen[0][1]["content"]
+    assert "fs_sandbox.append_file" in first_prompt and "Do NOT overwrite" in first_prompt
+    assert "fs_sandbox.append_file" in subagents.load_roles()["implementer"].tools
+
+
+def test_non_append_task_gets_no_append_hint(tmp_path):
+    sup, fake, _ = make(tmp_path, [call("fs_sandbox.write_file", path="a.md", content="x"), "done"])
+    sup.delegate("implementer", "scrivi a.md", project="plain")
+    assert "Do NOT overwrite" not in fake.seen[0][1]["content"]
+    assert "append_file" in subagents.load_roles()["implementer"].prompt

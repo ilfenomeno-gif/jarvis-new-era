@@ -22,6 +22,7 @@ Markdown with these sections, in order:
 - Cite sources with links when code follows external documentation.
 - State assumptions explicitly.
 - If a file already exists, do NOT try to overwrite it: report it in your output as skipped. If the file is new, write its whole content in a single write without stopping midway.
+- Se il task richiede di aggiungere contenuto a un file esistente o se l'utente chiede di usare `append_file`, usa `fs_sandbox.append_file` con il path corretto (never `write_file`, which would not overwrite an existing file and would lose the earlier phases). Example: {"tool": "fs_sandbox.append_file", "args": {"path": "file_name.md", "content": "..."}}. For multi-phase tasks write phase 1 with `write_file`, then add each following phase with `append_file`, one call per phase.
 - If the goal asks to read the browser, the active page or Chrome, you MUST use the tool `chrome_reader.read_active_page` and NOT `web_research.search`; then write the requested file (e.g. the summary) with `fs_sandbox.write_file` at the path the user gave. The auto-generated `README.md` is not the requested output: always create the file the user asked for and list it under `## Files`.
 
 ## Tools

@@ -121,6 +121,12 @@ _OUTPUT_FILE_RE = re.compile(
 )
 _CAPTURE_PATH_RE = re.compile(r"[^\s()\[\]\"'<>]+\.(?:png|jpe?g|webp|pdf)", re.I)
 # A goal that asks for a file to be written/saved: the planner may not skip the implementer.
+_APPEND_TASK_RE = re.compile(r"\b(?:append\w*|aggiung\w*|accod\w*)", re.IGNORECASE)
+_APPEND_HINT = (
+    "Append instruction: this task adds content to a file. Do NOT overwrite it: if the file already exists "
+    "(or an earlier phase wrote it) call fs_sandbox.append_file with the same path and only the new content; "
+    "use fs_sandbox.write_file only to create the file the first time. Keep the earlier text intact."
+)
 _WRITE_GOAL_RE = re.compile(
     r"\b(scriv\w*|salv(?:a|are|ami|ato)|crea(?:re)?\s+(?:un\s+|il\s+|dei\s+)?files?|genera(?:re)?\s+(?:un\s+|il\s+)?file"
     r"|write|save|create\s+(?:a\s+|the\s+)?files?)\b", re.I)
@@ -563,6 +569,8 @@ class Supervisor:
         provider = self._provider(role.name)
         if provider is None:
             return {"ok": False, "error": f"no provider available for role '{role.name}' (set DEEPSEEK_API_KEY or configure config/subagents.json)"}
+        if role.name == "implementer" and _APPEND_TASK_RE.search(task):
+            context = f"{context}\n\n{_APPEND_HINT}".strip()
         messages = [
             {"role": "system", "content": self._system_prompt(role)},
             {"role": "user", "content": f"{task}\n\n{('Context:' + chr(10) + context) if context else ''}".strip()},
