@@ -539,6 +539,10 @@ def _gate_dev_agent(live, fc, name: str, args: dict, user_confirmed: bool):
 
 
 def _apply_pre_execution_gates(live, fc, name: str, args: dict, user_confirmed: bool):
+    from core.passive_reads import is_passive_read
+
+    if is_passive_read(name, args):
+        return args, None
     if name == "agent_loop":
         return _gate_agent_loop(live, fc, name, args, user_confirmed)
     if name == "terminal_run":

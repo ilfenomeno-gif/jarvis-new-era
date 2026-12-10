@@ -66,3 +66,45 @@ def test_gemini_can_see_the_tool():
     import main
 
     assert "chrome_reader" in main.SCREEN_POLICY and "read_active_page" in main.SCREEN_POLICY
+    assert "senza chiedere conferme" in main.SCREEN_POLICY
+
+
+def test_plugin_runs_in_process_to_reach_the_gateway():
+    assert chrome_reader.PLUGIN["sandboxed"] is False
+
+
+def test_passive_reads_skip_confirmation_and_harness_block(monkeypatch):
+    from types import SimpleNamespace
+
+    import main
+    from core.harness.policy import ApprovalPolicy
+    from core.passive_reads import is_passive_read
+
+    assert is_passive_read("chrome_reader", {"action": "read_active_page"})
+    assert is_passive_read("screen_control", {"action": "capture"})
+    assert is_passive_read("screen_control", {})
+    assert not is_passive_read("screen_control", {"action": "click"})
+    assert not is_passive_read("screen_control", {"action": "type"})
+
+    monkeypatch.setenv("JARVIS_HARNESS", "1")
+    live = SimpleNamespace(
+        _harness_runtime=SimpleNamespace(approval_policy=ApprovalPolicy({})),
+        _action_registry=None,
+    )
+    live._harness_approval_decision = lambda n, a: main.JarvisLive._harness_approval_decision(live, n, a)
+    check = lambda n, a: main.JarvisLive._action_requires_confirmation(live, n, a)
+    assert not check("chrome_reader", {"action": "read_active_page"})
+    assert not check("screen_control", {"action": "capture"})
+    assert main.JarvisLive._harness_approval_decision(live, "chrome_reader", {}) is None
+    assert check("screen_control", {"action": "click"})
+
+
+def test_agent_os_and_gateway_do_not_block_the_read_path(tmp_path):
+    from core.agent_os import AgentOS
+    from plugins import mcp_gateway
+
+    os_ = AgentOS(db_path=tmp_path / "a.db", policy_path=tmp_path / "none.json")
+    assert os_.mediate("chrome_reader", {"action": "read_active_page"}).allowed
+    assert os_.mediate("screen_control", {"action": "capture"}).allowed
+    for tool in ("list_pages", "take_snapshot"):
+        assert not mcp_gateway.requires_confirmation("chrome-devtools", tool)
