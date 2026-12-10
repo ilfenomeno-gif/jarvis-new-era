@@ -180,6 +180,34 @@ def test_swarm_policy_mentions_run_swarm():
     assert "action='status'" in main.SWARM_POLICY
 
 
+def test_valid_roles_match_prompts_and_are_advertised_to_gemini():
+    roles = set(subagents.load_roles())
+    assert set(run_swarm.VALID_ROLES) == roles
+    prop = run_swarm.PLUGIN["parameters"]["properties"]["roles"]
+    assert set(prop["items"]["enum"]) == roles
+    slim = tool_slim.slim_declaration({k: v for k, v in run_swarm.PLUGIN.items() if k != "sandboxed"})
+    slim_roles = slim["parameters"]["properties"]["roles"]
+    assert set(slim_roles["items"]["enum"]) == roles
+    assert "writer" in slim_roles["description"]
+    assert "SOLO" in main.SWARM_POLICY and "NON inventare" in main.SWARM_POLICY
+    for role in roles:
+        assert role in main.SWARM_POLICY
+
+
+def test_invented_roles_are_mapped_to_real_ones(monkeypatch):
+    assert run_swarm._roles(["Writer", "critic", "reviewer"]) == ["implementer", "reviewer"]
+    assert run_swarm._roles("writer, critic") == ["implementer", "reviewer"]
+    assert run_swarm._roles(["supervisor"]) == ["supervisor"]
+    _patch(monkeypatch)
+    FakeSupervisor.gate.set()
+    player = FakePlayer()
+    out = json.loads(run_swarm.run({"goal": "g", "project_name": "swarm-alias", "roles": ["writer", "critic"]}, player=player))
+    assert out["ok"]
+    assert player.done.wait(WAIT)
+    _join("swarm-alias")
+    assert [s["role"] for s in FakeSupervisor.calls[-1]["steps"]] == ["implementer", "reviewer"]
+
+
 class FakeThread:
     def __init__(self, alive=True):
         self.alive = alive

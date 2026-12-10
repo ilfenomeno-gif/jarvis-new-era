@@ -16,6 +16,10 @@ from pathlib import Path
 from plugins import _workspace_layout as _layout
 from plugins.fs_sandbox import FsSandbox
 
+# PLUGIN must stay a static literal (parsed without importing), so the schema enum repeats this list;
+# tests/test_run_swarm.py checks both against prompts/agents/*.md.
+VALID_ROLES = ("researcher", "architect", "implementer", "reviewer", "browser", "prompt_engineer")
+
 PLUGIN = {
     "name": "run_swarm",
     "description": (
@@ -33,8 +37,8 @@ PLUGIN = {
             "project_type": {"type": "STRING", "description": "'code' | 'research' (default: detected from the goal)."},
             "roles": {
                 "type": "ARRAY",
-                "items": {"type": "STRING"},
-                "description": "Roles to use. Default: researcher, implementer, reviewer.",
+                "items": {"type": "STRING", "enum": ["researcher", "architect", "implementer", "reviewer", "browser", "prompt_engineer"]},
+                "description": "researcher | architect | implementer | reviewer | browser | prompt_engineer. ONLY these; no 'writer'/'critic'. Default: researcher, implementer, reviewer.",
             },
             "max_steps": {"type": "INTEGER", "description": "Step budget (default 12)."},
             "max_model_calls": {"type": "INTEGER", "description": "Model-call budget (default 60)."},
@@ -46,6 +50,14 @@ PLUGIN = {
 
 DEFAULT_ROLES = ("researcher", "implementer", "reviewer")
 
+# Safety net for roles the model still invents: map them instead of failing the whole run.
+ROLE_ALIASES = {
+    "writer": "implementer", "coder": "implementer", "developer": "implementer", "editor": "implementer",
+    "critic": "reviewer", "checker": "reviewer", "tester": "reviewer", "qa": "reviewer",
+    "planner": "architect", "designer": "architect",
+    "searcher": "researcher", "analyst": "researcher",
+}
+
 
 def _json(obj) -> str:
     return json.dumps(obj, ensure_ascii=False)
@@ -54,7 +66,12 @@ def _json(obj) -> str:
 def _roles(value) -> list[str]:
     if isinstance(value, str):
         value = [r for r in value.replace(";", ",").split(",")]
-    roles = [str(r).strip().lower() for r in (value or []) if str(r).strip()]
+    roles: list[str] = []
+    for raw in value or []:
+        role = str(raw).strip().lower()
+        role = ROLE_ALIASES.get(role, role)
+        if role and role not in roles:
+            roles.append(role)
     return roles or list(DEFAULT_ROLES)
 
 
