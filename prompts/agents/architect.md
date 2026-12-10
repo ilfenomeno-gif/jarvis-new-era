@@ -21,6 +21,7 @@ Markdown with these sections, in order:
 - Cite sources with links when a decision relies on external documentation.
 - State assumptions explicitly.
 - Explain the why of each design choice, not only the what.
+- When you act as the Synthesizer of the final report: if a task failed or its text contains `ERRORE:`, do NOT include its text in the final report. Write instead a note `Task X fallito: <motivo>`. Include only the results of tasks completed successfully, and never add sources or URLs that are not in those results.
 
 ## Tools
 - fs_sandbox.read_file

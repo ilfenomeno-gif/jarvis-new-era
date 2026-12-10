@@ -58,6 +58,8 @@ _MAX_PARALLEL_WORKERS = 4
 _PARALLEL_UNSAFE_ROLES = {"browser"}
 _SYNTH_EXCERPT_CHARS = 2500
 _SYNTH_ROLES = ("architect", "implementer")
+# Reserved placeholder domains are never a real source: a synthesized line citing one is a hallucination.
+_PLACEHOLDER_URL_LINE = re.compile(r"(?im)^.*\bexample\.(?:com|org|net)\b.*(?:\r?\n|$)")
 # Sub-supervisor teams for hierarchical delegation: a team step is expanded into its own plan.
 TEAMS: dict[str, tuple[str, ...]] = {
     "research": ("researcher", "browser"),
@@ -986,11 +988,16 @@ class Supervisor:
         except Exception as exc:  # noqa: BLE001 - one broken worker must not take the other threads down
             result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         status = "done" if result.get("ok") else ("interrupted" if result.get("interrupted") else "failed")
+        output = result.get("output") or ""
+        reported = self._reported_error(output) if status == "done" else ""
+        if reported:
+            # The agent finished but said a tool failed ("ERRORE: ..."): count it as failed, never as a result.
+            status, result = "failed", {**result, "ok": False, "error": reported}
+            self._parallel_update(project, lambda p: self._mark_parallel_task(p, index, "failed"))
         if not closed["done"]:
             # An interrupted task stays queued (like a sequential step), so `resume` can still replay it.
             close = self._mark_parallel_task if status == "interrupted" else self._close_parallel_task
             self._parallel_update(project, lambda p: close(p, index, status))
-        output = result.get("output") or ""
         body = (f"### Task {index} - {item['role']}: {item['task']}\n\n**Status:** {status}\n\n"
                 + (output if result.get("ok") else f"FAILED: {result.get('error') or 'no output'}\n\n{output}").strip())
         try:
@@ -1002,10 +1009,28 @@ class Supervisor:
                 "ok": status == "done", "interrupted": status == "interrupted",
                 "output": output, "error": result.get("error"), "text": body}
 
+    @staticmethod
+    def _reported_error(output: str) -> str:
+        """Reason from a line ``ERRORE: <message>`` in an agent's output ('' when it reported no error)."""
+        match = re.search(r"(?im)^[\s>*_`#-]*ERRORE:[ \t]*(.*)$", output or "")
+        return (match.group(1).strip(" *_`") or "tool error")[:300] if match else ""
+
+    @staticmethod
+    def _failure_reason(result: dict) -> str:
+        reason = str(result.get("error") or "no output").strip().splitlines()
+        return (reason[0] if reason else "no output")[:300]
+
     def _synthesize(self, project: str, goal: str, results: list[dict], role: str) -> dict:
-        """The Synthesizer step: merges the temp files into <project folder>/final_report.md."""
-        parts = []
+        """The Synthesizer step: merges the temp files into <project folder>/final_report.md.
+
+        Failed tasks (or tasks that reported ``ERRORE:``) never reach the model or the report text: the report
+        only carries a one-line note ``Task N fallito: <motivo>`` for them, so errors cannot turn into invented facts.
+        """
+        parts, notes = [], []
         for r in results:
+            if not r["ok"]:
+                notes.append(f"Task {r['index']} fallito: {self._failure_reason(r)}")
+                continue
             try:
                 parts.append(self._tmp_file(project, r["index"]).read_text(encoding="utf-8"))
             except (OSError, ValueError):
@@ -1014,28 +1039,35 @@ class Supervisor:
         run = self._new_run()
         if provider is None:
             error = f"no provider available for role '{role}'"
+        elif not parts:
+            error = "no completed task to summarise"
         else:
             excerpts = "\n\n---\n\n".join(p[:_SYNTH_EXCERPT_CHARS] for p in parts)
             try:
                 summary = self._chat(provider, [
                     {"role": "system", "content": "You are the Synthesizer of a multi-agent swarm. Independent agents worked in "
                      "parallel on parts of one goal. Merge their partial results into ONE coherent markdown report: a short "
-                     "summary first, then the findings organised (compare the items when useful), keeping source links, and "
-                     "name the parts that failed. Never invent facts that are not in the partial results. Reply with the "
-                     "report text only and do not call tools: the supervisor saves it as final_report.md."},
-                    {"role": "user", "content": f"GOAL:\n{goal}\n\nPARTIAL RESULTS:\n\n{excerpts}"},
+                     "summary first, then the findings organised (compare the items when useful), keeping source links. Use "
+                     "ONLY the partial results below, which all completed successfully: never invent facts, sources or URLs "
+                     "(e.g. example.com), never apologise, and never mention tool errors. Failed tasks are listed separately "
+                     "by the supervisor. Reply with the report text only and do not call tools: the supervisor saves it as "
+                     "final_report.md."},
+                    {"role": "user", "content": f"GOAL:\n{goal}\n\nPARTIAL RESULTS:\n\n{excerpts}"
+                     + ("\n\nFAILED TASKS (already noted in the report, do not describe them):\n" + "\n".join(notes) if notes else "")},
                 ], run, project, role, "synthesis").strip()
+                summary = _PLACEHOLDER_URL_LINE.sub("", summary).strip()
             except Interrupted as exc:
                 return {"interrupted": True, "error": str(exc)}
             except _agent_llm.ProviderError as exc:
                 error = str(exc)
-        done = sum(1 for r in results if r["ok"])
+        done = len(parts)
         content = self._redact("\n".join([
             f"# Final report: {project}", "",
             f"- Goal: {goal}", f"- Generated: {_now()}", f"- Parallel tasks completed: {done}/{len(results)}", "",
             "## Synthesis", "",
             summary or f"(synthesis unavailable: {error or 'empty reply'}; the detailed results follow)", "",
-            "## Detailed results", "", "\n\n".join(parts), "",
+            *(["## Task falliti", "", *(f"- {n}" for n in notes), ""] if notes else []),
+            "## Detailed results", "", "\n\n".join(parts) or "(none)", "",
         ]))
         plan = self.load_plan(project)
         target = f"{plan.get('folder') or _slug(project)}/final_report.md"

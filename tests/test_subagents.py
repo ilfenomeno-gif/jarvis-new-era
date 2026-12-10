@@ -481,8 +481,9 @@ def test_non_append_task_gets_no_append_hint(tmp_path):
 class ParallelProvider:
     """Thread-safe fake model: records how many chat() calls overlap and answers per topic."""
 
-    def __init__(self, hold=0.1, fail_on=(), tmp_probe=None):
+    def __init__(self, hold=0.1, fail_on=(), tmp_probe=None, error_on=(), invent_source=False):
         self.hold, self.fail_on, self.tmp_probe = hold, set(fail_on), tmp_probe
+        self.error_on, self.invent_source = set(error_on), invent_source
         self.active = self.peak = self.calls = 0
         self.lock = threading.Lock()
 
@@ -500,10 +501,13 @@ class ParallelProvider:
         if "PARTIAL RESULTS" in user:
             if self.tmp_probe:
                 self.tmp_probe()
-            return "SYNTHESIS: BTC, ETH and SOL compared"
+            self.synth_prompt = user
+            return "SYNTHESIS: BTC, ETH and SOL compared" + ("\nFonte: https://example.com/crypto" if self.invent_source else "")
         topic = user.split("\n", 1)[0].strip()
         if topic in self.fail_on:
             raise subagents._agent_llm.ProviderError("provider returned HTTP 429")
+        if topic in self.error_on:  # an agent that obeyed the researcher directive after a tool failure
+            return "ERRORE: blocked executable npx.cmd"
         return f"Findings about {topic}"
 
 
@@ -597,7 +601,27 @@ def test_parallel_failed_task_is_reported_but_the_rest_is_still_merged(tmp_path)
     assert not out["ok"] and out["status"] == "failed" and "1/3" in out["reason"]
     text = (project_dir(root, "partial") / "final_report.md").read_text(encoding="utf-8")
     assert "Findings about BTC" in text and "Findings about SOL" in text
-    assert "FAILED: provider returned HTTP 429" in text and "Parallel tasks completed: 2/3" in text
+    assert "Task 2 fallito: provider returned HTTP 429" in text and "Parallel tasks completed: 2/3" in text
+    assert "FAILED:" not in text
+
+
+def test_parallel_tool_error_is_noted_not_merged_and_no_invented_sources(tmp_path):
+    provider = ParallelProvider(hold=0, error_on={"ETH"}, invent_source=True)
+    sup, root = make_parallel(tmp_path, provider, max_retries=0)
+    out = sup.start_parallel("analizza", "toolerr", COINS)
+    assert out["status"] == "failed" and "1/3" in out["reason"] and "npx.cmd" in out["reason"]
+    assert {t["index"]: t["status"] for t in out["tasks"]} == {1: "done", 2: "failed", 3: "done"}
+    text = (project_dir(root, "toolerr") / "final_report.md").read_text(encoding="utf-8")
+    assert "Task 2 fallito: blocked executable npx.cmd" in text
+    assert "Findings about BTC" in text and "Findings about SOL" in text and "Parallel tasks completed: 2/3" in text
+    assert "ERRORE" not in text.replace("Task 2 fallito", "") and "example.com" not in text
+    assert "Findings about ETH" not in provider.synth_prompt and "ERRORE" not in provider.synth_prompt.split("FAILED TASKS")[0]
+
+
+def test_reported_error_detection():
+    assert subagents.Supervisor._reported_error("ERRORE: blocked executable npx.cmd") == "blocked executable npx.cmd"
+    assert subagents.Supervisor._reported_error("## Findings\n- **ERRORE:** Chrome not reachable") == "Chrome not reachable"
+    assert subagents.Supervisor._reported_error("Findings about BTC (no errors)") == ""
 
 
 def test_parallel_all_failed_writes_no_final_report(tmp_path):

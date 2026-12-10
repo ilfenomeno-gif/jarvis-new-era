@@ -65,7 +65,7 @@ _INTERNAL_EXECUTABLES = {
     "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe",
     "magnify.exe", "cmd", "cmd.exe", "powershell", "powershell.exe", "cua-driver.exe",
     "python", "python.exe", "python3", "python3.exe", "pip", "pip.exe",
-    "node", "node.exe", "npm", "npm.cmd", "code.cmd",
+    "node", "node.exe", "npm", "npm.cmd", "npx", "npx.cmd", "code.cmd",
     "crontab", "osascript", "netsh", "arp", "arp.exe", "ipconfig", "ipconfig.exe",
     "systemctl", "launchctl",
 }

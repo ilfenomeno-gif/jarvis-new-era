@@ -33,6 +33,8 @@ def test_development_commands_are_allowed(command):
         ["pip", "--version"],
         ["node", "--version"],
         ["npm", "--version"],
+        ["npx", "--version"],
+        ["C:\\Program Files\\nodejs\\npx.CMD", "--version"],
         ["schtasks", "/query"],
         ["pkexec", "id"],
         ["iptables", "-L"],
@@ -56,6 +58,8 @@ def test_string_commands_are_rejected():
         ["pip", "--version"],
         ["node", "--version"],
         ["npm", "--version"],
+        ["npx", "--version"],
+        ["C:\\Program Files\\nodejs\\npx.CMD", "--version"],
     ],
 )
 def test_interpreters_remain_available_to_internal_actions(command):
