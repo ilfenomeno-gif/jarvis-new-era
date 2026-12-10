@@ -1,25 +1,34 @@
-"""Live progress widget for background swarm tasks, shown under the chat log of the native HUD.
+"""Live progress rows for background swarm tasks, shown inline inside the chat message that started them.
 
-The widget polls ``run_swarm`` (``action='status'``) from a ``QTimer`` that lives on the GUI thread, so every
-widget update already happens on the Qt main thread. ``request_track`` is the only entry point meant for other
-threads: it goes through a Qt signal, which Qt queues onto the GUI thread.
+``BackgroundTaskTracker`` polls ``run_swarm`` (``action='status'``) from a ``QTimer`` that lives on the GUI thread,
+so every widget update already happens on the Qt main thread. ``request_track`` is the only entry point meant for
+other threads: it goes through a Qt signal, which Qt queues onto the GUI thread. For each tracked project the
+tracker asks ``host_factory`` for the chat message that should carry the row (``ChatMessageWidget``).
 """
 
 from __future__ import annotations
 
+import contextlib
 import html
 import json
 from collections.abc import Callable
 from pathlib import Path
 
-from PyQt6.QtCore import QTimer, QUrl, Qt, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 from ui_components.mark58_deck import M58
 
 POLL_INTERVAL_MS = 1000
-MAX_ROWS = 5
 MISSES_BEFORE_GIVING_UP = 3
 OPEN_DELAY_MS = 200
 
@@ -149,8 +158,8 @@ class TaskRow(QFrame):
             QTimer.singleShot(OPEN_DELAY_MS, lambda: self._opener(url))
 
 
-class BackgroundTaskPanel(QWidget):
-    """Stack of ``TaskRow`` widgets, refreshed by a timer while at least one tracked task is running."""
+class BackgroundTaskTracker(QObject):
+    """Owns the ``TaskRow`` of every tracked task and refreshes them from one timer while any is running."""
 
     track_requested = pyqtSignal(str)
 
@@ -158,24 +167,21 @@ class BackgroundTaskPanel(QWidget):
         self,
         poll: Callable[[], dict] | None = None,
         interval_ms: int = POLL_INTERVAL_MS,
-        parent: QWidget | None = None,
+        parent: QObject | None = None,
         opener: Callable[[QUrl], object] | None = None,
+        host_factory: Callable[[str], object] | None = None,
     ):
         super().__init__(parent)
         self._poll = poll or default_poll
         self._opener = opener
+        self._host_factory = host_factory
         self._rows: dict[str, TaskRow] = {}
         self._misses: dict[str, int] = {}
-        self.setStyleSheet("background: transparent; border: 0;")
-        self._lay = QVBoxLayout(self)
-        self._lay.setContentsMargins(0, 4, 0, 0)
-        self._lay.setSpacing(4)
         self._timer = QTimer(self)
         self._timer.setInterval(interval_ms)
         self._timer.timeout.connect(self.refresh)
         # Emitted from a worker thread, this is delivered on the GUI thread (queued connection).
         self.track_requested.connect(self.track)
-        self.hide()
 
     @property
     def rows(self) -> dict[str, TaskRow]:
@@ -196,30 +202,43 @@ class BackgroundTaskPanel(QWidget):
             self._remove(project)
         row = TaskRow(project, opener=self._opener)
         row.dismissed.connect(self._remove)
+        # The host is the chat message that carries the row; without one the row is simply not displayed.
+        host = self._host_factory(project) if self._host_factory else None
+        if host is not None:
+            host.attach_widget(row)
         self._rows[project] = row
         self._misses[project] = 0
-        self._lay.addWidget(row)
-        self._trim()
-        self.show()
         self._timer.start()
         self.refresh()
-
-    def _trim(self) -> None:
-        for name in [n for n, r in self._rows.items() if r.finished]:
-            if len(self._rows) <= MAX_ROWS:
-                break
-            self._remove(name)
 
     def _remove(self, project: str) -> None:
         row = self._rows.pop(project, None)
         self._misses.pop(project, None)
         if row is not None:
-            self._lay.removeWidget(row)
             row.hide()
             row.deleteLater()
         if not self._rows:
             self._timer.stop()
-            self.hide()
+
+    def clear(self) -> None:
+        """Forget every row (the chat that held them is being cleared)."""
+        self._timer.stop()
+        for row in self._rows.values():
+            row.hide()
+            row.deleteLater()
+        self._rows.clear()
+        self._misses.clear()
+
+    def _apply(self, name: str, row: TaskRow, active: dict, recent: dict) -> None:
+        if name in active:
+            self._misses[name] = 0
+            row.update_running(active[name])
+        elif name in recent:
+            row.finish(recent[name])
+        else:
+            self._misses[name] = self._misses.get(name, 0) + 1
+            if self._misses[name] >= MISSES_BEFORE_GIVING_UP:
+                row.finish({"status": "unknown"})
 
     def refresh(self) -> None:
         try:
@@ -230,24 +249,21 @@ class BackgroundTaskPanel(QWidget):
             return
         active = {p.get("project_name"): p for p in data.get("processes") or []}
         recent = {p.get("project_name"): p for p in data.get("recent") or []}
-        # One repaint for the whole update (bar, texts, stylesheet) instead of one per property: this is what
-        # runs when a task ends, right before the spoken notification, so it has to be as cheap as possible.
-        self.setUpdatesEnabled(False)
-        try:
-            for name, row in list(self._rows.items()):
-                if row.finished:
-                    continue
-                if name in active:
-                    self._misses[name] = 0
-                    row.update_running(active[name])
-                elif name in recent:
-                    row.finish(recent[name])
-                else:
-                    self._misses[name] = self._misses.get(name, 0) + 1
-                    if self._misses[name] >= MISSES_BEFORE_GIVING_UP:
-                        row.finish({"status": "unknown"})
-        finally:
-            self.setUpdatesEnabled(True)
+        for name, row in list(self._rows.items()):
+            if row.finished:
+                continue
+            # One repaint per row (bar, texts, stylesheet) instead of one per property: this is what runs when a
+            # task ends, right before the spoken notification, so it has to be as cheap as possible.
+            row.setUpdatesEnabled(False)
+            try:
+                self._apply(name, row, active, recent)
+            except RuntimeError:  # the row's chat message was deleted underneath us
+                self._rows.pop(name, None)
+                self._misses.pop(name, None)
+                continue
+            finally:
+                with contextlib.suppress(RuntimeError):
+                    row.setUpdatesEnabled(True)
         if all(row.finished for row in self._rows.values()):
             self._timer.stop()
 

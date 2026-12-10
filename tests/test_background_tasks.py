@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import json
 import sys
 import threading
 from pathlib import Path
 
 import pytest
 
-from ui_components.native_hud import NativeJarvisHud  # imports QtWebEngine before any QApplication exists
+from ui_components.native_hud import (
+    NativeJarvisHud,  # imports QtWebEngine before any QApplication exists
+)
 
 pytestmark = pytest.mark.isolated
 
@@ -48,10 +51,10 @@ def _wait_for(app, condition, timeout=WAIT):
         time.sleep(0.01)
 
 
-def _close(panel, app):
-    panel.stop_timers()
-    panel.close()
-    panel.deleteLater()
+def _close(tracker, app):
+    tracker.stop_timers()
+    tracker.clear()
+    tracker.deleteLater()
     app.processEvents()
 
 
@@ -66,19 +69,18 @@ def test_format_elapsed():
 
 def test_widget_tracks_progress_then_shows_completed_with_report_link(monkeypatch, tmp_path):
     app = _app(monkeypatch)
-    from ui_components.background_tasks import BackgroundTaskPanel
+    from ui_components.background_tasks import BackgroundTaskTracker
 
     report = tmp_path / "r.md"
     report.write_text("# r", encoding="utf-8")
     opened = []
     feed = Feed()
     feed.processes = [_running("demo", 33.3, 90)]
-    panel = BackgroundTaskPanel(poll=feed, opener=opened.append)
+    panel = BackgroundTaskTracker(poll=feed, opener=opened.append)
     try:
-        assert panel.isHidden()
         panel.track("demo")
         row = panel.rows["demo"]
-        assert not panel.isHidden() and panel._timer.isActive()
+        assert panel._timer.isActive()
         assert row.bar.value() == 33 and row.percent.text() == "33%"
         assert row.elapsed.text() == "01:30" and "implementer: scrivi il file" in row.step.text()
 
@@ -102,14 +104,14 @@ def test_widget_tracks_progress_then_shows_completed_with_report_link(monkeypatc
 
 def test_widget_shows_failure_and_ignores_non_markdown_report(monkeypatch, tmp_path):
     app = _app(monkeypatch)
-    from ui_components.background_tasks import BackgroundTaskPanel
+    from ui_components.background_tasks import BackgroundTaskTracker
 
     secret = tmp_path / "x.exe"
     secret.write_text("x", encoding="utf-8")
     opened = []
     feed = Feed()
     feed.recent = [{"project_name": "bad", "status": "failed", "elapsed_time": 5, "report": str(secret)}]
-    panel = BackgroundTaskPanel(poll=feed, opener=opened.append)
+    panel = BackgroundTaskTracker(poll=feed, opener=opened.append)
     try:
         panel.track("bad")
         row = panel.rows["bad"]
@@ -123,11 +125,11 @@ def test_widget_shows_failure_and_ignores_non_markdown_report(monkeypatch, tmp_p
 
 def test_widget_handles_several_tasks_and_a_task_ending_while_others_run(monkeypatch):
     app = _app(monkeypatch)
-    from ui_components.background_tasks import BackgroundTaskPanel
+    from ui_components.background_tasks import BackgroundTaskTracker
 
     feed = Feed()
     feed.processes = [_running("a", 10, 5), _running("b", 20, 6)]
-    panel = BackgroundTaskPanel(poll=feed)
+    panel = BackgroundTaskTracker(poll=feed)
     try:
         panel.track("a")
         panel.track("b")
@@ -146,11 +148,11 @@ def test_widget_handles_several_tasks_and_a_task_ending_while_others_run(monkeyp
 
 def test_widget_survives_a_failing_poll_and_gives_up_on_vanished_tasks(monkeypatch):
     app = _app(monkeypatch)
-    from ui_components.background_tasks import MISSES_BEFORE_GIVING_UP, BackgroundTaskPanel
+    from ui_components.background_tasks import MISSES_BEFORE_GIVING_UP, BackgroundTaskTracker
 
     feed = Feed()
     feed.processes = [_running("ghost", 50, 10)]
-    panel = BackgroundTaskPanel(poll=feed)
+    panel = BackgroundTaskTracker(poll=feed)
     try:
         panel.track("ghost")
         feed.fail = True
@@ -169,12 +171,12 @@ def test_request_track_from_a_worker_thread_runs_on_the_gui_thread(monkeypatch):
     app = _app(monkeypatch)
     from PyQt6.QtCore import QThread
 
-    from ui_components.background_tasks import BackgroundTaskPanel
+    from ui_components.background_tasks import BackgroundTaskTracker
 
     feed = Feed()
     feed.processes = [_running("bg", 1, 1)]
     seen = []
-    panel = BackgroundTaskPanel(poll=lambda: (seen.append(QThread.currentThread()), feed())[1])
+    panel = BackgroundTaskTracker(poll=lambda: (seen.append(QThread.currentThread()), feed())[1])
     try:
         worker = threading.Thread(target=panel.request_track, args=("bg",))
         worker.start()
@@ -187,20 +189,113 @@ def test_request_track_from_a_worker_thread_runs_on_the_gui_thread(monkeypatch):
         _close(panel, app)
 
 
-def test_native_hud_exposes_the_widget_and_track_task_command(monkeypatch):
+def _hud(monkeypatch):
     app = _app(monkeypatch)
-
     hud = NativeJarvisHud(use_html_center=False, on_system_action=lambda _a: None)
+    return app, hud
+
+
+def _close_hud(hud, app):
+    hud.stop_timers()
+    hud.close()
+    hud.deleteLater()
+    app.processEvents()
+
+
+def test_track_task_command_puts_the_progress_row_inside_a_new_jarvis_message(monkeypatch):
+    app, hud = _hud(monkeypatch)
     try:
         feed = Feed()
         feed.processes = [_running("hud-task", 40, 12)]
         hud.bg_tasks._poll = feed
-        assert hud.bg_tasks.isHidden()
+        assert not hasattr(hud, "_bg_panel") and hud.bg_tasks.rows == {}
+        before = len(hud._chat_view.messages)
         assert hud.handle_command("track_task", project="hud-task") is True
-        assert not hud.bg_tasks.isHidden() and hud.bg_tasks.rows["hud-task"].bar.value() == 40
+        assert len(hud._chat_view.messages) == before + 1
+        message = hud._chat_view.messages[-1]
+        row = hud.bg_tasks.rows["hud-task"]
+        assert message.role == "assistant" and "hud-task" in message.plain_text()
+        assert row.bar.value() == 40 and row in message.inline_widgets and message.isAncestorOf(row)
         assert hud.handle_command("track_task") is not True
     finally:
-        hud.stop_timers()
-        hud.close()
-        hud.deleteLater()
+        _close_hud(hud, app)
+
+
+def test_run_swarm_start_inserts_the_bar_in_the_chat_layout_and_it_turns_green(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from plugins import run_swarm, subagents
+    from ui_components.mark58_deck import M58
+
+    app, hud = _hud(monkeypatch)
+    started = []
+
+    class FakeSupervisor:
+        roles = {"researcher": None, "implementer": None, "reviewer": None}
+
+        def __init__(self, memory=None):
+            pass
+
+    monkeypatch.setattr(subagents, "Supervisor", FakeSupervisor)
+    monkeypatch.setattr(subagents, "_default_memory", lambda: None)
+    monkeypatch.setattr(run_swarm, "_worker", lambda *a, **k: started.append(a[2]))
+    report = tmp_path / "report.md"
+    report.write_text("# r", encoding="utf-8")
+    player = SimpleNamespace(track_background_task=lambda p: hud.handle_command("track_task", project=p))
+    try:
+        feed = Feed()
+        feed.processes = [_running("inline-swarm", 40, 12)]
+        hud.bg_tasks._poll = feed
+        out = json.loads(run_swarm.run({"goal": "g", "project_name": "inline-swarm"}, player=player))
+        assert out["ok"] is True
+        subagents._RUNS["inline-swarm"][1].join(WAIT)
+
+        chat = hud._chat_view
+        message = chat.messages[-1]
+        row = hud.bg_tasks.rows["inline-swarm"]
+        assert chat._lay.indexOf(message) >= 0 and chat._content.isAncestorOf(message)  # inline in the chat layout
+        assert message._inline.indexOf(row) >= 0 and row.bar.value() == 40
+
+        hud.append_chat("assistant", "messaggio successivo")
+        assert chat._lay.indexOf(chat.messages[-1]) > chat._lay.indexOf(message)  # the bar stays under ITS message
+
+        feed.processes = []
+        feed.recent = [{"project_name": "inline-swarm", "status": "completed", "elapsed_time": 9, "report": str(report)}]
+        hud.bg_tasks.refresh()
+        assert row.finished and row.percent.text() == "Completato" and M58.GREEN in row.bar.styleSheet()
+        assert "Apri il report" in row.step.text() and message.isAncestorOf(row)
+        assert not hud.bg_tasks._timer.isActive()
+
+        hud.clear_chat()
+        assert hud.bg_tasks.rows == {} and chat.messages == []
+    finally:
+        subagents._RUNS.pop("inline-swarm", None)
+        run_swarm._STARTED.pop("inline-swarm", None)
+        _close_hud(hud, app)
+
+
+def test_chat_stream_scrolls_to_the_newest_message(monkeypatch):
+    app = _app(monkeypatch)
+    from ui_components.chat_stream import ChatStreamView
+
+    chat = ChatStreamView()
+    chat.resize(240, 120)
+    chat.show()
+    try:
+        for i in range(30):
+            chat.add_message("assistant", f"<div>messaggio {i}</div>")
+        _wait_for(app, lambda: chat.verticalScrollBar().maximum() > 0)
+        bar = chat.verticalScrollBar()
+        _wait_for(app, lambda: bar.value() == bar.maximum())
+        assert bar.maximum() > 0 and bar.value() == bar.maximum()
+        bar.setValue(0)  # the user scrolled up...
+        chat.add_message("assistant", "<div>nuovo</div>")  # ...a new message still brings the view down
+        _wait_for(app, lambda: bar.value() == bar.maximum() and bar.value() > 0)
+        assert bar.value() == bar.maximum() > 0
+        assert "nuovo" in chat.toPlainText() and chat.toHtml()
+        chat.clear()
+        assert chat.messages == [] and chat.toPlainText().strip() == ""
+    finally:
+        chat.close()
+        chat.deleteLater()
         app.processEvents()

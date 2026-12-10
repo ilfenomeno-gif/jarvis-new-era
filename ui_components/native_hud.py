@@ -19,7 +19,7 @@ try:
 except ImportError:  # pragma: no cover - psutil is always installed in desktop env
     psutil = None  # type: ignore[assignment]
 
-from PyQt6.QtCore import QPointF, QRect, QRectF, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import QPointF, QRect, QRectF, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QFont,
@@ -30,7 +30,6 @@ from PyQt6.QtGui import (
     QRadialGradient,
     QRegion,
     QShortcut,
-    QTextCursor,
 )
 from PyQt6.QtWidgets import (
     QComboBox,
@@ -52,7 +51,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ui_components.background_tasks import BackgroundTaskPanel
+from ui_components.background_tasks import BackgroundTaskTracker
+from ui_components.chat_stream import ChatMessageWidget, ChatStreamView
 from ui_components.hud_host import open_chat_link, use_hybrid_html_center
 from ui_components.hud_widgets import (
     DigitalClockWidget,
@@ -837,23 +837,11 @@ class NativeJarvisHud(QWidget):
         right_cockpit_lay.setSpacing(8)
 
         self.m58_comms = Mark58Panel("COMMUNICATIONS", "06", tag="LOG", code_on_right=True)
-        self._chat_view = QTextBrowser()
-        self._chat_view.setOpenLinks(False)
-        self._chat_view.setOpenExternalLinks(False)
-        self._chat_view.anchorClicked.connect(open_chat_link)
-        self._chat_view.setStyleSheet(
-            f"QTextBrowser {{ background: transparent; border: 0; color: {M58.TEXT}; "
-            "font-family: 'Consolas', monospace; font-size: 11px; } "
-            "QScrollBar:vertical { background: transparent; width: 4px; margin: 2px 0; } "
-            f"QScrollBar::handle:vertical {{ background: {M58.BORDER_B}; border-radius: 2px; min-height: 16px; }} "
-            f"QScrollBar::handle:vertical:hover {{ background: {M58.PRI}; }} "
-            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
-        )
-        self._chat_view.viewport().setStyleSheet("background: transparent;")
+        # One widget per message: a message that started a background task hosts its progress row inline.
+        self._chat_view = ChatStreamView()
+        self._chat_view.link_clicked.connect(lambda href: open_chat_link(QUrl(href)))
         self.m58_comms.body.addWidget(self._chat_view, stretch=1)
-        # Live progress of background swarm tasks, right under the latest Jarvis messages.
-        self.bg_tasks = BackgroundTaskPanel()
-        self.m58_comms.body.addWidget(self.bg_tasks)
+        self.bg_tasks = BackgroundTaskTracker(host_factory=self._add_task_message, parent=self)
         right_cockpit_lay.addWidget(self.m58_comms, stretch=1)
 
         self.m58_cmd = Mark58Panel("COMMAND", "07", tag="INPUT", code_on_right=True)
@@ -1251,6 +1239,7 @@ class NativeJarvisHud(QWidget):
             if hasattr(self, "whiteboard_page"):
                 self.whiteboard_page.set_status_message("Lavagna pronta.")
             return
+        self.bg_tasks.clear()
         self._chat_view.clear()
 
     def _build_right_panel(self) -> QFrame:
@@ -1991,9 +1980,21 @@ class NativeJarvisHud(QWidget):
                 f"<span style='font-family:Consolas,monospace;font-size:9px;color:#4a8fa3;'>· {ts}</span>"
                 "</div>"
             )
-        self._chat_view.append(block)
-        self._chat_view.moveCursor(QTextCursor.MoveOperation.End)
-        self._chat_view.ensureCursorVisible()
+        self._chat_view.add_message(role, block)
+
+    def _add_task_message(self, project: str) -> ChatMessageWidget:
+        """Jarvis message announcing a background task; the task's progress row is attached inside it."""
+        label = html.escape(str(project))
+        block = (
+            "<div style='margin:4px 0 2px 0;'>"
+            "<span style='font-family:Consolas,monospace;font-size:10px;color:#00d4ff;'>"
+            "<b>[JARVIS]</b></span> "
+            "<span style='color:#d8f8ff;font-family:Segoe UI,sans-serif;font-size:12px;'>"
+            f"Task avviato in background: <b>{label}</b></span> "
+            f"<span style='font-family:Consolas,monospace;font-size:9px;color:#4a8fa3;'>· {time.strftime('%H:%M:%S')}</span>"
+            "</div>"
+        )
+        return self._chat_view.add_message("assistant", block)
 
     def set_task_progress(self, progress: int | float, status: str) -> None:
         pct = max(0, min(100, int(round(progress))))
