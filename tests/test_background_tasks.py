@@ -39,6 +39,15 @@ class Feed:
         return {"ok": True, "active_processes": len(self.processes), "processes": self.processes, "recent": self.recent}
 
 
+def _wait_for(app, condition, timeout=WAIT):
+    import time
+
+    end = time.monotonic() + timeout
+    while time.monotonic() < end and not condition():
+        app.processEvents()
+        time.sleep(0.01)
+
+
 def _close(panel, app):
     panel.stop_timers()
     panel.close()
@@ -84,6 +93,8 @@ def test_widget_tracks_progress_then_shows_completed_with_report_link(monkeypatc
         assert row.elapsed.text() == "02:10" and "Apri il report" in row.step.text()
         assert not panel._timer.isActive()  # nothing left to poll
         row._open_report()
+        assert opened == []  # deferred out of the click handler
+        _wait_for(app, lambda: opened)
         assert len(opened) == 1 and Path(opened[0].toLocalFile()) == report
     finally:
         _close(panel, app)
@@ -104,6 +115,7 @@ def test_widget_shows_failure_and_ignores_non_markdown_report(monkeypatch, tmp_p
         row = panel.rows["bad"]
         assert row.finished and row.percent.text() == "Fallito"
         row._open_report()
+        _wait_for(app, lambda: False, timeout=0.5)
         assert opened == []
     finally:
         _close(panel, app)

@@ -81,22 +81,31 @@ def _notification(project: str, outcome: dict) -> str:
     )
 
 
+NOTIFY_DELAY_S = 1.5  # lets the HUD show the finished bar and the local model release resources before Gemini speaks
+_NOTIFYING: set[str] = set()  # finished tasks waiting for their spoken notification: no longer "running" for the UI
+
+
 def _notify(player, project: str, outcome: dict) -> None:
     """Best effort: a failing UI/Live channel must never break the worker thread."""
     text = _notification(project, outcome)
-    _log_active(player)
-    log = getattr(player, "write_log", None)
-    if callable(log):
-        try:
-            log(f"SYS: Swarm '{project}' {outcome.get('status', 'failed')}. Report: {outcome.get('report') or 'n/d'}")
-        except Exception:  # noqa: BLE001
-            pass
-    say = getattr(player, "request_say", None)
-    if callable(say):
-        try:
-            say(text)
-        except Exception:  # noqa: BLE001
-            pass
+    _NOTIFYING.add(project)
+    try:
+        _log_active(player)
+        log = getattr(player, "write_log", None)
+        if callable(log):
+            try:
+                log(f"SYS: Swarm '{project}' {outcome.get('status', 'failed')}. Report: {outcome.get('report') or 'n/d'}")
+            except Exception:  # noqa: BLE001
+                pass
+        say = getattr(player, "request_say", None)
+        if callable(say):
+            time.sleep(NOTIFY_DELAY_S)
+            try:
+                say(text)
+            except Exception:  # noqa: BLE001
+                pass
+    finally:
+        _NOTIFYING.discard(project)
 
 
 def _worker(sup, goal: str, project: str, steps: list[dict], limits: dict, player, kind=None) -> None:
@@ -148,7 +157,7 @@ def _active_runs(exclude_current: bool = False) -> list[tuple[str, object]]:
     me = threading.current_thread()
     return [
         (project, sup) for project, (sup, thread) in list(subagents._RUNS.items())
-        if thread.is_alive() and not (exclude_current and thread is me)
+        if thread.is_alive() and project not in _NOTIFYING and not (exclude_current and thread is me)
     ]
 
 

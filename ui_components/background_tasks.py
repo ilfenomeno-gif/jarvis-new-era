@@ -21,6 +21,7 @@ from ui_components.mark58_deck import M58
 POLL_INTERVAL_MS = 1000
 MAX_ROWS = 5
 MISSES_BEFORE_GIVING_UP = 3
+OPEN_DELAY_MS = 200
 
 _FINAL = {
     "completed": ("Completato", M58.GREEN),
@@ -143,7 +144,9 @@ class TaskRow(QFrame):
         path = Path(self.report)
         # Only the report file the backend recorded for this task is opened, never an arbitrary link.
         if self.report and path.suffix.lower() == ".md" and path.is_file():
-            self._opener(QUrl.fromLocalFile(str(path)))
+            url = QUrl.fromLocalFile(str(path))
+            # Return from the click handler first: launching the viewer must not coincide with a repaint or a spoken notice.
+            QTimer.singleShot(OPEN_DELAY_MS, lambda: self._opener(url))
 
 
 class BackgroundTaskPanel(QWidget):
@@ -227,18 +230,24 @@ class BackgroundTaskPanel(QWidget):
             return
         active = {p.get("project_name"): p for p in data.get("processes") or []}
         recent = {p.get("project_name"): p for p in data.get("recent") or []}
-        for name, row in list(self._rows.items()):
-            if row.finished:
-                continue
-            if name in active:
-                self._misses[name] = 0
-                row.update_running(active[name])
-            elif name in recent:
-                row.finish(recent[name])
-            else:
-                self._misses[name] = self._misses.get(name, 0) + 1
-                if self._misses[name] >= MISSES_BEFORE_GIVING_UP:
-                    row.finish({"status": "unknown"})
+        # One repaint for the whole update (bar, texts, stylesheet) instead of one per property: this is what
+        # runs when a task ends, right before the spoken notification, so it has to be as cheap as possible.
+        self.setUpdatesEnabled(False)
+        try:
+            for name, row in list(self._rows.items()):
+                if row.finished:
+                    continue
+                if name in active:
+                    self._misses[name] = 0
+                    row.update_running(active[name])
+                elif name in recent:
+                    row.finish(recent[name])
+                else:
+                    self._misses[name] = self._misses.get(name, 0) + 1
+                    if self._misses[name] >= MISSES_BEFORE_GIVING_UP:
+                        row.finish({"status": "unknown"})
+        finally:
+            self.setUpdatesEnabled(True)
         if all(row.finished for row in self._rows.values()):
             self._timer.stop()
 

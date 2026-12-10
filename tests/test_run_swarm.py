@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
-
+import time
+from types import SimpleNamespace
 import main
 from core import tool_slim
 from plugins import run_swarm, subagents
@@ -59,6 +61,7 @@ def _patch(monkeypatch, fail=False):
     FakeSupervisor.fail = fail
     monkeypatch.setattr(subagents, "Supervisor", FakeSupervisor)
     monkeypatch.setattr(subagents, "_default_memory", lambda: None)
+    monkeypatch.setattr(run_swarm, "NOTIFY_DELAY_S", 0)
 
 
 def _join(project):
@@ -287,3 +290,60 @@ def test_status_include_recent_even_while_tasks_run(monkeypatch, tmp_path):
     assert "recent" not in json.loads(run_swarm.run({"action": "status"}))
     out = json.loads(run_swarm.run({"action": "status", "include_recent": True}))
     assert out["active_processes"] == 1 and out["recent"][0]["project_name"] == "fin"
+
+
+def test_spoken_notification_is_delayed_and_task_is_no_longer_active_meanwhile(monkeypatch):
+    _patch(monkeypatch)
+    monkeypatch.setattr(run_swarm, "NOTIFY_DELAY_S", 0.3)
+    FakeSupervisor.gate.set()
+    marks: dict = {}
+
+    class TimedPlayer(FakePlayer):
+        def write_log(self, text):
+            if "Swarm 'swarm-delay'" in text:
+                marks["finished"] = time.monotonic()
+                marks["active_then"] = [p for p, _ in run_swarm._active_runs()]
+
+        def request_say(self, text):
+            marks["said"] = time.monotonic()
+            super().request_say(text)
+
+    player = TimedPlayer()
+    run_swarm.run({"goal": "g", "project_name": "swarm-delay"}, player=player)
+    assert player.done.wait(WAIT)
+    _join("swarm-delay")
+    assert marks["said"] - marks["finished"] >= 0.3
+    # The HUD poll sees the task as finished before the voice speaks.
+    assert "swarm-delay" not in marks["active_then"]
+    assert "swarm-delay" not in run_swarm._NOTIFYING
+
+
+def test_plugin_say_returns_at_once_queues_and_waits_for_gemini_to_stop_speaking(monkeypatch):
+    loop = asyncio.new_event_loop()
+    runner = threading.Thread(target=loop.run_forever, daemon=True)
+    runner.start()
+    sent: list[str] = []
+
+    async def fake_send(live, method, **payload):
+        sent.append(payload["turns"]["parts"][0]["text"])
+        return True
+
+    monkeypatch.setattr(main.JarvisLive, "_send_live", staticmethod(fake_send))
+    live = SimpleNamespace(_loop=loop, session=object(), _is_speaking=True, _SAY_IDLE_WAIT_S=3.0, _SAY_GAP_S=0.0)
+    try:
+        start = time.monotonic()
+        main.JarvisLive.plugin_say(live, "uno")
+        main.JarvisLive.plugin_say(live, "due")
+        assert time.monotonic() - start < 0.2
+        time.sleep(0.4)
+        assert sent == []  # Gemini is still speaking: nothing injected over it
+        live._is_speaking = False
+        deadline = time.monotonic() + WAIT
+        while len(sent) < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert sent == ["uno", "due"]
+        main.JarvisLive.plugin_say(SimpleNamespace(_loop=None, session=None), "ignored")  # no session: no-op
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        runner.join(WAIT)
+        loop.close()
