@@ -128,6 +128,7 @@ def _notification(project: str, outcome: dict) -> str:
 
 
 NOTIFY_DELAY_S = 1.5  # lets the HUD show the finished bar and the local model release resources before Gemini speaks
+CHROME_BAN_MARKER = "Chrome usage is banned"  # a task stopped by the user's Chrome ban is never announced by voice
 _NOTIFYING: set[str] = set()  # finished tasks waiting for their spoken notification: no longer "running" for the UI
 
 
@@ -144,7 +145,7 @@ def _notify(player, project: str, outcome: dict) -> None:
             except Exception:  # noqa: BLE001
                 pass
         say = getattr(player, "request_say", None)
-        if callable(say):
+        if callable(say) and CHROME_BAN_MARKER not in str(outcome.get("reason") or ""):
             time.sleep(NOTIFY_DELAY_S)
             try:
                 say(text)

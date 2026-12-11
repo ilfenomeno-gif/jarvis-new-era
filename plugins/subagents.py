@@ -198,6 +198,7 @@ _NO_BROWSER_RE = re.compile(
     r"|\bno\s+browser|\b(?:do\s+not|don['’]?t|never)\s+use\s+(?:the\s+|a\s+)?browser|\bwithout\s+(?:using\s+)?(?:a\s+|the\s+)?browser)",
     re.IGNORECASE)
 _CHROME_TOOLS = ("chrome_reader.", "mcp.chrome-devtools.")
+_CHROME_BANNED_ERROR = "Chrome usage is banned in this task"  # same text mcp_gateway returns
 _BROWSER_TOOLS = (*_CHROME_TOOLS, "mcp.playwright.", "mcp.browser-use.")
 _BROWSER_BAN_NOTE = (
     "\n\n## Browser forbidden for this task\nThe user forbade the browser: its tools are removed and any instruction above to use "
@@ -214,9 +215,23 @@ def browser_ban(*texts: str) -> tuple[str, ...]:
     return _CHROME_TOOLS if _NO_CHROME_RE.search(joined) else ()
 
 
+def _set_gateway_chrome_ban(banned: bool) -> None:
+    """Tell the MCP gateway (for this thread only) that the chrome-devtools server must never be started."""
+    try:
+        from plugins import mcp_gateway
+    except Exception:  # noqa: BLE001 - the gateway is optional; the tool removal below still applies
+        return
+    mcp_gateway.set_no_chrome(banned)
+
+
 def restrict_role(role: Role, *texts: str) -> Role:
-    """The role without the browser tools when the user forbade them (same role object when nothing is banned)."""
+    """The role without the browser tools when the user forbade them (same role object when nothing is banned).
+
+    A Chrome ban also flags the current thread in the MCP gateway, so even a direct gateway call
+    never launches the chrome-devtools process for this task.
+    """
     banned = browser_ban(*texts)
+    _set_gateway_chrome_ban(bool(banned))
     tools = tuple(t for t in role.tools if not t.startswith(banned)) if banned else role.tools
     if tools == role.tools:
         return role
@@ -524,6 +539,13 @@ class Supervisor:
             "arguments_json": json.dumps(args, ensure_ascii=False), "confirmed": confirmed,
         })
         ok = not text.startswith("Sir, ")  # the gateway reports its own failures as "Sir, ..." sentences
+        if text.lstrip().startswith("{"):
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("ok") is False and parsed.get("error") == _CHROME_BANNED_ERROR:
+                return {"ok": False, "error": _CHROME_BANNED_ERROR}
         if ok and captures:
             self._collect_capture(gateway, take_image, text, run)
         return {"ok": ok, "content": text}
@@ -670,6 +692,9 @@ class Supervisor:
                     wrote = wrote or call["tool"] in _WRITE_TOOLS
                     started = time.perf_counter()
                     result = self._exec_tool(role, call["tool"], call.get("args") or {}, project, run)
+                    if result.get("error") == _CHROME_BANNED_ERROR:
+                        self._trace(project, "tool_call", role=role.name, tool=call["tool"], ok=False, error=result["error"])
+                        return {"ok": False, "error": _CHROME_BANNED_ERROR}  # no retry can succeed: stop the task cleanly
                     encoded = self._redact(json.dumps(result, ensure_ascii=False))[:_MAX_TOOL_RESULT_CHARS]
                     body, flagged = frame(call["tool"], encoded, call["tool"].startswith(_UNTRUSTED_PREFIXES))
                     self._trace(project, "tool_call", role=role.name, tool=call["tool"], ok=bool(result.get("ok")),
@@ -798,6 +823,13 @@ class Supervisor:
     # -- public API -----------------------------------------------------------------------
     def delegate(self, role: str, task: str, context_refs=(), project: str = "adhoc", run: dict | None = None,
                  branches: int = 1, _after_step: Callable[[dict, dict], None] | None = None) -> dict:
+        try:
+            return self._delegate(role, task, context_refs, project, run, branches, _after_step)
+        finally:
+            _set_gateway_chrome_ban(False)  # pooled threads are reused: the ban must not leak into the next task
+
+    def _delegate(self, role: str, task: str, context_refs, project: str, run: dict | None, branches: int,
+                  _after_step: Callable[[dict, dict], None] | None) -> dict:
         try:
             project = _slug(project)
         except ValueError as exc:

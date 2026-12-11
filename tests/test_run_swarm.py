@@ -101,6 +101,16 @@ def test_run_swarm_returns_immediately_and_runs_in_background(monkeypatch):
     assert any("fake.md" in line for line in player.logs)
 
 
+def test_notify_stays_silent_when_the_task_failed_on_the_chrome_ban(monkeypatch):
+    monkeypatch.setattr(run_swarm, "NOTIFY_DELAY_S", 0)
+    player = FakePlayer()
+    banned = {"ok": False, "status": "failed", "reason": "1/1 parallel task(s) failed (1: Chrome usage is banned in this task)"}
+    run_swarm._notify(player, "nochrome", banned)
+    assert player.said == [] and any("nochrome" in line for line in player.logs)
+    run_swarm._notify(player, "other", {"ok": False, "status": "failed", "reason": "boom"})
+    assert len(player.said) == 1
+
+
 def test_run_swarm_passes_project_type_and_index_action(monkeypatch, tmp_path):
     _patch(monkeypatch)
     FakeSupervisor.gate.set()
@@ -385,6 +395,15 @@ def test_plugin_say_injects_on_the_live_loop_thread_with_send_client_content(mon
         loop.call_soon_threadsafe(loop.stop)
         runner.join(WAIT)
         loop.close()
+
+
+def test_plugin_say_drops_chrome_ban_failures_before_touching_the_audio_loop():
+    class ExplodingLoop:
+        def __getattr__(self, name):
+            raise AssertionError("the Live loop must not be used")
+
+    live = SimpleNamespace(_loop=ExplodingLoop(), session=object())
+    main.JarvisLive.plugin_say(live, "task terminato (Chrome usage is banned in this task)")
 
 
 def test_plugin_say_serializes_simultaneous_notices_with_a_gap(monkeypatch):

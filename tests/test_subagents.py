@@ -806,6 +806,19 @@ def test_restrict_role_drops_only_browser_tools_and_adds_the_fallback_note():
     assert "chrome_reader.read_active_page" in researcher.tools  # the shared role is untouched
 
 
+def test_restrict_role_sets_the_gateway_chrome_flag_only_for_a_chrome_ban():
+    from plugins import mcp_gateway
+
+    researcher = subagents.load_roles()["researcher"]
+    try:
+        subagents.restrict_role(researcher, "NON usare Chrome")
+        assert mcp_gateway.no_chrome_active()
+        subagents.restrict_role(researcher, "cerca e basta")
+        assert not mcp_gateway.no_chrome_active()
+    finally:
+        mcp_gateway.set_no_chrome(False)
+
+
 def test_parallel_goal_forbidding_chrome_removes_the_tool_and_denies_calls(tmp_path):
     provider = BanProvider()
     sup, root = make_parallel(tmp_path, provider, max_retries=0)

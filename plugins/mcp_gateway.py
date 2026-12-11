@@ -71,6 +71,26 @@ _server_locks: dict[str, threading.Lock] = {}
 QUEUE_TIMEOUT_S = 30.0
 
 
+CHROME_SERVER = "chrome-devtools"
+CHROME_BANNED_ERROR = "Chrome usage is banned in this task"
+# Per-thread: a swarm task that the user forbade Chrome for must never spawn the chrome-devtools node process,
+# while parallel tasks on other threads keep working normally.
+_task_flags = threading.local()
+
+
+def set_no_chrome(banned: bool) -> None:
+    """Mark (or unmark) the CURRENT thread's task as Chrome-forbidden."""
+    _task_flags.no_chrome = bool(banned)
+
+
+def no_chrome_active() -> bool:
+    return bool(getattr(_task_flags, "no_chrome", False))
+
+
+def _chrome_banned_reply() -> str:
+    return json.dumps({"ok": False, "error": CHROME_BANNED_ERROR})
+
+
 def _server_lock(name: str) -> threading.Lock:
     with _lock:
         return _server_locks.setdefault(name, threading.Lock())
@@ -280,6 +300,8 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
             return "Sir, all MCP sessions closed."
         if action == "tools":
             name = str(parameters.get("server", "")).strip()
+            if name == CHROME_SERVER and no_chrome_active():
+                return _chrome_banned_reply()
             cfg = servers.get(name)
             if cfg is None:
                 return f"Sir, MCP server '{name}' is not configured or not enabled."
@@ -297,6 +319,8 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
 
         name = str(parameters.get("server", "")).strip()
         tool = str(parameters.get("tool", "")).strip()
+        if name == CHROME_SERVER and no_chrome_active():
+            return _chrome_banned_reply()
         cfg = servers.get(name)
         if cfg is None:
             return f"Sir, MCP server '{name}' is not configured or not enabled."

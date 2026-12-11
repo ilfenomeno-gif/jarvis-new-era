@@ -45,6 +45,50 @@ def _setup(tmp_path, monkeypatch):
     monkeypatch.setattr(mcp_gateway, "_clients", {})
 
 
+def test_chrome_ban_flag_blocks_chrome_devtools_without_starting_the_client(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    config = json.loads(mcp_gateway.CONFIG_PATH.read_text(encoding="utf-8"))
+    config["servers"]["chrome-devtools"] = {
+        "enabled": True, "command": ["node.exe", "never-started.js"], "allowed_tools": ["list_pages"],
+    }
+    mcp_gateway.CONFIG_PATH.write_text(json.dumps(config), encoding="utf-8")
+    started = []
+
+    def fail_if_started(*args, **kwargs):
+        started.append(args)
+        raise AssertionError("the MCP client must not be started")
+
+    monkeypatch.setattr(mcp_gateway, "_client_for", fail_if_started)
+    expected = {"ok": False, "error": "Chrome usage is banned in this task"}
+
+    mcp_gateway.set_no_chrome(True)
+    try:
+        call = mcp_gateway.run({"action": "call", "server": "chrome-devtools", "tool": "list_pages"})
+        tools = mcp_gateway.run({"action": "tools", "server": "chrome-devtools"})
+    finally:
+        mcp_gateway.set_no_chrome(False)
+    assert json.loads(call) == expected
+    assert json.loads(tools) == expected
+    assert started == [] and mcp_gateway._clients == {}
+
+
+def test_chrome_ban_flag_is_per_thread_and_does_not_affect_other_servers(tmp_path, monkeypatch):
+    import threading
+
+    _setup(tmp_path, monkeypatch)
+    seen = []
+    mcp_gateway.set_no_chrome(True)
+    try:
+        worker = threading.Thread(target=lambda: seen.append(mcp_gateway.no_chrome_active()))
+        worker.start()
+        worker.join()
+        assert seen == [False]
+        assert mcp_gateway.run({"action": "call", "server": "fake", "tool": "echo", "arguments_json": "{}"}) == "echo:{}"
+    finally:
+        mcp_gateway.set_no_chrome(False)
+        mcp_gateway.close_all()
+
+
 def test_list_shows_only_enabled_servers(tmp_path, monkeypatch):
     _setup(tmp_path, monkeypatch)
     result = mcp_gateway.run({"action": "list"})

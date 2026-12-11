@@ -2102,6 +2102,9 @@ class JarvisLive:
         WASAPI session concurrently.
         """
         loop = getattr(self, "_loop", None)
+        if "Chrome usage is banned" in str(instruction or ""):
+            logging.getLogger("main").info("plugin_say skipped: Chrome ban failure (no audio load)")
+            return
         if not loop or not self.session:
             return
 
