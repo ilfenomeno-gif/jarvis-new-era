@@ -49,7 +49,7 @@ PLUGIN = {
                 "type": "STRING",
                 "description": (
                     "create_plugin (default) | upgrade | list | inspect | deprecate | rollback | configure | "
-                    "call_plugin | reload | remove_plugin"
+                    "call_plugin | reload | remove_plugin | retest (run the smoke test again on a draft)"
                 ),
             },
             "plugin_name": {"type": "STRING", "description": "snake_case name, 3-41 chars; must equal PLUGIN['name'] in the code."},
@@ -59,8 +59,9 @@ PLUGIN = {
                 "description": (
                     "COMPLETE plugin source: PLUGIN = {name, description, parameters{type:OBJECT}} + def run(parameters) -> str. "
                     "Stdlib only (urllib, json, re...); no os/subprocess/sys/open/eval. Optional PLUGIN keys: version, "
-                    "dependencies, requires_keys (read from parameters['_config']), example (smoke test arguments), "
-                    "host_info. Leave empty to render a template."
+                    "dependencies, requires_keys (read from parameters['_config']), allowed_hosts (REQUIRED when the code "
+                    "uses urllib.request: [\"api.example.com\"], or [\"*\"] if the host is only known at run time), "
+                    "example (smoke test arguments), host_info. Leave empty to render a template."
                 ),
             },
             "template": {"type": "STRING", "description": "api_client | file_processor | data_transformer | system_info | web_scraper"},
@@ -72,6 +73,7 @@ PLUGIN = {
             "key_name": {"type": "STRING", "description": "configure: API key name, e.g. OPENWEATHER_API_KEY."},
             "key_value": {"type": "STRING", "description": "configure: the API key (stored base64-encoded in ~/.jarvis/env)."},
             "version": {"type": "STRING", "description": "rollback / inspect: a specific version, e.g. 1.0."},
+            "force": {"type": "BOOLEAN", "description": "deprecate / remove_plugin: proceed even if other plugins import it."},
         },
         "required": [],
     },
@@ -83,7 +85,7 @@ TIMEOUT_MARKER = "Plugin execution timed out"  # text PluginRegistry.run returns
 SMOKE_TIMEOUT_SEC = plugin_sandbox.AUTO_GENERATED_TIMEOUT_SEC
 WORKSPACE = get_writable_path() / "workspace"
 ACTIONS = ["create_plugin", "upgrade", "list", "inspect", "deprecate", "rollback", "configure", "call_plugin", "reload",
-           "remove_plugin"]
+           "remove_plugin", "retest"]
 _ERROR_PREFIXES = ("error", "errore", "sir, ")
 _REPORT_ERROR_HINT = ("Tell the user this exact error text. Do NOT invent causes such as 'timeout' or "
                       "'connection problems'; if it says HTTP 401, say HTTP 401.")
@@ -270,7 +272,7 @@ def _smoke(path: Path, meta: dict, smoke_args: dict | None) -> tuple[bool, str]:
         python = str(venv_py) if venv_py else None
     try:
         output = plugin_sandbox.run_sandboxed(str(path), args, timeout=SMOKE_TIMEOUT_SEC, python=python,
-                                              restricted=True)
+                                              restricted=True, allowed_hosts=meta.get("allowed_hosts"))
     except plugin_sandbox.SandboxTimeout:
         return False, f"{TIMEOUT_MARKER}: killed after {SMOKE_TIMEOUT_SEC:.0f}s during the smoke test"
     except plugin_sandbox.SandboxError as exc:
@@ -326,14 +328,57 @@ def configure_plugin(plugin_name, key_name, key_value, player=None) -> dict:
         if pending is None:
             return {"ok": True, "plugin": name, "saved": True, "status": entry.get("status"),
                     "message": f"Chiave {key} salvata in ~/.jarvis/env."}
+        return _retry_draft(ctx, entry, pending, player)
+
+
+def _retry_draft(ctx: _Ctx, entry: dict, pending: dict, player) -> dict:
+    """Re-validate a stored draft and run it through test -> activation again."""
+    name = ctx.name
+    try:
+        source = (ctx.vdir / pending["file"]).read_text(encoding="utf-8")
+    except OSError as exc:
+        return {"ok": False, "error": f"draft is unreadable: {exc}"}
+    result = validate_plugin_source(source, name, known_plugins=plugin_manifest.auto_generated_names(ctx.folder))
+    if not result.ok or result.plugin is None:
+        return {"ok": False, "error": "draft no longer passes validation: " + result.message()}
+    deps = list(result.plugin.get("dependencies") or [])
+    if deps:
+        installed = plugin_deps.ensure_dependencies(deps)
+        if not installed.ok:
+            return {"ok": False, "plugin": name, "status": "draft",
+                    "error": f"dependency install failed: {installed.error}", "alternatives": installed.alternatives}
+    return _finish(ctx, entry, pending, source, result.plugin, player, None)
+
+
+def retest_plugin(plugin_name, player=None) -> dict:
+    """Run the smoke test again without recreating the plugin: on the newest draft (a failed smoke test, or one waiting
+    for dependencies) and, if it passes, activate it. With no draft it re-checks the live version and changes nothing."""
+    name = str(plugin_name or "").strip()
+    with _LOCK:
+        ctx = _ctx(name)
+        entry, error = _need_entry(ctx)
+        if error:
+            return error
+        pending = next((v for v in reversed(entry["versions"]) if v["status"] == "draft"), None)
+        if pending is not None:
+            _audit("retest", name, version=pending["version"], target="draft")
+            return _retry_draft(ctx, entry, pending, player)
+        live = _live(ctx)
+        if live is None or not ctx.target.exists():
+            return {"ok": False, "error": f"'{name}' has no draft to retest and no active version"}
         try:
-            source = (ctx.vdir / pending["file"]).read_text(encoding="utf-8")
+            source = ctx.target.read_text(encoding="utf-8")
         except OSError as exc:
-            return {"ok": False, "error": f"draft is unreadable: {exc}"}
+            return {"ok": False, "error": f"plugin file is unreadable: {exc}"}
         result = validate_plugin_source(source, name, known_plugins=plugin_manifest.auto_generated_names(ctx.folder))
         if not result.ok or result.plugin is None:
-            return {"ok": False, "error": "draft no longer passes validation: " + result.message()}
-        return _finish(ctx, entry, pending, source, result.plugin, player, None)
+            return {"ok": False, "error": "plugin no longer passes validation: " + result.message()}
+        passed, detail = _smoke(ctx.target, result.plugin, None)
+        _audit("retest", name, version=live["version"], target="active", passed=passed)
+        if not passed:
+            return {"ok": False, "plugin": name, "status": "active", "version": live["version"],
+                    "error": f"smoke test failed: {detail}"}
+        return {"ok": True, "plugin": name, "status": "active", "version": live["version"], "smoke": detail}
 
 
 # --------------------------------------------------------------------------- create / promote
@@ -370,7 +415,8 @@ def _promote(ctx: _Ctx, entry: dict, vrec: dict, source: str, meta: dict) -> dic
     _move(ctx, vrec, "active", "smoke test passed")
     entry.update(description=str(meta.get("description", "")).strip() or entry["description"],
                  dependencies=list(meta.get("dependencies") or []), requires_keys=list(meta.get("requires_keys") or []),
-                 host_info=bool(meta.get("host_info")), last_error="")
+                 host_info=bool(meta.get("host_info")), allowed_hosts=meta.get("allowed_hosts"), failures=0,
+                 last_error="")
     _refresh(entry)
     ctx.commit()
     _audit("loaded", ctx.name, path=str(ctx.target), version=vrec["version"])
@@ -477,7 +523,7 @@ def _create_locked(ctx: _Ctx, desc: str, source: str, digest: str, player, templ
         source = _render(kind, name, desc, _pick_version(entry, None), options)
 
     known = plugin_manifest.auto_generated_names(ctx.folder)
-    result = validate_plugin_source(source, name, known_plugins=known)
+    result = validate_plugin_source(source, name, known_plugins=known, require_network_declaration=True)
     if not result.ok:
         _audit("rejected", name, errors=result.errors, sha256=digest, description=desc[:300])
         return {
@@ -525,7 +571,8 @@ def _create_locked(ctx: _Ctx, desc: str, source: str, digest: str, player, templ
         old_entry = entry
         entry = plugin_manifest.new_entry(
             name, desc or str(meta.get("description", "")), template=kind, dependencies=meta.get("dependencies") or [],
-            requires_keys=meta.get("requires_keys") or [], host_info=bool(meta.get("host_info")))
+            requires_keys=meta.get("requires_keys") or [], host_info=bool(meta.get("host_info")),
+            allowed_hosts=meta.get("allowed_hosts"))
         if old_entry is not None:  # re-created after removal: keep the history
             entry["created"] = old_entry.get("created", entry["created"])
             entry["versions"] = list(old_entry.get("versions", []))
@@ -582,7 +629,17 @@ def _unload(ctx: _Ctx) -> None:
         ctx.registry.unload_auto_generated(ctx.name)
 
 
-def deprecate_plugin(plugin_name) -> dict:
+def _blocked_by_dependents(ctx: _Ctx, force: bool) -> dict | None:
+    """Refusal when other active plugins import this one (they would break); ``force`` overrides it."""
+    dependents = plugin_manifest.dependents_of(ctx.folder, ctx.name)
+    if not dependents or force:
+        return None
+    return {"ok": False, "plugin": ctx.name, "dependents": dependents,
+            "error": (f"'{ctx.name}' is imported by active plugins: {', '.join(dependents)}. Deprecate or remove them "
+                      "first, or pass force=true to break them on purpose.")}
+
+
+def deprecate_plugin(plugin_name, force=False) -> dict:
     with _LOCK:
         ctx = _ctx(str(plugin_name or "").strip())
         entry, error = _need_entry(ctx)
@@ -591,6 +648,8 @@ def deprecate_plugin(plugin_name) -> dict:
         live = _live(ctx)
         if live is None:
             return {"ok": False, "error": f"'{ctx.name}' has no active version to deprecate"}
+        if (refusal := _blocked_by_dependents(ctx, bool(force))):
+            return refusal
         _unload(ctx)
         _move(ctx, live, "deprecated", "deprecated by request")
         _refresh(entry)
@@ -639,7 +698,7 @@ def rollback_plugin(plugin_name, version=None, player=None) -> dict:
                 "rolled_back_from": live["version"] if live else None}
 
 
-def _remove_plugin(name: str) -> dict:
+def _remove_plugin(name: str, force=False) -> dict:
     if not NAME_RE.match(name):
         return {"ok": False, "error": "invalid plugin_name"}
     with _LOCK:
@@ -647,6 +706,8 @@ def _remove_plugin(name: str) -> dict:
         entry = ctx.entry
         if not ctx.target.exists() and (entry is None or entry.get("status") == "removed"):
             return {"ok": False, "error": f"no auto-generated plugin named '{name}'"}
+        if (refusal := _blocked_by_dependents(ctx, bool(force))):
+            return refusal
         _unload(ctx)
         if entry is not None:
             for vrec in entry["versions"]:
@@ -701,8 +762,9 @@ def list_plugins() -> dict:
     ctx = _ctx("")
     plugins = [
         {"name": n, "version": e.get("version"), "status": e.get("status"), "description": e.get("description", ""),
-         "requires_keys": e.get("requires_keys", []), "dependencies": e.get("dependencies", [])}
-        for n, e in sorted(ctx.manifest["plugins"].items()) if e.get("status") != "removed"
+         "requires_keys": e.get("requires_keys", []), "dependencies": e.get("dependencies", []),
+         "allowed_hosts": e.get("allowed_hosts")}
+       for n, e in sorted(ctx.manifest["plugins"].items()) if e.get("status") != "removed"
     ]
     listed = {p["name"] for p in plugins}
     for name in sorted(ctx.registry.auto_generated_names() if ctx.registry else []):
@@ -728,16 +790,60 @@ def _call_plugin(name: str, arguments_json) -> dict:
         return {"ok": False, "error": "arguments_json must be a JSON object."}
     output = registry.run(name, arguments)
     _audit("called", name, arguments=str(arguments)[:300])
+    deprecated = _record_outcome(name, _is_crash(name, output))
     if TIMEOUT_MARKER in str(output):
         _audit("killed", name, reason="watchdog timeout")
-        return {"ok": False, "plugin": name, "error": f"Plugin failed with error: {TIMEOUT_MARKER}",
-                "instruction": _REPORT_ERROR_HINT}
+        return _with_deprecation({"ok": False, "plugin": name, "error": f"Plugin failed with error: {TIMEOUT_MARKER}",
+                                  "instruction": _REPORT_ERROR_HINT}, deprecated)
     if _looks_like_error(output):
         detail = _error_detail(output)
         _audit("call_failed", name, error=detail[:300])
-        return {"ok": False, "plugin": name, "error": f"Plugin failed with error: {detail}",
-                "instruction": _REPORT_ERROR_HINT}
+        return _with_deprecation({"ok": False, "plugin": name, "error": f"Plugin failed with error: {detail}",
+                                  "instruction": _REPORT_ERROR_HINT}, deprecated)
     return {"ok": True, "plugin": name, "result": output}
+
+
+MAX_CONSECUTIVE_CRASHES = 3
+
+
+def _is_crash(name: str, output) -> bool:
+    """A crash is the plugin dying (exception, watchdog kill, sandbox refusal); an error it reports itself is not."""
+    text = str(output)
+    return TIMEOUT_MARKER in text or text.startswith(f"Sir, the '{name}' plugin failed")
+
+
+def _record_outcome(name: str, crashed: bool) -> bool:
+    """Count consecutive crashes; the live version is deprecated after MAX_CONSECUTIVE_CRASHES. True if that happened."""
+    with _LOCK:
+        ctx = _ctx(name)
+        entry, live = ctx.entry, _live(ctx)
+        if entry is None or live is None:
+            return False
+        count = int(entry.get("failures") or 0)
+        if not crashed:
+            if count:
+                entry["failures"] = 0
+                ctx.commit()
+            return False
+        entry["failures"] = count + 1
+        if entry["failures"] < MAX_CONSECUTIVE_CRASHES:
+            ctx.commit()
+            return False
+        _unload(ctx)
+        _move(ctx, live, "deprecated", f"auto-deprecated after {entry['failures']} consecutive crashes")
+        entry["last_error"] = f"auto-deprecated after {entry['failures']} consecutive crashes"
+        _refresh(entry)
+        ctx.commit()
+        _audit("auto_deprecated", name, version=live["version"], crashes=entry["failures"])
+        return True
+
+
+def _with_deprecation(result: dict, deprecated: bool) -> dict:
+    if deprecated:
+        result["auto_deprecated"] = True
+        result["note"] = (f"The plugin crashed {MAX_CONSECUTIVE_CRASHES} times in a row and was deprecated: tell the user; "
+                          "action='rollback' restores a previous version, action='upgrade' fixes it.")
+    return result
 
 
 QUEUE_WAIT_S = 120.0  # a create/smoke-test normally ends well within this; longer ones keep running in the queue
@@ -765,6 +871,10 @@ def _queued(label: str, func, *args, **kwargs) -> dict:
     return {"ok": False, "error": job_ref.error or "plugin job did not return a result"}
 
 
+def _truthy(value) -> bool:
+    return value is True or str(value).strip().lower() in ("1", "true", "yes", "si", "sì")
+
+
 def run(parameters: dict, player=None, session_memory=None) -> str:
     params = parameters or {}
     action = str(params.get("action") or "create_plugin").strip().lower()
@@ -785,8 +895,10 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
             return _json(list_plugins())
         if action == "inspect":
             return _json(inspect_plugin(name, params.get("version")))
+        if action == "retest":
+            return _json(_queued("Retest plugin", retest_plugin, name, player=player))
         if action == "deprecate":
-            return _json(deprecate_plugin(name))
+            return _json(deprecate_plugin(name, force=_truthy(params.get("force"))))
         if action == "rollback":
             return _json(rollback_plugin(name, params.get("version"), player=player))
         if action == "reload":
@@ -797,7 +909,7 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
         if action == "call_plugin":
             return _json(_call_plugin(name, params.get("arguments_json") or params.get("arguments")))
         if action == "remove_plugin":
-            return _json(_remove_plugin(name))
+            return _json(_remove_plugin(name, force=_truthy(params.get("force"))))
     except Exception as exc:  # noqa: BLE001 - the Live session must never see a traceback
         _audit("error", name or "*", action=action, error=f"{type(exc).__name__}: {exc}")
         return _json({"ok": False, "error": f"{type(exc).__name__}: {exc}"})

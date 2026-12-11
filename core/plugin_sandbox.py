@@ -193,12 +193,14 @@ def run_sandboxed(
     timeout: float = DEFAULT_TIMEOUT_SEC,
     python: str | None = None,
     restricted: bool = False,
+    allowed_hosts: list | None = None,
 ) -> str:
     """Run a plugin's run(parameters) in a subprocess; return its spoken result.
 
     ``restricted`` arms the runtime guard (no writes, reads only under the Python/plugin roots, public network only);
-    it is meant for auto-generated plugins. Raises SandboxError on timeout, bad IPC, or a non-"ok" envelope. Never
-    imports the plugin in this process.
+    it is meant for auto-generated plugins. ``allowed_hosts`` (restricted only) narrows the network: None = any public
+    host, ``[]`` = none, otherwise the listed names. Raises SandboxError on timeout, bad IPC, or a non-"ok" envelope.
+    Never imports the plugin in this process.
     """
     plugin_file = Path(plugin_file)
     if not plugin_file.is_file():
@@ -212,6 +214,7 @@ def run_sandboxed(
         "parameters": parameters or {},
         "player_available": False,
         "restricted": bool(restricted),
+        "allowed_hosts": list(allowed_hosts) if allowed_hosts is not None else None,
     }).encode("utf-8")
 
     from core.guardrails import trusted_internal_subprocess

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from urllib.parse import urlparse
 
 TEMPLATE_DIR = Path(__file__).resolve().parent
 
@@ -49,9 +50,12 @@ def render_template(kind: str, name: str, description: str, *, version: str = "1
     source = template_source(kind)
     if not use_bs4:
         source = _BS4_RE.sub("", source)
+    host = (urlparse(base_url).hostname or "").lower() if base_url else ""
     values = {
         "NAME": name, "DESCRIPTION": " ".join(description.split()) or name, "VERSION": version,
         "REQUIRES_KEYS": [api_key_name] if api_key_name else [], "BASE_URL": base_url,
+        # a fixed API talks to one host; a scraper (or an API without base URL) only knows its target at run time
+        "ALLOWED_HOSTS": [host] if kind == "api_client" and host else ["*"],
         "API_KEY_NAME": api_key_name, "API_KEY_PARAM": api_key_param,
         "DEPENDENCIES": ["beautifulsoup4"] if use_bs4 else [],
     }

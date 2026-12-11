@@ -10,6 +10,7 @@ brought back by a rollback).
 """
 from __future__ import annotations
 
+import ast
 import contextlib
 import json
 import os
@@ -109,14 +110,50 @@ def next_version(previous: str | None) -> str:
 
 
 def new_entry(name: str, description: str, *, template: str | None, dependencies: list, requires_keys: list,
-              host_info: bool) -> dict:
+              host_info: bool, allowed_hosts: list | None = None) -> dict:
     stamp = now()
     return {
         "name": name, "description": description, "author": AUTHOR, "created": stamp, "updated": stamp,
         "version": None, "active_version": None, "status": "new", "auto_generated": True, "template": template,
         "dependencies": list(dependencies), "requires_keys": list(requires_keys), "host_info": bool(host_info),
+        "allowed_hosts": list(allowed_hosts) if allowed_hosts is not None else None, "failures": 0,
         "last_error": "", "versions": [],
     }
+
+
+def dependents_of(folder: Path | None, name: str) -> list[str]:
+    """Names of the plugin files in ``folder`` that import auto-generated plugin ``name`` (composition)."""
+    if folder is None or not Path(folder).is_dir():
+        return []
+    prefix = "plugins.auto_generated"
+    found = []
+    for path in sorted(Path(folder).glob("*.py")):
+        if path.stem == name or path.stem.startswith("_"):
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError, ValueError):
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                hit = any(a.name == f"{prefix}.{name}" or a.name.startswith(f"{prefix}.{name}.") for a in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                hit = ((node.module == prefix and any(a.name == name for a in node.names))
+                       or node.module == f"{prefix}.{name}" or (node.module or "").startswith(f"{prefix}.{name}."))
+            else:
+                continue
+            if hit:
+                found.append(path.stem)
+                break
+    return found
+
+
+def _network_label(hosts) -> str:
+    if hosts is None:
+        return "any public host (legacy plugin, no declaration)"
+    if not hosts:
+        return "none"
+    return "any public host" if "*" in hosts else ", ".join(f"`{h}`" for h in hosts)
 
 
 def render_docs(data: dict) -> str:
@@ -142,7 +179,10 @@ def render_docs(data: dict) -> str:
             f"- Template: {entry.get('template') or 'custom code'}",
             f"- Dependencies: {deps}",
             f"- Required API keys: {keys} (stored in `~/.jarvis/env`)",
+            f"- Network: {_network_label(entry.get('allowed_hosts'))}",
         ]
+        if entry.get("failures"):
+            lines.append(f"- Consecutive crashes: {entry['failures']}")
         if entry.get("last_error"):
             lines.append(f"- Last error: {entry['last_error']}")
         history = entry.get("versions") or []

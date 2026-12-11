@@ -43,6 +43,8 @@ ALTERNATIVES: dict[str, str] = {
 }
 COMPOSITION_PREFIX = "plugins.auto_generated"
 KEY_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,63}$")
+HOST_RE = re.compile(r"^(\*|(\*\.)?[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?)$")
+MAX_ALLOWED_HOSTS = 20
 VERSION_RE = re.compile(r"^\d+(\.\d+){0,2}$")
 FORBIDDEN_CALLS = frozenset({
     "eval", "exec", "compile", "__import__", "open", "input", "breakpoint", "getattr", "setattr", "delattr",
@@ -197,14 +199,34 @@ def _check_extra_meta(meta: dict, errors: list[str]) -> None:
         errors.append('PLUGIN["host_info"] must be true or false')
     if meta.get("example") is not None and not isinstance(meta["example"], dict):
         errors.append('PLUGIN["example"] must be a dict of sample parameters')
+    hosts = meta.get("allowed_hosts")
+    if hosts is not None and (not isinstance(hosts, list) or len(hosts) > MAX_ALLOWED_HOSTS
+                              or not all(isinstance(h, str) and HOST_RE.match(h) for h in hosts)):
+        errors.append('PLUGIN["allowed_hosts"] must be a list of up to 20 host names such as "api.example.com", '
+                      '"*.example.com" or "*" (any public host)')
+
+
+def uses_network(tree: ast.AST) -> bool:
+    """True when the source imports the HTTP client (``urllib.request`` / ``from urllib import request``)."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import) and any(a.name.startswith("urllib.request") for a in node.names):
+            return True
+        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("urllib.request"):
+            return True
+        if isinstance(node, ast.ImportFrom) and node.module == "urllib" and any(a.name == "request" for a in node.names):
+            return True
+    return False
 
 
 def validate_plugin_source(code: str, plugin_name: str | None = None, *,
-                           known_plugins: frozenset | set | None = None) -> GuardResult:
+                           known_plugins: frozenset | set | None = None,
+                           require_network_declaration: bool = False) -> GuardResult:
     """Return ``GuardResult(ok=True, plugin=<PLUGIN dict>)`` only when the source is safe and well-formed.
 
     ``known_plugins`` are the names of existing auto-generated plugins this one may import
     (``from plugins.auto_generated import <name>``); without it composition is refused.
+    ``require_network_declaration`` (used for newly written plugins; older ones stay loadable) demands
+    ``PLUGIN["allowed_hosts"]`` from any plugin that imports the HTTP client.
     """
     if not isinstance(code, str) or not code.strip():
         return GuardResult(False, ["code is empty"])
@@ -239,6 +261,9 @@ def validate_plugin_source(code: str, plugin_name: str | None = None, *,
             errors.append("PLUGIN['parameters'] must be a dict with \"type\": \"OBJECT\"")
         if meta.get("sandboxed") is False:
             errors.append("PLUGIN['sandboxed'] cannot be False for auto-generated plugins")
+        if require_network_declaration and "allowed_hosts" not in meta and uses_network(tree):
+            errors.append('this plugin uses the network: declare PLUGIN["allowed_hosts"] = ["api.example.com"] '
+                          '(or ["*"] when the target is only known at run time)')
 
     run_defs = [s for s in tree.body if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) and s.name == "run"]
     if not run_defs:

@@ -9,7 +9,8 @@ through a ``sys.addaudithook`` hook that cannot be removed once installed:
   plugin's own folder - the rest of the disk (keys, configs, user files) is off limits;
 * no process creation, ``ctypes``, ``webbrowser``;
 * sockets may only connect to *global* IP addresses: loopback, private, link-local and similar addresses
-  (Chrome's debug port, Ollama, local MCP servers, cloud metadata) are refused after name resolution.
+  (Chrome's debug port, Ollama, local MCP servers, cloud metadata) are refused after name resolution;
+* the plugin's declared ``allowed_hosts`` further limits which names it may resolve and reach (see ``_Egress``).
 
 Every refusal raises ``PermissionError`` so the plugin's error is reported exactly by the loader.
 """
@@ -56,24 +57,74 @@ def _is_write(mode, flags) -> bool:
     return isinstance(flags, int) and bool(flags & _WRITE_FLAGS)
 
 
-def _check_address(address) -> None:
-    if not (isinstance(address, tuple) and address and isinstance(address[0], str)):
-        _deny("only network sockets are allowed")
-    host = address[0].split("%", 1)[0]
+def _norm_ip(value: str):
+    """``value`` as an ``ipaddress`` object (IPv4-mapped IPv6 unwrapped), or None when it is not an IP literal."""
     try:
-        ip = ipaddress.ip_address(host)
+        ip = ipaddress.ip_address(str(value).split("%", 1)[0])
     except ValueError:
-        _deny(f"connection to unresolved host '{host}'")
-        return
-    mapped = getattr(ip, "ipv4_mapped", None)
-    if mapped is not None:
-        ip = mapped
-    if not ip.is_global:
-        _deny(f"connection to non-public address {ip}")
+        return None
+    return getattr(ip, "ipv4_mapped", None) or ip
 
 
-def install(project_root: str | Path, plugin_file: str | Path) -> None:
-    """Arm the audit hook. ``project_root``/``plugin_file`` define the readable roots."""
+class _Egress:
+    """Which hosts a plugin may talk to.
+
+    ``allowed_hosts`` None = legacy plugin (any public address); ``[]`` = no network; ``["*"]`` = any public address;
+    otherwise only the listed names (``*.example.com`` matches subdomains). A name is resolved here once it is
+    allowed, so the connection that follows is accepted only for those addresses.
+    """
+
+    def __init__(self, allowed_hosts) -> None:
+        hosts = None if allowed_hosts is None else [str(h).lower() for h in allowed_hosts]
+        self.hosts = hosts or []
+        self.any_public = hosts is None or "*" in self.hosts
+        self.names: set[str] = set()
+        self.ips: set = set()
+
+    def _matches(self, host: str) -> bool:
+        return any(host == p or (p.startswith("*.") and host.endswith(p[1:]) and host != p[2:]) for p in self.hosts)
+
+    def check_name(self, host) -> None:
+        if self.any_public:
+            return
+        name = os.fsdecode(host).lower().rstrip(".") if host not in (None, "") else ""
+        if not name or not self._matches(name):
+            _deny(f"host '{name or host}' is not in the plugin's allowed_hosts")
+        self.names.add(name)
+
+    def _resolve_allowed(self) -> None:
+        import socket
+
+        for name in list(self.names):
+            try:
+                for info in socket.getaddrinfo(name, None):
+                    ip = _norm_ip(info[4][0])
+                    if ip is not None:
+                        self.ips.add(ip)
+            except OSError:
+                continue
+
+    def check_connect(self, address) -> None:
+        if not (isinstance(address, tuple) and address and isinstance(address[0], str)):
+            _deny("only network sockets are allowed")
+        ip = _norm_ip(address[0])
+        if ip is None:
+            _deny(f"connection to unresolved host '{address[0]}'")
+        if not ip.is_global:
+            _deny(f"connection to non-public address {ip}")
+        if self.any_public:
+            return
+        if ip not in self.ips and not self._matches(str(ip)):
+            self._resolve_allowed()
+            if ip not in self.ips:
+                _deny(f"connection to {ip}, which is not an allowed host")
+
+
+def install(project_root: str | Path, plugin_file: str | Path, allowed_hosts=None) -> None:
+    """Arm the audit hook. ``project_root``/``plugin_file`` define the readable roots; ``allowed_hosts`` the network."""
+    import socket  # noqa: F401 - loaded before the hook so the hook never has to import anything
+
+    egress = _Egress(allowed_hosts)
     sys.dont_write_bytecode = True  # imports must not write .pyc files
     prefixes = {sys.prefix, sys.base_prefix, sys.exec_prefix, getattr(sys, "base_exec_prefix", sys.prefix)}
     roots = tuple(sorted({
@@ -110,7 +161,12 @@ def install(project_root: str | Path, plugin_file: str | Path) -> None:
             if not (_under(resolved, roots) or resolved in import_dirs):
                 _deny(f"listing {path!s} (outside the plugin's roots)")
         elif event in ("socket.connect", "socket.sendto"):
-            _check_address(args[1] if len(args) > 1 else None)
+            egress.check_connect(args[1] if len(args) > 1 else None)
+        elif event in ("socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyname_ex"):
+            egress.check_name(args[0] if args else None)
+        elif event in ("socket.gethostbyaddr", "socket.getnameinfo"):
+            if not egress.any_public:
+                _deny("reverse DNS lookups are not allowed")
         elif event == "import":
             if args and str(args[0]).split(".", 1)[0] in _DENIED_IMPORTS:
                 _deny(f"import of {args[0]}")

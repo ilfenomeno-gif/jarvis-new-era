@@ -25,6 +25,7 @@ PLUGIN = {
     "name": "crypto_price_plugin",
     "description": "Current price of a cryptocurrency (BTC, ETH, SOL...) from the CoinGecko API.",
     "version": "1.0",
+    "allowed_hosts": ["api.coingecko.com"],
     "example": {"selftest": True},
     "parameters": {
         "type": "OBJECT",
@@ -335,6 +336,7 @@ PLUGIN = {
     "name": "headline_scraper_plugin",
     "description": "Extracts the h1 and h2 headlines of a web page (HTML given inline or fetched from a URL).",
     "version": "1.0",
+    "allowed_hosts": ["*"],
     "example": {"html": "<html><body><h1>Main <b>title</b></h1><p>x</p><h2>Second</h2><h3>skip</h3></body></html>", "limit": 5},
     "parameters": {
         "type": "OBJECT",

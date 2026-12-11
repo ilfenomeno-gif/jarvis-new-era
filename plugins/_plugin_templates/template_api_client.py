@@ -12,6 +12,7 @@ PLUGIN = {
     "description": "@@DESCRIPTION@@",
     "version": "@@VERSION@@",
     "requires_keys": "@@REQUIRES_KEYS@@",
+    "allowed_hosts": "@@ALLOWED_HOSTS@@",
     "example": {"selftest": True},
     "parameters": {
         "type": "OBJECT",

@@ -63,6 +63,7 @@ class PluginRecord:
     requires_keys: list = field(default_factory=list)   # API keys injected as parameters["_config"] (auto-generated only)
     host_info: bool = False   # injects a psutil snapshot as parameters["_system"] (auto-generated only)
     dependencies: list = field(default_factory=list)
+    allowed_hosts: list | None = None   # network hosts an auto-generated plugin may reach; None = legacy (any public)
     _loaded: bool = False
 
 
@@ -288,8 +289,8 @@ class PluginRegistry:
                         venv_py = plugin_deps.venv_python()
                         python = str(venv_py) if venv_py else None
                 try:
-                    return run_sandboxed(rec.file, parameters, timeout=timeout, python=python,
-                                         restricted=is_auto) or "Done."
+                    return run_sandboxed(rec.file, parameters, timeout=timeout, python=python, restricted=is_auto,
+                                         allowed_hosts=rec.allowed_hosts if is_auto else None) or "Done."
                 except SandboxTimeout:
                     self._logger(f"Plugin '{rec.name}' killed after {timeout:.0f}s watchdog timeout")
                     return f"Sir, Plugin execution timed out: '{rec.name}' was killed after {timeout:.0f}s."
@@ -451,6 +452,7 @@ def _validate_auto_generated(path: Path, known_plugins: frozenset | set | None =
         requires_keys=list(meta.get("requires_keys") or []),
         host_info=bool(meta.get("host_info")),
         dependencies=list(meta.get("dependencies") or []),
+        allowed_hosts=list(meta["allowed_hosts"]) if isinstance(meta.get("allowed_hosts"), list) else None,
     )
 
 

@@ -9,6 +9,7 @@ PLUGIN = {
     "description": "@@DESCRIPTION@@",
     "version": "@@VERSION@@",
     "dependencies": "@@DEPENDENCIES@@",
+    "allowed_hosts": "@@ALLOWED_HOSTS@@",
     "example": {"selftest": True},
     "parameters": {
         "type": "OBJECT",

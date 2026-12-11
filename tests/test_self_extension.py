@@ -21,6 +21,7 @@ WEATHER_PLUGIN = textwrap.dedent('''
     PLUGIN = {
         "name": "wttr_weather",
         "description": "Current weather for a city, read from wttr.in.",
+        "allowed_hosts": ["wttr.in"],
         "parameters": {
             "type": "OBJECT",
             "properties": {"city": {"type": "STRING", "description": "City name"}},
