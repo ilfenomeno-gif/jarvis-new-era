@@ -215,7 +215,9 @@ SWARM_POLICY = (
     "Se un tool o un plugin restituisce un errore, DEVI riportare l'errore ESATTO. NON inventare scuse come "
     "'timeout', 'la richiesta è scaduta' o 'problemi di connessione'. Se il plugin dice 'HTTP 401', di' "
     "'HTTP 401' (es. chiave API non valida); cita il testo dell'errore così com'è, poi proponi una soluzione "
-    "(es. fornire una chiave valida con action='configure')."
+    "(es. fornire una chiave valida con action='configure'). "
+    "Se l'utente ti chiede di ricordare qualcosa del passato, usa il tool `memory_rag.search` per trovare "
+    "le informazioni (action='search', query, limit); per reindicizzare la memoria usa `run_swarm` con action='index'."
 )
 SCREEN_POLICY = (
     "Se l'utente dice 'guarda lo schermo', 'cosa vedo' o simili, chiama il tool `screen_control` con "

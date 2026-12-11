@@ -232,6 +232,7 @@ class Supervisor(PlannerMixin, OrchestratorMixin, SynthesizerMixin, ResilienceMi
         max_retries: int | None = None,
         max_revisions: int = 1,
         chrome=None,
+        rag_memory: bool = True,
     ) -> None:
         self.sandbox = sandbox or FsSandbox()
         self.root = Path(self.sandbox.roots[0])
@@ -262,6 +263,9 @@ class Supervisor(PlannerMixin, OrchestratorMixin, SynthesizerMixin, ResilienceMi
         self._max_calls: int | None = None
         self.on_missing_key: Callable[[str, str], None] | None = None  # asked once per missing API key
         self._asked_keys: set[str] = set()
+        self.rag_memory = rag_memory  # inject "Memoria passata" (plugins.memory_rag) into sub-agent prompts
+        self._rag_cache: dict[tuple[str, str], str] = {}
+        self._rag_lock = threading.Lock()
         self._degraded = False  # every provider failed: further retries cannot help
 
     # -- helpers ------------------------------------------------------------
@@ -788,6 +792,22 @@ class Supervisor(PlannerMixin, OrchestratorMixin, SynthesizerMixin, ResilienceMi
         except Exception:  # noqa: BLE001 - memory is a hint, never a failure source
             return ""
 
+    def _rag_context(self, project: str, goal: str) -> str:
+        """Long-term memory (RAG) lookup by the run goal; computed once per (project, goal) and best-effort."""
+        goal = str(goal or "").strip()
+        if not goal or not self.rag_memory:
+            return ""
+        key = (project, goal)
+        with self._rag_lock:
+            if key not in self._rag_cache:
+                try:
+                    from plugins import memory_rag
+
+                    self._rag_cache[key] = memory_rag.recall(goal, workspace=self.root)
+                except Exception:  # noqa: BLE001 - memory is a hint, never a failure source
+                    self._rag_cache[key] = ""
+            return self._rag_cache[key]
+
     # -- public API -----------------------------------------------------------------------
     def delegate(self, role: str, task: str, context_refs=(), project: str = "adhoc", run: dict | None = None,
                  branches: int = 1, _after_step: Callable[[dict, dict], None] | None = None) -> dict:
@@ -816,7 +836,8 @@ class Supervisor(PlannerMixin, OrchestratorMixin, SynthesizerMixin, ResilienceMi
         before_files = set(run["files"])
         before_skipped = set(run.get("skipped", []))
         before_sources = set(run["sources"])
-        context = "\n\n".join(c for c in (self._build_context(context_refs, project), self._recall_context(str(task))) if c)
+        rag = self._rag_context(project, folder_plan.get("goal") or task)
+        context = "\n\n".join(c for c in (self._build_context(context_refs, project), self._recall_context(str(task)), rag) if c)
         branches = max(1, min(int(branches or 1), _MAX_BRANCHES))
         if branches > 1 and spec.name not in _BRANCH_ROLES:
             branches = 1  # implementer/browser have side effects that cannot be explored in parallel

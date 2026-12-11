@@ -46,6 +46,7 @@ DEFAULT_BLOCKED_PATTERNS: tuple[str, ...] = (
     ".reports",
     ".tmp",  # per-task partial outputs of parallel swarm runs
     ".screen",  # desktop screenshots are private to the Gemini Live session
+    ".memory",  # vector index of the long-term memory (plugins.memory_rag)
 )
 DEFAULT_MAX_FILE_SIZE_MB = 2.0
 DEFAULT_MAX_FILES_PER_CALL = 200

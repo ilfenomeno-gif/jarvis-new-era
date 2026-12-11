@@ -25,7 +25,7 @@ PLUGIN = {
     "description": (
         "Start the multi-agent supervisor (researcher/architect/implementer/reviewer/browser) in background on a goal. "
         "Returns at once; the user is notified with the report path when done. Projects live in "
-        "workspace/Projects/<date>_<project_name>/. action='index' rebuilds workspace/INDEX.md. "
+        "workspace/Projects/<date>_<project_name>/. action='index' rebuilds workspace/INDEX.md and re-indexes the long-term memory. "
         "action='status' reports running tasks (count, elapsed seconds, progress %, current step) or the last 3 finished. "
         "action='parallel' runs several independent tasks at the same time (one thread each, max 2 model calls at once) "
         "and merges them into final_report.md: pass `tasks`. action='resume' continues a task interrupted by a crash "
@@ -34,7 +34,7 @@ PLUGIN = {
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "description": "start (default) | parallel (same job on several items at once) | status (running tasks) | resume (continue an orphaned/interrupted project_name) | index (rebuild workspace/INDEX.md)"},
+            "action": {"type": "STRING", "description": "start (default) | parallel (same job on several items at once) | status (running tasks) | resume (continue an orphaned/interrupted project_name) | index (rebuild workspace/INDEX.md and the memory_rag index)"},
             "goal": {"type": "STRING", "description": "The objective to achieve."},
             "tasks": {
                 "type": "ARRAY",
@@ -186,8 +186,16 @@ def _worker(sup, goal: str, project: str, steps: list[dict], limits: dict, playe
 
 
 def _index() -> str:
-    path = _layout.update_index(FsSandbox().roots[0])
-    return _json({"ok": True, "index": str(path)})
+    root = FsSandbox().roots[0]
+    path = _layout.update_index(root)
+    out = {"ok": True, "index": str(path)}
+    try:  # long-term memory (RAG): action='index' also forces a full re-index; never fails the INDEX.md rebuild
+        from plugins import memory_rag
+
+        out["memory"] = memory_rag.index(workspace=Path(root), force=True)
+    except Exception as exc:  # noqa: BLE001
+        out["memory"] = {"ok": False, "error": str(exc)}
+    return _json(out)
 
 
 # -- status monitor ---------------------------------------------------------------------------
