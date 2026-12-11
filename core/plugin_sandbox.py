@@ -22,6 +22,8 @@ from contextlib import suppress
 from pathlib import Path
 
 DEFAULT_TIMEOUT_SEC = 30.0
+# Model-written plugins get a much shorter leash: the watchdog kills the worker process after this many seconds.
+AUTO_GENERATED_TIMEOUT_SEC = 10.0
 MAX_OUTPUT_CHARS = 4000
 _MAX_LINE_BYTES = 1_000_000
 _MAX_STDERR_BYTES = 64_000
@@ -48,6 +50,10 @@ _ALLOWED_ENV_KEYS = (
 
 class SandboxError(RuntimeError):
     pass
+
+
+class SandboxTimeout(SandboxError):
+    """The worker process exceeded its time budget and was killed."""
 
 
 def _worker_python() -> str:
@@ -246,7 +252,7 @@ def run_sandboxed(
                 proc.kill()
                 with suppress(Exception):
                     proc.wait(timeout=2.0)
-                raise SandboxError(f"plugin timed out after {timeout:.0f}s")
+                raise SandboxTimeout(f"plugin timed out after {timeout:.0f}s")
             if stdout_box.get("overflow"):
                 proc.kill()
                 with suppress(Exception):

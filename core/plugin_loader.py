@@ -271,9 +271,15 @@ class PluginRegistry:
                 # Run in a separate process over declarative JSON IPC. The
                 # plugin module is never imported here; player/session_memory
                 # (live Qt objects) do not cross the process boundary.
-                from core.plugin_sandbox import SandboxError, run_sandboxed
+                from core import plugin_sandbox
+                from core.plugin_sandbox import SandboxError, SandboxTimeout, run_sandboxed
+                timeout = (plugin_sandbox.AUTO_GENERATED_TIMEOUT_SEC if rec.name in self._auto_names
+                           else plugin_sandbox.DEFAULT_TIMEOUT_SEC)
                 try:
-                    return run_sandboxed(rec.file, parameters) or "Done."
+                    return run_sandboxed(rec.file, parameters, timeout=timeout) or "Done."
+                except SandboxTimeout:
+                    self._logger(f"Plugin '{rec.name}' killed after {timeout:.0f}s watchdog timeout")
+                    return f"Sir, Plugin execution timed out: '{rec.name}' was killed after {timeout:.0f}s."
                 except SandboxError as exc:
                     self._logger(f"Plugin '{rec.name}' sandbox error: {exc}")
                     return f"Sir, the '{rec.name}' plugin failed: {exc}"
@@ -420,6 +426,18 @@ def _call_run(run_fn, parameters, player, session_memory):
     if has_var_kw or "session_memory" in sig.parameters:
         kwargs["session_memory"] = session_memory
     return run_fn(parameters, **kwargs)
+
+
+def _is_helper_module(path: Path) -> bool:
+    """A module with a top-level ``PLUGIN_HELPER = True`` is shared code (not a tool) and is skipped by discovery."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, ValueError):
+        return False
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "PLUGIN_HELPER" for t in stmt.targets):
+            return isinstance(stmt.value, ast.Constant) and stmt.value.value is True
+    return False
 
 
 def _extract_plugin_ast(path: Path) -> tuple[dict | None, bool, str | None]:
@@ -632,7 +650,7 @@ def discover_plugins(
                     sandboxed=bool(cached.get("sandboxed", True)),
                     _loaded=False,
                 )
-            elif kind == "dir_no_manifest":
+            elif kind == "dir_no_manifest" or (kind == "py" and _is_helper_module(path)):
                 cache_misses += 1
                 new_cache[cache_key] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "skip": True}
                 continue

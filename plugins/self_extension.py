@@ -50,6 +50,7 @@ PLUGIN = {
 }
 
 SPOKEN_NOTICE = "Signore, ho creato un nuovo plugin per risolvere questo problema. Lo sto caricando in modo sicuro."
+TIMEOUT_MARKER = "Plugin execution timed out"  # text PluginRegistry.run returns when the watchdog killed the plugin
 WORKSPACE = get_writable_path() / "workspace"
 
 
@@ -191,6 +192,9 @@ def _call_plugin(name: str, arguments_json) -> dict:
         return {"ok": False, "error": "arguments_json must be a JSON object."}
     output = registry.run(name, arguments)
     _audit("called", name, arguments=str(arguments)[:300])
+    if TIMEOUT_MARKER in str(output):
+        _audit("killed", name, reason="watchdog timeout")
+        return {"ok": False, "plugin": name, "error": "Plugin execution timed out"}
     return {"ok": True, "plugin": name, "result": output}
 
 

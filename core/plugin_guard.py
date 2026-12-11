@@ -20,10 +20,12 @@ DANGEROUS_MODULES = frozenset({
     "smtplib", "ftplib", "telnetlib", "http.server", "socketserver", "code", "codeop", "runpy", "pkgutil",
     "inspect", "gc", "winreg", "msvcrt", "asyncio", "concurrent", "posix", "nt", "fileinput", "zipfile",
     "tarfile", "sqlite3", "requests", "httpx", "paramiko",
+    # Timing/threading primitives are banned so generated code cannot sleep, spawn workers or fight the watchdog.
+    "time", "_thread", "sched", "timeit",
 })
 # Roots of modules a generated plugin may import (urllib instead of requests: no extra dependency).
 ALLOWED_MODULES = frozenset({
-    "json", "re", "math", "cmath", "datetime", "time", "calendar", "zoneinfo", "urllib", "html", "xml",
+    "json", "re", "math", "cmath", "datetime", "calendar", "zoneinfo", "urllib", "html", "xml",
     "collections", "itertools", "functools", "operator", "string", "textwrap", "decimal", "fractions",
     "statistics", "random", "hashlib", "hmac", "base64", "binascii", "uuid", "typing", "dataclasses",
     "enum", "difflib", "unicodedata", "csv", "numbers", "copy", "heapq", "bisect", "locale", "__future__",

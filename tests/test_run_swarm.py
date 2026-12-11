@@ -397,6 +397,16 @@ def test_plugin_say_injects_on_the_live_loop_thread_with_send_client_content(mon
         loop.close()
 
 
+def test_swarm_policy_forces_the_tool_call_and_the_claim_check_flags_missing_calls():
+    assert "DEVI GENERARE LA CHIAMATA AL TOOL NEL TUO TURNO DI RISPOSTA" in main.SWARM_POLICY
+    claim = "Certo, ho avviato il task in background."
+    assert main.swarm_claim_without_call("usa il supervisore per cercare X", claim, set())
+    assert main.swarm_claim_without_call("fai tre ricerche in parallelo", claim, {"web_search"})
+    assert not main.swarm_claim_without_call("usa il supervisore per cercare X", claim, {"run_swarm"})
+    assert not main.swarm_claim_without_call("che ore sono", claim, set())
+    assert not main.swarm_claim_without_call("usa il supervisore", "Cosa devo cercare?", set())
+
+
 def test_plugin_say_drops_chrome_ban_failures_before_touching_the_audio_loop():
     class ExplodingLoop:
         def __getattr__(self, name):

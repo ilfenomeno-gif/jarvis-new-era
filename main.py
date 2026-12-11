@@ -179,6 +179,11 @@ API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
 PROMPT_PATH     = BASE_DIR / "core" / "prompt.txt"
 PLUGIN_SAY_GAP_S = 0.5  # pause between two spoken plugin notices (e.g. swarms finishing together)
 SWARM_POLICY = (
+    "REGOLA CATEGORICA: QUANDO L'UTENTE CHIEDE DI USARE IL SUPERVISORE O DI FARE UNA RICERCA, DEVI "
+    "CHIAMARE IMMEDIATAMENTE IL TOOL `run_swarm` (O `run_swarm` CON `action='parallel'`). NON LIMITARTI "
+    "A DIRE CHE LO FARAI. DEVI GENERARE LA CHIAMATA AL TOOL NEL TUO TURNO DI RISPOSTA. "
+    "NON DIRE MAI \"HO AVVIATO IL TASK\" SE NON HAI APPENA GENERATO LA CHIAMATA A `run_swarm` IN QUESTO "
+    "STESSO TURNO: SENZA CHIAMATA AL TOOL NESSUN TASK È PARTITO. "
     "Se l'utente chiede di fare una ricerca approfondita, creare progetti complessi o usare un "
     "supervisore, NON usare i tuoi worker nativi. Usa invece il tool `run_swarm` passando "
     "l'obiettivo (goal), il nome della cartella (project_name) e, se serve, i ruoli (roles; default "
@@ -187,8 +192,8 @@ SWARM_POLICY = (
     "architect (per progettare), browser (per navigare e usare lo schermo), prompt_engineer (per "
     "scrivere prompt), plugin_writer (per scrivere nuovi plugin Python). NON inventare altri ruoli come 'writer', 'critic', 'planner' o 'supervisor': "
     "per scrivere o salvare file usa 'implementer', per criticare/controllare usa 'reviewer'; nel "
-    "dubbio ometti `roles` e vale il default. Il tool parte in background e risponde subito: dì all'utente "
-    "che il task è stato avviato; riceverai una notifica con il percorso del report al termine. "
+    "    dubbio ometti `roles` e vale il default. Il tool parte in background e risponde subito: SOLO DOPO "
+        "aver chiamato il tool e ricevuto la sua risposta dì all'utente che il task è stato avviato; riceverai una notifica con il percorso del report al termine. "
     "Il ruolo 'supervisor' non è un worker nativo di delegate_task. "
     "Se l'utente chiede lo stato dei task o cosa stai facendo, usa il tool `run_swarm` con "
     "`action='status'` per dargli le informazioni precise (task attivi, tempo trascorso, percentuale, "
@@ -517,6 +522,23 @@ def _clean_transcript(text: str) -> str:
     text = _CTRL_RE.sub("", text)
     text = re.sub(r"[\x00-\x08\x0b-\x1f]", "", text)
     return text.strip()
+
+
+_SWARM_REQUEST_RE = re.compile(r"\b(?:supervisor\w*|parallel\w*|swarm)\b", re.IGNORECASE)
+_SWARM_CLAIM_RE = re.compile(
+    r"\b(?:ho|abbiamo)\s+(?:già\s+)?(?:avviato|lanciato|iniziato|fatto\s+partire)\b"
+    r"|\b(?:task|swarm|supervisore|ricerca)\b[^.!?]{0,40}\b(?:è\s+stat[oa]|sono\s+stat[ei])\s+(?:avviat|lanciat)",
+    re.IGNORECASE,
+)
+
+
+def swarm_claim_without_call(user_text: str, reply_text: str, tools_called) -> bool:
+    """True when the user asked for the supervisor/parallel work, Gemini said it started it, but run_swarm was never called."""
+    return bool(
+        _SWARM_REQUEST_RE.search(user_text or "")
+        and _SWARM_CLAIM_RE.search(reply_text or "")
+        and "run_swarm" not in set(tools_called or ())
+    )
 
 
 def _deduplicate_repeated_utterances(text: str) -> str:

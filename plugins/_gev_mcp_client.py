@@ -241,6 +241,15 @@ class McpStdioClient:
             process.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
             process.stdin.flush()
 
+    def kill(self) -> None:
+        """Hard-kill the child process (used by the gateway watchdog); pending requests fail as the pipes close."""
+        process = self._process
+        if process is not None and process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+
     def stop(self) -> None:
         process = self._process
         self._process = None

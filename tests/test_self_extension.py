@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import textwrap
+import time
 
 import pytest
 
@@ -219,6 +220,38 @@ def test_weather_plugin_example_passes_validation_and_is_visible_to_gemini(env):
     slim = tool_slim.slim_declarations(declarations, registry.auto_generated_names())
     assert "wttr_weather" in {d["name"] for d in slim}
     assert "wttr_weather" not in {d["name"] for d in tool_slim.slim_declarations(declarations)}
+
+
+def test_timing_and_threading_imports_are_rejected(env):
+    for module in ("time", "threading", "_thread"):
+        code = f"import {module}\n" + _greeter("sleeper")
+        out = _create("sleeper", code)
+        assert out["ok"] is False and any(f"dangerous import '{module}'" in e for e in out["errors"]), out
+
+
+def test_infinite_loop_plugin_is_killed_by_the_watchdog(env, monkeypatch):
+    from core import plugin_sandbox
+
+    registry, _auto_dir, log = env
+    spin = textwrap.dedent('''
+        PLUGIN = {"name": "spinner", "description": "never returns", "parameters": {"type": "OBJECT", "properties": {}}}
+
+
+        def run(parameters):
+            while True:
+                pass
+    ''')
+    assert _create("spinner", spin)["ok"]  # the AST guard cannot see an infinite loop
+    assert plugin_sandbox.AUTO_GENERATED_TIMEOUT_SEC == 10.0
+    monkeypatch.setattr(plugin_sandbox, "AUTO_GENERATED_TIMEOUT_SEC", 1.5)  # same code path, shorter wait
+    started = time.monotonic()
+    called = json.loads(self_extension.run({"action": "call_plugin", "plugin_name": "spinner", "arguments_json": "{}"}))
+    assert called == {"ok": False, "plugin": "spinner", "error": "Plugin execution timed out"}
+    assert time.monotonic() - started < 15  # Jarvis is not blocked
+    assert "Plugin execution timed out" in registry.run("spinner", {})
+    assert "killed" in [e["event"] for e in _audit_events(log)]
+    assert _create("greeter", _greeter())["ok"]
+    assert "hello jarvis" in registry.run("greeter", {"who": "jarvis"})  # the registry still works afterwards
 
 
 def test_self_extension_is_wired_into_prompt_tools_and_roles():

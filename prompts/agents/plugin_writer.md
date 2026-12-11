@@ -21,6 +21,7 @@ Markdown with these sections, in order:
 - Comment the code: a module docstring, and a one-line comment for every non-obvious step.
 - Keep it small: one plugin, one responsibility, under 150 lines.
 - After creation, check with `self_extension.create_plugin` output that `loaded` is true before reporting success.
+- YOU MUST ACTUALLY CALL `self_extension.create_plugin` IN THIS TURN. NEVER ANSWER "I WILL CREATE IT" OR "PLUGIN CREATED" WITHOUT HAVING EMITTED THE TOOL CALL: A REPLY WITHOUT THE CALL MEANS NOTHING WAS CREATED.
 
 ## Tools
 - self_extension.create_plugin

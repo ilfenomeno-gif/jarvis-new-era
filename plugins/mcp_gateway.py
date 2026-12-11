@@ -69,6 +69,17 @@ _lock = threading.Lock()
 # concurrent requests, so parallel swarm tasks take turns instead of hitting the same session together.
 _server_locks: dict[str, threading.Lock] = {}
 QUEUE_TIMEOUT_S = 30.0
+# Global budget for ONE gateway session (start + handshake + call): when it expires the child process is killed
+# (proc.kill()) and the server lock is released, so a frozen Chrome/Playwright can never block Jarvis.
+SESSION_TIMEOUT_S = 60.0
+MAX_ACTIVE_SERVERS = 2  # each MCP server is a separate process (node, browser...): cap them to protect RAM
+LIMIT_REACHED_MESSAGE = "Limite di server MCP attivi raggiunto"
+
+
+class McpServerLimitError(RuntimeError):
+    def __init__(self, active: list[str]) -> None:
+        self.active = list(active)
+        super().__init__(f"{LIMIT_REACHED_MESSAGE} (max {MAX_ACTIVE_SERVERS}: {', '.join(self.active)})")
 
 
 CHROME_SERVER = "chrome-devtools"
@@ -110,6 +121,75 @@ def _server_access(name: str, cfg: dict):
         yield
     finally:
         lock.release()
+
+
+_session = threading.local()  # the watchdog of the gateway session running in this thread
+
+
+class _SessionWatchdog:
+    """Kills the server process when one gateway session outlives its time budget."""
+
+    def __init__(self, name: str, timeout: float) -> None:
+        self.name = name
+        self.timeout = timeout
+        self.client: McpStdioClient | None = None
+        self.fired = False
+        self._timer = threading.Timer(timeout, self._fire)
+        self._timer.daemon = True
+
+    def start(self) -> None:
+        self._timer.start()
+
+    def cancel(self) -> None:
+        self._timer.cancel()
+
+    def _fire(self) -> None:
+        self.fired = True
+        client = self.client
+        if client is not None:
+            client.kill()
+
+
+def _discard(name: str, client: McpStdioClient | None) -> None:
+    """Forget (and fully stop) a server whose process was killed, so the next call starts a clean one."""
+    with _lock:
+        if client is not None and _clients.get(name) is client:
+            del _clients[name]
+    if client is not None:
+        try:
+            client.stop()
+        except Exception:
+            pass
+
+
+@contextlib.contextmanager
+def _session_watchdog(name: str, cfg: dict):
+    """Bound the whole session (start, handshake, call) by SESSION_TIMEOUT_S.
+
+    Runs INSIDE ``_server_access``: when the block ends the per-server lock is released by its ``finally``, even
+    after the child process had to be killed. A request timeout from the client also kills the hung process.
+    """
+    try:
+        timeout = float(cfg.get("session_timeout_seconds", SESSION_TIMEOUT_S))
+    except (TypeError, ValueError):
+        timeout = SESSION_TIMEOUT_S
+    watchdog = _SessionWatchdog(name, max(0.05, timeout))
+    watchdog.start()
+    _session.watchdog = watchdog
+    try:
+        yield watchdog
+    except BaseException as exc:
+        if watchdog.fired or isinstance(exc, TimeoutError):
+            if watchdog.client is not None:
+                watchdog.client.kill()
+            _discard(name, watchdog.client)
+            raise TimeoutError(
+                f"MCP server '{name}' did not answer within {timeout:g}s: its process was killed and the lock released"
+            ) from exc
+        raise
+    finally:
+        _session.watchdog = None
+        watchdog.cancel()
 
 
 def close_all() -> None:
@@ -156,17 +236,25 @@ def _load_servers() -> dict[str, dict]:
 
 
 def _client_for(name: str, cfg: dict, logger) -> McpStdioClient:
+    watchdog = getattr(_session, "watchdog", None)
     with _lock:
         client = _clients.get(name)
         if client is None or not client.is_running:
+            active = [n for n, c in _clients.items() if n != name and c.is_running]
+            if len(active) >= MAX_ACTIVE_SERVERS:
+                raise McpServerLimitError(active)
             client = McpStdioClient(
                 list(cfg["command"]),
                 BASE_DIR,
                 logger,
                 request_timeout=float(cfg.get("timeout_seconds", 60)),
             )
+            if watchdog is not None:
+                watchdog.client = client  # a handshake that hangs can already be killed
             client.start()
             _clients[name] = client
+        if watchdog is not None:
+            watchdog.client = client
         return client
 
 
@@ -306,7 +394,7 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
             if cfg is None:
                 return f"Sir, MCP server '{name}' is not configured or not enabled."
             allowed = set(cfg.get("allowed_tools") or [])
-            with _server_access(name, cfg):
+            with _server_access(name, cfg), _session_watchdog(name, cfg):
                 client = _client_for(name, cfg, log)
                 tools = list(client.tools)
             return "; ".join(
@@ -336,7 +424,7 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
         if not isinstance(arguments, dict):
             return "Sir, arguments_json must be a JSON object."
 
-        with _server_access(name, cfg):
+        with _server_access(name, cfg), _session_watchdog(name, cfg):
             client = _client_for(name, cfg, log)
             known = {t.get("name") for t in client.tools}
             if tool not in known:
@@ -348,6 +436,9 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
         return result
     except json.JSONDecodeError:
         return "Sir, arguments_json is not valid JSON."
+    except McpServerLimitError as exc:
+        return (f"Sir, {exc}. Chiudi un server con action='close' prima di avviarne un altro, "
+                "oppure attendi che finisca il task in corso.")
     except (McpClientError, TimeoutError, OSError) as exc:
         return f"Sir, MCP call failed: {exc}"
     except Exception as exc:

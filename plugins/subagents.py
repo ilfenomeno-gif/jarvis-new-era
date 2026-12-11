@@ -18,20 +18,29 @@ import contextlib
 import json
 import os
 import re
-import shutil
 import tempfile
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 
 from plugins import _agent_llm
 from plugins import _workspace_layout as _layout
 from plugins._agent_safety import frame
+# Facade: the supervisor is split across these modules; every name is re-exported here for existing callers.
+from plugins._subagent_core import (  # noqa: F401
+    TEAMS, Interrupted, Role, _PROJECT_RE, _URL_RE, _WRITE_GOAL_RE, _extract_json, _now, _slug,
+)
 from plugins.fs_sandbox import FsSandbox
+from plugins.orchestrator import (  # noqa: F401
+    MAX_LLM_CONCURRENCY, OrchestratorMixin, _MAX_PARALLEL_TASKS, _MAX_PARALLEL_WORKERS, _PARALLEL_UNSAFE_ROLES,
+)
+from plugins.planner import PlannerMixin
+from plugins.synthesizer import (  # noqa: F401
+    SynthesizerMixin, _APOLOGY_LINE, _PLACEHOLDER_URL_LINE, _SYNTH_EXCERPT_CHARS, _SYNTH_ROLES, _clean_report_text,
+)
 
 from core.paths import get_base_path, get_writable_path
 
@@ -43,37 +52,12 @@ _ROLE_TOOL_STEPS = {"browser": 14}  # browsing needs navigate + snapshot + click
 _MAX_TOOL_RESULT_CHARS = 6000
 _MAX_CONTEXT_CHARS = 4000
 _MAX_BRANCHES = 4
-_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-_URL_RE = re.compile(r"https?://[^\s)>\]\"'`]+")
 # Roles whose output is prose (no side effects): safe to critique and rewrite or to branch.
 _REFLECT_ROLES = {"researcher", "architect", "prompt_engineer"}
 _BRANCH_ROLES = _REFLECT_ROLES | {"reviewer"}
-# Swarm mode: at most this many model calls run at once across every parallel task (Ollama / API rate limits).
-MAX_LLM_CONCURRENCY = 2
+# Global semaphore for model calls across every parallel task; sized by orchestrator.MAX_LLM_CONCURRENCY.
 _LLM_SLOTS = threading.Semaphore(MAX_LLM_CONCURRENCY)
 _SLOT_POLL_S = 0.2  # a task waiting for a slot still notices a stop request
-_MAX_PARALLEL_TASKS = 8
-_MAX_PARALLEL_WORKERS = 4
-# The browser/desktop is one shared physical resource: two agents driving it at once would fight over it.
-_PARALLEL_UNSAFE_ROLES = {"browser"}
-_SYNTH_EXCERPT_CHARS = 2500
-_SYNTH_ROLES = ("architect", "implementer")
-# Reserved placeholder domains are never a real source: a synthesized line citing one is a hallucination.
-_PLACEHOLDER_URL_LINE = re.compile(r"(?im)^.*\bexample\.(?:com|org|net)\b.*(?:\r?\n|$)")
-# Model excuses (English and Italian) are noise, not findings.
-_APOLOGY_LINE = re.compile(
-    r"(?im)^[ \t>*_-]*(?:i['’]?m sorry|i am sorry|sorry,|i apologi[sz]e|my apologies|unfortunately,? i (?:was|am|could|can)|"
-    r"as an ai\b|i (?:cannot|can['’]?t|could not|couldn['’]?t) (?:access|browse|read|retrieve|provide)|"
-    r"mi dispiace|scusa(?:te|mi)?\b|purtroppo non (?:posso|sono riuscit)).*(?:\r?\n|$)")
-
-
-def _clean_report_text(text: str) -> str:
-    return _APOLOGY_LINE.sub("", _PLACEHOLDER_URL_LINE.sub("", text))
-# Sub-supervisor teams for hierarchical delegation: a team step is expanded into its own plan.
-TEAMS: dict[str, tuple[str, ...]] = {
-    "research": ("researcher", "browser"),
-    "code": ("architect", "implementer", "reviewer"),
-}
 
 PLUGIN = {
     "name": "subagents",
@@ -152,21 +136,11 @@ _APPEND_HINT = (
     "(or an earlier phase wrote it) call fs_sandbox.append_file with the same path and only the new content; "
     "use fs_sandbox.write_file only to create the file the first time. Keep the earlier text intact."
 )
-_WRITE_GOAL_RE = re.compile(
-    r"\b(scriv\w*|salv(?:a|are|ami|ato)|crea(?:re)?\s+(?:un\s+|il\s+|dei\s+)?files?|genera(?:re)?\s+(?:un\s+|il\s+)?file"
-    r"|write|save|create\s+(?:a\s+|the\s+)?files?)\b", re.I)
 _CAPTURE_TOOL_HINTS = ("screenshot", "pdf")
 _MIME_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif", "application/pdf": "pdf"}
 _EXT_ALIASES = {"jpeg": "jpg"}
 _MAX_CAPTURES = 5
 _AUTO_SAVED = "auto-saved by supervisor"
-
-
-@dataclass(frozen=True)
-class Role:
-    name: str
-    prompt: str
-    tools: tuple[str, ...]
 
 
 def load_roles(directory: Path = ROLES_DIR) -> dict[str, Role]:
@@ -238,35 +212,9 @@ def restrict_role(role: Role, *texts: str) -> Role:
     return replace(role, tools=tools, prompt=role.prompt + _BROWSER_BAN_NOTE)
 
 
-def _slug(value: str) -> str:
-    value = str(value or "").strip() or "adhoc"
-    if not _PROJECT_RE.match(value):
-        raise ValueError("project must match [A-Za-z0-9][A-Za-z0-9_-]{0,63}")
-    return value
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _extract_json(text: str) -> dict | None:
-    """First JSON object in ``text`` (models often wrap it in prose or fences)."""
-    decoder = json.JSONDecoder()
-    for match in re.finditer(r"\{", text):
-        try:
-            value, _ = decoder.raw_decode(text[match.start():])
-        except ValueError:
-            continue
-        if isinstance(value, dict):
-            return value
-    return None
-
-
-class Interrupted(Exception):
-    """Raised between model calls when a stop was requested or a budget is spent."""
-
-
-class Supervisor:
+class Supervisor(PlannerMixin, OrchestratorMixin, SynthesizerMixin):
+    """Facade: state, model calls, tool execution and delegation live here; planning (``plugins.planner``),
+    parallel/sequential execution (``plugins.orchestrator``) and reporting (``plugins.synthesizer``) are mixins."""
     def __init__(
         self,
         sandbox: FsSandbox | None = None,
@@ -899,556 +847,8 @@ class Supervisor:
             pass
 
     # -- long runs ------------------------------------------------------------------------
-    DEFAULT_PIPELINE = ("researcher", "architect", "implementer", "reviewer")
-
     def stop(self) -> None:
         self._stop.set()
-
-    def _plan_steps(self, goal: str, roles: tuple[str, ...] | None = None) -> list[dict]:
-        """Plan-and-Execute: ask the supervisor model for the whole step list up front.
-
-        ``roles`` restricts the plan to one team (hierarchical sub-supervisor). Steps may also be
-        ``{"team": ..., "task": ...}`` which are expanded into their own sub-plan when reached.
-        """
-        allowed = tuple(r for r in (roles or tuple(self.roles)) if r in self.roles)
-        teams = {} if roles else {n: tuple(r for r in rs if r in self.roles) for n, rs in TEAMS.items()}
-        teams = {n: rs for n, rs in teams.items() if rs}
-        provider = self._provider("supervisor")
-        steps: list[dict] = []
-        if provider is not None:
-            team_hint = (
-                " For a large independent chunk you may delegate to a team instead: "
-                '{"team":"<team>","task":"<task>"}. Teams: ' + ", ".join(f"{n} ({', '.join(rs)})" for n, rs in teams.items()) + "."
-                if teams else ""
-            )
-            try:
-                reply = provider.chat([
-                    {"role": "system", "content": "Split the goal into 2-8 ordered steps. Include only the roles the goal "
-                     "really needs (skip research for well-known tasks, skip the architect for trivial ones). "
-                     "If the goal asks to write/save/create a file the implementer step is mandatory. If it asks to read the "
-                     "browser, the active page or Chrome, give that step to the researcher (it uses chrome_reader.read_active_page, not web search). "
-                     'Reply ONLY with JSON '
-                     '{"steps":[{"role":"<role>","task":"<task>"}]}. Roles: ' + ", ".join(sorted(allowed)) + "." + team_hint},
-                    {"role": "user", "content": goal},
-                ])
-                self._count_call()
-                data = _extract_json(reply) or {}
-                for item in data.get("steps", []):
-                    if not isinstance(item, dict) or not str(item.get("task", "")).strip():
-                        continue
-                    if item.get("role") in allowed:
-                        steps.append({"role": item["role"], "task": str(item["task"])[:500]})
-                    elif item.get("team") in teams:
-                        steps.append({"team": item["team"], "task": str(item["task"])[:500]})
-            except _agent_llm.ProviderError:
-                steps = []
-        if steps:
-            return self._ensure_implementer(goal, steps, allowed)
-        fallback = roles if roles else self.DEFAULT_PIPELINE
-        return [{"role": r, "task": f"{r} step for: {goal}"} for r in fallback if r in self.roles]
-
-    @staticmethod
-    def goal_requires_output(goal: str) -> bool:
-        return bool(_WRITE_GOAL_RE.search(_URL_RE.sub(" ", str(goal or ""))))
-
-    def _ensure_implementer(self, goal: str, steps: list[dict], allowed: tuple[str, ...]) -> list[dict]:
-        """A goal that asks to write/save a file always gets an implementer step; the planner cannot skip it."""
-        if "implementer" not in allowed or not self.goal_requires_output(goal):
-            return steps
-        if any(s.get("role") == "implementer" for s in steps):
-            return steps
-        if any("implementer" in TEAMS.get(s.get("team"), ()) for s in steps):
-            return steps  # enforced again when that team step is expanded
-        position = next((i for i, s in enumerate(steps) if s.get("role") == "reviewer"), len(steps))
-        steps.insert(position, {
-            "role": "implementer",
-            "task": ("Write the file(s) the goal asks for with fs_sandbox.write_file, using the findings of the previous "
-                     f"steps. Goal: {goal}")[:500],
-        })
-        return steps
-
-    def start(self, goal: str, project: str, steps: list[dict] | None = None,
-              max_steps: int = 12, max_model_calls: int = 60, kind: str | None = None) -> dict:
-        """Create (or restart) a plan queue for ``goal`` and run it.
-
-        ``kind`` ('code' | 'research') picks the folder layout; by default it is detected from the goal.
-        """
-        project = _slug(project)
-        self._calls_total = 0
-        plan = self.load_plan(project)
-        plan.update(goal=str(goal)[:1000], status="running", steps=[], queue=[], revisions=0, started=_now())
-        # Only a supervisor-made plan is held to the "file really written" check; explicit steps are the caller's choice.
-        plan["enforce_output"] = not steps and self.goal_requires_output(goal)
-        plan["queue"] = [s for s in (steps or self._plan_steps(goal)) if s.get("role") in self.roles or s.get("team") in TEAMS]
-        plan["model_calls"] = self._calls_total
-        queued = [s.get("role") or f"team:{s.get('team')}" for s in plan["queue"]]
-        self._assign_folder(plan, str(goal), queued, kind, legacy_ok=False)
-        self.save_plan(plan)
-        return self._execute(project, max_steps, max_model_calls)
-
-    def resume(self, project: str, max_steps: int = 12, max_model_calls: int = 60) -> dict:
-        """Continue from the checkpoint: finished steps are kept, the queue is replayed."""
-        project = _slug(project)
-        plan = self.load_plan(project)
-        if plan.get("status") == "new":
-            return {"ok": False, "error": f"no plan for project '{project}'"}
-        self._calls_total = int(plan.get("model_calls", 0))
-        return self._execute(project, max_steps, max_model_calls)
-
-    # -- swarm mode: independent tasks in parallel ------------------------------------------
-    def normalize_parallel_tasks(self, tasks) -> list[dict]:
-        """Validate ``tasks`` (list of ``{role, task}``, bare strings or a JSON string) into clean dicts."""
-        if isinstance(tasks, str):
-            try:
-                tasks = json.loads(tasks)
-            except ValueError:
-                tasks = [t for t in re.split(r"[;\n]+", tasks) if t.strip()]
-        if not isinstance(tasks, (list, tuple)) or not tasks:
-            raise ValueError("tasks must be a non-empty list of {role, task}")
-        if len(tasks) > _MAX_PARALLEL_TASKS:
-            raise ValueError(f"at most {_MAX_PARALLEL_TASKS} parallel tasks are allowed (got {len(tasks)})")
-        items = []
-        for number, item in enumerate(tasks, 1):
-            item = {"task": item} if isinstance(item, str) else item
-            if not isinstance(item, dict) or not str(item.get("task") or "").strip():
-                raise ValueError(f"task {number} has no 'task' text")
-            role = str(item.get("role") or "researcher").strip().lower()
-            if role not in self.roles:
-                raise ValueError(f"task {number}: unknown role '{role}'; available: {', '.join(sorted(self.roles))}")
-            if role in _PARALLEL_UNSAFE_ROLES:
-                raise ValueError(f"task {number}: role '{role}' drives one shared browser/desktop and cannot run in parallel")
-            items.append({"role": role, "task": str(item["task"]).strip()[:500]})
-        return items
-
-    def _parallel_update(self, project: str, mutate: Callable[[dict], None]) -> None:
-        with self._plan_lock:
-            plan = self.load_plan(project)
-            mutate(plan)
-            self.save_plan(plan)
-
-    @staticmethod
-    def _close_parallel_task(plan: dict, index: int, status: str) -> None:
-        Supervisor._mark_parallel_task(plan, index, status)
-        plan["queue"] = [q for q in plan.get("queue", []) if q.get("pindex") != index]
-
-    @staticmethod
-    def _mark_parallel_task(plan: dict, index: int, status: str) -> None:
-        for entry in (plan.get("parallel") or {}).get("tasks", []):
-            if entry["index"] == index:
-                entry["status"] = status
-
-    def _tmp_file(self, project: str, index: int | str) -> Path:
-        return self._state_path(".tmp", _slug(project), f"{index}.md")
-
-    def _parallel_task(self, project: str, index: int, item: dict, goal: str, total: int) -> dict:
-        """One worker thread: runs the role on its part and keeps the output in its own temp file."""
-        prompt = (f"{item['task']}\n\n(Part {index} of {total} of a larger goal; other agents handle the other parts "
-                  f"in parallel, so do only this part. Overall goal: {goal})")
-        closed = {"done": False}
-        result: dict = {}
-        try:
-            self._parallel_update(project, lambda p: self._mark_parallel_task(p, index, "running"))
-            attempt, feedback = 0, ""
-            while True:
-                last = attempt >= self.max_retries
-
-                def after_step(plan: dict, step: dict, last: bool = last) -> None:
-                    if step["status"] == "done" or last:
-                        self._close_parallel_task(plan, index, step["status"])
-                        closed["done"] = True
-
-                result = self.delegate(item["role"], prompt + feedback, (), project, run=self._new_run(),
-                                       _after_step=after_step)
-                if result.get("ok") or result.get("interrupted") or last or "step_id" not in result:
-                    break
-                attempt += 1
-                feedback = f"\n\nThe previous attempt failed: {str(result.get('error', ''))[:300]}\nAvoid that failure."
-                self._trace(project, "route", decision="retry", role=item["role"], attempt=attempt, parallel_task=index)
-        except Exception as exc:  # noqa: BLE001 - one broken worker must not take the other threads down
-            result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-        status = "done" if result.get("ok") else ("interrupted" if result.get("interrupted") else "failed")
-        output = result.get("output") or ""
-        reported = self._reported_error(output) if status == "done" else ""
-        if reported:
-            # The agent finished but said a tool failed ("ERRORE: ..."): count it as failed, never as a result.
-            status, result = "failed", {**result, "ok": False, "error": reported}
-            self._parallel_update(project, lambda p: self._mark_parallel_task(p, index, "failed"))
-        if not closed["done"]:
-            # An interrupted task stays queued (like a sequential step), so `resume` can still replay it.
-            close = self._mark_parallel_task if status == "interrupted" else self._close_parallel_task
-            self._parallel_update(project, lambda p: close(p, index, status))
-        body = (f"### Task {index} - {item['role']}: {item['task']}\n\n**Status:** {status}\n\n"
-                + (output if result.get("ok") else f"FAILED: {result.get('error') or 'no output'}\n\n{output}").strip())
-        try:
-            self._atomic_write(self._tmp_file(project, index), self._redact(body))
-        except (OSError, ValueError):
-            pass  # the in-memory result below still feeds the synthesis
-        self._trace(project, "parallel_task", index=index, role=item["role"], status=status, error=result.get("error"))
-        return {"index": index, "role": item["role"], "task": item["task"], "status": status,
-                "ok": status == "done", "interrupted": status == "interrupted",
-                "output": output, "error": result.get("error"), "text": body}
-
-    @staticmethod
-    def _reported_error(output: str) -> str:
-        """Reason from a line ``ERRORE: <message>`` in an agent's output ('' when it reported no error)."""
-        match = re.search(r"(?im)^[\s>*_`#-]*ERRORE:[ \t]*(.*)$", output or "")
-        return (match.group(1).strip(" *_`") or "tool error")[:300] if match else ""
-
-    @staticmethod
-    def _failure_reason(result: dict) -> str:
-        reason = str(result.get("error") or "no output").strip().splitlines()
-        return (reason[0] if reason else "no output")[:300]
-
-    def _synthesize(self, project: str, goal: str, results: list[dict], role: str) -> dict:
-        """The Synthesizer step: merges the temp files into <project folder>/final_report.md.
-
-        Failed tasks (or tasks that reported ``ERRORE:``) never reach the model or the report text: the report
-        only carries a one-line note ``Task N fallito: <motivo>`` for them, so errors cannot turn into invented facts.
-        """
-        parts, notes = [], []
-        for r in results:
-            if not r["ok"]:
-                notes.append(f"Task {r['index']} fallito: {self._failure_reason(r)}")
-                continue
-            try:
-                parts.append(self._tmp_file(project, r["index"]).read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                parts.append(r["text"])
-        provider, summary, error = self._provider(role), "", ""
-        run = self._new_run()
-        if provider is None:
-            error = f"no provider available for role '{role}'"
-        elif not parts:
-            error = "no completed task to summarise"
-        else:
-            excerpts = "\n\n---\n\n".join(p[:_SYNTH_EXCERPT_CHARS] for p in parts)
-            try:
-                summary = self._chat(provider, [
-                    {"role": "system", "content": "You are the Synthesizer of a multi-agent swarm. Independent agents worked in "
-                     "parallel on parts of one goal. Merge their partial results into ONE coherent markdown report: a short "
-                     "summary first, then the findings organised (compare the items when useful), keeping source links. Use "
-                     "ONLY the partial results below, which all completed successfully: never invent facts, sources or URLs "
-                     "(e.g. example.com), never apologise, and never mention tool errors. Failed tasks are listed separately "
-                     "by the supervisor. Reply with the report text only and do not call tools: the supervisor saves it as "
-                     "final_report.md."},
-                    {"role": "user", "content": f"GOAL:\n{goal}\n\nPARTIAL RESULTS:\n\n{excerpts}"
-                     + ("\n\nFAILED TASKS (already noted in the report, do not describe them):\n" + "\n".join(notes) if notes else "")},
-                ], run, project, role, "synthesis").strip()
-            except Interrupted as exc:
-                return {"interrupted": True, "error": str(exc)}
-            except _agent_llm.ProviderError as exc:
-                error = str(exc)
-        done = len(parts)
-        body = [] if not parts else [
-            "## Synthesis", "",
-            summary or f"(synthesis unavailable: {error or 'empty reply'}; the detailed results follow)", "",
-        ]
-        if notes:
-            body += ["## Task falliti", "", *(f"- {n}" for n in notes), ""]
-        if parts:
-            body += ["## Detailed results", "", "\n\n".join(parts), ""]
-        # Same filter for every outcome (1, 2 or all tasks failed): placeholder sources and apologies never ship.
-        content = self._redact(_clean_report_text("\n".join([
-            f"# Final report: {project}", "",
-            f"- Goal: {goal}", f"- Generated: {_now()}", f"- Parallel tasks completed: {done}/{len(results)}", "",
-            *body,
-        ])))
-        plan = self.load_plan(project)
-        target = f"{plan.get('folder') or _slug(project)}/final_report.md"
-        written = self.sandbox.execute("write_file", path=target, content=content, overwrite=True)
-        path = written["paths"][0] if written["ok"] else ""
-        step = {
-            "id": 0, "role": role, "task": f"synthesizer: merge {len(results)} parallel results into final_report.md",
-            "status": "done" if path else "failed", "output": summary, "error": None if path else written["error"],
-            "files": {path: "created"} if path else {}, "skipped": [], "sources": {}, "finished": _now(),
-        }
-
-        def record(p: dict) -> None:
-            step["id"] = len(p["steps"]) + 1
-            p["steps"].append(step)
-            p["queue"] = [q for q in p.get("queue", []) if not q.get("synth")]
-            if path:
-                p["parallel"]["final_report"] = path
-
-        self._parallel_update(project, record)
-        self._trace(project, "step", id=step["id"], role=role, status=step["status"], error=step["error"],
-                    model_calls=run["model_calls"])
-        return {"path": path, "error": step["error"], "synthesis_ok": bool(summary)}
-
-    def start_parallel(self, goal: str, project: str, tasks, max_model_calls: int | None = None,
-                       max_workers: int | None = None, kind: str | None = None, synth_role: str | None = None) -> dict:
-        """Run independent ``tasks`` ([{role, task}, ...]) in parallel threads, then merge them into one report.
-
-        - At most ``MAX_LLM_CONCURRENCY`` model calls are in flight at any time (global semaphore), so a third
-          task waits for a free slot instead of overloading Ollama or tripping API rate limits (HTTP 429).
-        - Each thread keeps its output in ``workspace/.tmp/<project>/<index>.md`` (1-based): no shared files.
-        - The Synthesizer then writes ``<project folder>/final_report.md`` (Projects/<date>_<project>/).
-        Sequential ``start()``/``resume()`` runs are untouched.
-        """
-        project = _slug(project)
-        fail = {"ok": False, "status": "failed", "steps_run": 0, "report": "", "folder": ""}
-        try:
-            items = self.normalize_parallel_tasks(tasks)
-        except ValueError as exc:
-            return {**fail, "reason": str(exc)}
-        synth_role = synth_role if synth_role in self.roles else next((r for r in _SYNTH_ROLES if r in self.roles), None)
-        if synth_role is None:
-            return {**fail, "reason": "no synthesizer role (architect or implementer) is available"}
-        self._stop.clear()
-        with self._count_lock:
-            self._calls_total = 0
-        self._max_calls = max(1, int(max_model_calls)) if max_model_calls else 20 * len(items) + 10
-        workers = max(1, min(len(items), int(max_workers or _MAX_PARALLEL_WORKERS), _MAX_PARALLEL_WORKERS))
-        with self._plan_lock:
-            plan = self.load_plan(project)
-            plan.update(goal=str(goal)[:1000], status="running", steps=[], revisions=0, started=_now(), reason="",
-                        enforce_output=False, mode="parallel",
-                        limits={"max_model_calls": self._max_calls, "workers": workers, "llm_slots": MAX_LLM_CONCURRENCY})
-            plan["queue"] = [{"role": it["role"], "task": it["task"], "pindex": i} for i, it in enumerate(items, 1)]
-            plan["queue"].append({"role": synth_role, "task": "synthesizer: merge the parallel results", "synth": True})
-            plan["parallel"] = {"synthesizer": synth_role, "final_report": "", "tasks": [
-                {"index": i, "role": it["role"], "task": it["task"][:120], "status": "queued"}
-                for i, it in enumerate(items, 1)]}
-            self._assign_folder(plan, str(goal), [*(it["role"] for it in items), synth_role], kind, legacy_ok=False)
-            self.save_plan(plan)
-        shutil.rmtree(self._state_path(".tmp", project), ignore_errors=True)
-        self._trace(project, "parallel_start", tasks=len(items), workers=workers, llm_slots=MAX_LLM_CONCURRENCY)
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"swarm-{project}") as pool:
-            futures = [pool.submit(self._parallel_task, project, i, it, str(goal), len(items))
-                       for i, it in enumerate(items, 1)]
-            results = [f.result() for f in futures]
-
-        failed = [r for r in results if r["status"] == "failed"]
-        interrupted = next((r for r in results if r["interrupted"]), None)
-        status, reason, final = "completed", "", ""
-        if interrupted or self._stop.is_set():
-            status, reason = "interrupted", (interrupted or {}).get("error") or "stop requested"
-        else:
-            synth = self._synthesize(project, str(goal), results, synth_role)
-            if synth.get("interrupted"):
-                status, reason = "interrupted", synth["error"]
-            elif not synth.get("path"):
-                status, reason = "failed", f"final report not written: {synth.get('error')}"
-            else:
-                final = synth["path"]
-                if failed:
-                    status = "failed"
-                    details = "; ".join(f"{r['index']}: {str(r['error'])[:80]}" for r in failed)
-                    if len(failed) == len(results):
-                        reason = f"all {len(results)} parallel tasks failed ({details}); final_report.md lists the failures"
-                    else:
-                        reason = f"{len(failed)}/{len(results)} parallel task(s) failed ({details}); partial final_report.md written"
-                shutil.rmtree(self._state_path(".tmp", project), ignore_errors=True)
-        with self._plan_lock:
-            plan = self.load_plan(project)
-            plan.update(status=status, reason=reason, model_calls=self._calls_total)
-            self.save_plan(plan)
-        if status == "completed":
-            self._learn_procedure(plan)
-        self._trace(project, "run_end", status=status, reason=reason, steps_run=len(results), model_calls=self._calls_total)
-        report = self._write_report(plan)
-        return {"ok": status == "completed", "status": status, "reason": reason, "steps_run": len(results),
-                "report": report, "folder": plan.get("folder", ""), "final_report": final,
-                "tasks": [{k: r[k] for k in ("index", "role", "task", "status")} for r in results]}
-
-    @staticmethod
-    def _parse_verdict(output: str) -> str:
-        """Reviewer verdict: 'approve', 'approve-with-changes', 'reject' or '' when absent."""
-        match = re.search(r"##\s*Verdict\s*\n+(.*)", output, re.IGNORECASE)
-        text = (match.group(1) if match else "").lower()
-        for verdict in ("approve-with-changes", "reject", "approve"):
-            if verdict in text:
-                return verdict
-        return ""
-
-    def _expand_team(self, project: str, plan: dict) -> bool:
-        """Hierarchical delegation: a team step becomes the sub-plan of that team's sub-supervisor."""
-        item = plan["queue"][0]
-        team = tuple(r for r in TEAMS.get(item.get("team"), ()) if r in self.roles)
-        sub = self._plan_steps(item["task"], roles=team) if team else []
-        sub = self._ensure_implementer(plan.get("goal", ""), sub, team) if sub else sub
-        plan["queue"][0:1] = [dict(s, team=item["team"]) for s in sub]
-        self._trace(project, "route", decision="expand_team", team=item.get("team"), steps=len(sub))
-        return bool(sub)
-
-    def _route_after_review(self, project: str, plan: dict, step: dict) -> str | None:
-        """Conditional routing: a rejected review sends the work back to the implementer, then re-reviews."""
-        verdict = self._parse_verdict(step.get("output", ""))
-        if verdict != "reject":
-            return None
-        if "implementer" in self.roles and plan.get("revisions", 0) < self.max_revisions:
-            plan["revisions"] = plan.get("revisions", 0) + 1
-            plan["queue"][:0] = [
-                {"role": "implementer", "task": "Fix every issue raised in the reviewer's last report, then summarise the changes."},
-                {"role": "reviewer", "task": "Re-review the fixed files and give a new verdict."},
-            ]
-            self._trace(project, "route", decision="revise_after_reject", revision=plan["revisions"])
-            return None
-        return f"reviewer rejected the work after {plan.get('revisions', 0)} revision(s)"
-
-    def _execute(self, project: str, max_steps: int, max_model_calls: int) -> dict:
-        self._stop.clear()
-        self._max_calls = max(1, int(max_model_calls))
-        max_steps = max(1, int(max_steps))
-        plan = self.load_plan(project)
-        plan.update(status="running", limits={"max_steps": max_steps, "max_model_calls": self._max_calls})
-        self.save_plan(plan)
-        status, reason, executed = "completed", "", 0
-        while True:
-            plan = self.load_plan(project)
-            if not plan.get("queue"):
-                break
-            if self._stop.is_set():
-                status, reason = "interrupted", "stop requested"
-                break
-            if executed >= max_steps:
-                status, reason = "interrupted", f"step limit ({max_steps}) reached"
-                break
-            if "team" in plan["queue"][0] and "role" not in plan["queue"][0]:
-                ok = self._expand_team(project, plan)
-                self.save_plan(plan)
-                if not ok:
-                    status, reason = "failed", "team plan produced no steps"
-                    break
-                continue
-            item = plan["queue"][0]
-            refs = [f"step:{s['id']}" for s in plan["steps"] if s["status"] == "done"][-3:]
-            task = item["task"]
-            if item.get("feedback"):
-                task += f"\n\nThe previous attempt failed: {item['feedback']}\nAvoid that failure."
-            result = self.delegate(item["role"], task, refs, project, run=self._new_run())
-            plan = self.load_plan(project)
-            plan["model_calls"] = self._calls_total
-            if result.get("interrupted"):
-                status, reason = "interrupted", result["error"]
-                self.save_plan(plan)
-                break
-            if not result.get("ok"):
-                attempts = int(item.get("attempts", 0)) + 1
-                if attempts <= self.max_retries:
-                    # Conditional routing: redo the failed step with the failure as feedback.
-                    plan["queue"][0] = dict(item, attempts=attempts, feedback=str(result.get("error", ""))[:300])
-                    self._trace(project, "route", decision="retry", role=item["role"], attempt=attempts)
-                    self.save_plan(plan)
-                    continue
-            plan["queue"].pop(0)
-            executed += 1
-            if result.get("ok"):
-                if item["role"] == "reviewer":
-                    rejection = self._route_after_review(project, plan, plan["steps"][-1])
-                    if rejection:
-                        self.save_plan(plan)
-                        self._write_artifact(project, plan["steps"][-1])
-                        status, reason = "failed", rejection
-                        break
-                self.save_plan(plan)
-                self._write_artifact(project, plan["steps"][-1])
-            else:
-                self.save_plan(plan)
-                status, reason = "failed", result.get("error", "")
-                break
-        plan = self.load_plan(project)
-        plan.update(status=status, reason=reason, model_calls=self._calls_total)
-        if status == "completed" and plan.get("enforce_output"):
-            gap = self._output_gap(plan)
-            if gap:
-                status, reason = "failed", gap
-                plan.update(status=status, reason=reason)
-        self.save_plan(plan)
-        if status == "completed":
-            self._learn_procedure(plan)
-        self._trace(project, "run_end", status=status, reason=reason, steps_run=executed, model_calls=self._calls_total)
-        report = self._write_report(plan)
-        return {"ok": status == "completed", "status": status, "reason": reason, "steps_run": executed,
-                "report": report, "folder": plan.get("folder", "")}
-
-    def _is_scaffold(self, path: str, folder: str) -> bool:
-        return bool(folder) and path.replace("\\", "/").endswith(f"{folder}/README.md")
-
-    def _output_present(self, rel: str, plan: dict) -> bool:
-        folder = plan.get("folder", "")
-        written = [p.replace("\\", "/") for s in plan["steps"] for p in (*s.get("files", {}), *s.get("skipped", []))]
-        return (any(w == rel or w.endswith("/" + rel) for w in written)
-                or self._file_present(rel) or (bool(folder) and self._file_present(f"{folder}/{rel}")))
-
-    def _output_gap(self, plan: dict) -> str:
-        """Why a planned write-goal produced no real output file ('' when it did). The README scaffold never counts."""
-        folder = plan.get("folder", "")
-        missing = [r for r in self._required_files(plan.get("goal", "")) if not self._output_present(r, plan)]
-        if missing:
-            return f"requested file(s) not written: {', '.join(missing)}"
-        wrote = any(
-            not self._is_scaffold(p, folder)
-            for s in plan["steps"] for p in (*s.get("files", {}), *s.get("skipped", []))
-        )
-        if not wrote and not self._required_files(plan.get("goal", "")):
-            return "the goal asks for a file but only the auto-generated README.md exists"
-        return ""
-
-    def _learn_procedure(self, plan: dict) -> None:
-        """Procedural memory: keep the role/task sequence that worked for this kind of goal."""
-        if self.memory is None:
-            return
-        try:
-            done = [f"{s['role']}: {s['task'][:150]}" for s in plan["steps"] if s["status"] == "done"]
-            if done:
-                self.memory.learn_procedure(f"How to: {plan.get('goal', '')[:150]}", done, origin=f"project:{plan['project']}")
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _write_artifact(self, project: str, step: dict) -> None:
-        path = self._state_path(".artifacts", project, f"step-{step['id']}-{step['role']}.md")
-        self._atomic_write(path, step.get("output", ""))
-
-    def _write_report(self, plan: dict) -> str:
-        files: dict[str, str] = {}
-        skipped: list[str] = []
-        sources: dict[str, str] = {}
-        assumptions: list[str] = []
-        for step in plan["steps"]:
-            files.update(step.get("files", {}))
-            skipped += step.get("skipped", [])
-            sources.update(step.get("sources", {}))
-            sources.update({u: "" for u in _URL_RE.findall(step.get("output", ""))})
-            assumptions += self._parse_assumptions(step.get("output", ""))
-        roles = sorted({s["role"] for s in plan["steps"]})
-        folder = plan.get("folder", "")
-        outputs = [
-            (r, self._output_present(r, plan)) for r in self._required_files(plan.get("goal", ""))
-        ] if plan.get("enforce_output") else []
-        # Only files a role really wrote are listed; the scaffold README is reported on its own line.
-        files = {p: k for p, k in files.items() if not self._is_scaffold(p, folder)}
-        lines = [
-            f"# Report: {plan['project']}", "",
-            f"- Status: **{plan['status']}**" + (f" ({plan['reason']})" if plan.get("reason") else ""),
-            f"- Generated: {_now()}",
-            *([f"- Folder: `{plan['folder']}`"] if plan.get("folder") else []),
-            "", "## Goal", plan.get("goal", ""), "", "## Roles involved",
-            *(f"- {r}" for r in roles or ["(none)"]), "", "## Files created/modified",
-            *(f"- {k}: `{p}`" for p, k in files.items() or [("-", "none")]),
-            "- (`README.md` of the project folder is the auto-generated scaffold, not a requested output)", "",
-            *(["## Requested outputs", *(f"- `{r}`: {'present' if ok else 'MISSING'}" for r, ok in outputs), ""] if outputs else []),
-            "## Files skipped (already exist)",
-            *([f"- `{p}`" for p in dict.fromkeys(skipped)] or ["- none"]), "",
-            "## Sources",
-            *(f"- [{t or u}]({u})" for u, t in sources.items() or [("none", "")]), "", "## Assumptions",
-            *(f"- {a}" for a in dict.fromkeys(assumptions) or ["none"]), "", "## Steps",
-            *(f"- {s['id']}. {s['role']} - {s['status']}: {s['task'][:120]}" for s in plan["steps"]),
-        ]
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        path = self._state_path(".reports", f"{stamp}.md")
-        n = 1
-        while path.exists():
-            n += 1
-            path = self._state_path(".reports", f"{stamp}-{n}.md")
-        self._atomic_write(path, self._redact("\n".join(lines)))
-        plan["report"] = str(path)
-        try:  # the report is already safe on disk; bookkeeping must never fail the run
-            self.save_plan(plan)
-            _layout.update_index(self.root)
-        except Exception:  # noqa: BLE001
-            pass
-        return str(path)
 
 
 def _json(obj) -> str:
