@@ -269,7 +269,8 @@ def _smoke(path: Path, meta: dict, smoke_args: dict | None) -> tuple[bool, str]:
         venv_py = plugin_deps.venv_python()
         python = str(venv_py) if venv_py else None
     try:
-        output = plugin_sandbox.run_sandboxed(str(path), args, timeout=SMOKE_TIMEOUT_SEC, python=python)
+        output = plugin_sandbox.run_sandboxed(str(path), args, timeout=SMOKE_TIMEOUT_SEC, python=python,
+                                              restricted=True)
     except plugin_sandbox.SandboxTimeout:
         return False, f"{TIMEOUT_MARKER}: killed after {SMOKE_TIMEOUT_SEC:.0f}s during the smoke test"
     except plugin_sandbox.SandboxError as exc:

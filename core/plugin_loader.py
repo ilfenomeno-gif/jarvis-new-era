@@ -280,14 +280,16 @@ class PluginRegistry:
                 timeout = (plugin_sandbox.AUTO_GENERATED_TIMEOUT_SEC if rec.name in self._auto_names
                            else plugin_sandbox.DEFAULT_TIMEOUT_SEC)
                 python = None
-                if rec.name in self._auto_names:
+                is_auto = rec.name in self._auto_names
+                if is_auto:
                     parameters = _inject_runtime_context(rec, parameters)
                     if rec.dependencies:
                         from core import plugin_deps
                         venv_py = plugin_deps.venv_python()
                         python = str(venv_py) if venv_py else None
                 try:
-                    return run_sandboxed(rec.file, parameters, timeout=timeout, python=python) or "Done."
+                    return run_sandboxed(rec.file, parameters, timeout=timeout, python=python,
+                                         restricted=is_auto) or "Done."
                 except SandboxTimeout:
                     self._logger(f"Plugin '{rec.name}' killed after {timeout:.0f}s watchdog timeout")
                     return f"Sir, Plugin execution timed out: '{rec.name}' was killed after {timeout:.0f}s."

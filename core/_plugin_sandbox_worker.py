@@ -38,6 +38,10 @@ def main() -> int:
         from core.guardrails import install_subprocess_guards
 
         install_subprocess_guards()
+        if request.get("restricted"):
+            from core.plugin_runtime_guard import install as install_runtime_guard
+
+            install_runtime_guard(request.get("project_root") or _PROJECT_ROOT, request["plugin_file"])
         module = _load(request["plugin_file"])
         run = getattr(module, "run", None)
         if not callable(run):

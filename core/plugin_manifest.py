@@ -10,9 +10,11 @@ brought back by a rollback).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import shutil
 from datetime import datetime
 from pathlib import Path
 
@@ -48,15 +50,28 @@ def versions_dir(folder: Path, name: str) -> Path:
     return Path(folder) / VERSIONS_DIRNAME / name
 
 
-def load(folder: Path) -> dict:
-    """The manifest of ``folder``; an empty one when it is missing or damaged."""
+def _read_json(path: Path) -> dict | None:
     try:
-        data = json.loads(manifest_path(folder).read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        data = {}
-    if not isinstance(data, dict) or not isinstance(data.get("plugins"), dict):
-        data = {"schema": SCHEMA, "plugins": {}}
-    return data
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("plugins"), dict) else None
+
+
+def load(folder: Path) -> dict:
+    """The manifest of ``folder``. A damaged file is set aside as ``manifest.json.corrupt-<ts>`` and the last good copy
+    (``manifest.json.bak``) is used, so a truncated write never wipes the version history."""
+    path = manifest_path(folder)
+    data = _read_json(path)
+    if data is not None:
+        return data
+    if path.exists():
+        with contextlib.suppress(OSError):
+            os.replace(path, path.with_name(f"{MANIFEST_NAME}.corrupt-{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"))
+        backup = _read_json(path.with_name(MANIFEST_NAME + ".bak"))
+        if backup is not None:
+            return backup
+    return {"schema": SCHEMA, "plugins": {}}
 
 
 def save(folder: Path, data: dict) -> Path:
@@ -66,6 +81,9 @@ def save(folder: Path, data: dict) -> Path:
     data["generated"] = now()
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+    if _read_json(path) is not None:  # keep the previous good manifest next to the new one
+        with contextlib.suppress(OSError):
+            shutil.copyfile(path, path.with_name(MANIFEST_NAME + ".bak"))
     os.replace(tmp, path)
     return path
 

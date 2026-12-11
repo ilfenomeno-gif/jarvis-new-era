@@ -49,6 +49,25 @@ FORBIDDEN_CALLS = frozenset({
     "globals", "locals", "vars", "dir", "memoryview", "exit", "quit", "help",
 })
 _FORMAT_INTROSPECTION_RE = re.compile(r"\{[^{}]*__")
+# Names that expose a dangerous module or file-writing helper through an *allowed* one (urllib.request.os,
+# json.codecs, datetime.sys...) or act as getattr with a string (operator.attrgetter). Compared without leading
+# underscores, so `_os` and `__os` are covered as well.
+FORBIDDEN_ATTRS = frozenset({
+    "os", "sys", "io", "subprocess", "shutil", "socket", "ctypes", "importlib", "builtins", "pathlib", "tempfile",
+    "glob", "codecs", "posix", "nt", "ntpath", "posixpath", "genericpath", "thread", "modules", "winreg", "msvcrt",
+    "attrgetter", "methodcaller", "urlretrieve", "urlcleanup", "urlopener", "fancyurlopener", "filehandler",
+    "ftphandler",
+})
+# Jarvis' own credentials: a plugin may never ask the loader to inject them.
+CORE_KEY_NAMES = frozenset({
+    "GEMINI_API_KEY", "GOOGLE_API_KEY", "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "OLLAMA_API_KEY", "TAVILY_API_KEY",
+    "BRAVE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "LLM_API_KEY", "TRIPO_API_KEY", "HUE_API_KEY",
+    "GITHUB_TOKEN", "GH_TOKEN", "HF_TOKEN", "HUGGINGFACE_TOKEN", "AWS_SECRET_ACCESS_KEY", "AZURE_API_KEY",
+})
+
+
+def _forbidden_attr(name: str) -> bool:
+    return name.lstrip("_").lower() in FORBIDDEN_ATTRS
 
 
 @dataclass
@@ -100,6 +119,10 @@ def _check_node(node: ast.AST, errors: list[str], extra_roots: frozenset = froze
                     errors.append(f"line {line}: {err}")
         elif node.module and (err := _import_error(node.module, extra_roots, known_plugins, own_name)):
             errors.append(f"line {line}: {err}")
+        if node.module != COMPOSITION_PREFIX:
+            for alias in node.names:
+                if _forbidden_attr(alias.name):
+                    errors.append(f"line {line}: importing '{alias.name}' is blocked")
     elif isinstance(node, ast.Name):
         if node.id in FORBIDDEN_CALLS:
             errors.append(f"line {line}: use of '{node.id}' is blocked")
@@ -110,6 +133,8 @@ def _check_node(node: ast.AST, errors: list[str], extra_roots: frozenset = froze
             errors.append(f"line {line}: dunder attribute '{node.attr}' is blocked")
         elif node.attr in {"system", "popen", "spawn", "startfile", "check_output", "check_call"}:
             errors.append(f"line {line}: attribute '{node.attr}' is blocked")
+        elif _forbidden_attr(node.attr):
+            errors.append(f"line {line}: attribute '{node.attr}' is blocked (it exposes a dangerous module or helper)")
     elif isinstance(node, ast.Constant) and isinstance(node.value, str):
         value = node.value.strip().lower()
         if value.startswith("file:"):
@@ -164,6 +189,10 @@ def _check_extra_meta(meta: dict, errors: list[str]) -> None:
     keys = meta.get("requires_keys")
     if keys is not None and (not isinstance(keys, list) or not all(isinstance(k, str) and KEY_NAME_RE.match(k) for k in keys)):
         errors.append('PLUGIN["requires_keys"] must be a list of UPPER_SNAKE_CASE names such as "OPENWEATHER_API_KEY"')
+    else:
+        reserved = sorted(k for k in keys or [] if k in CORE_KEY_NAMES)
+        if reserved:
+            errors.append(f"PLUGIN[\"requires_keys\"] may not ask for Jarvis' own credentials: {', '.join(reserved)}")
     if meta.get("host_info") is not None and not isinstance(meta["host_info"], bool):
         errors.append('PLUGIN["host_info"] must be true or false')
     if meta.get("example") is not None and not isinstance(meta["example"], dict):

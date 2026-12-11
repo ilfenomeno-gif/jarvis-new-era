@@ -201,7 +201,7 @@ def test_ensure_dependencies_uses_the_isolated_venv(tmp_path):
     result = plugin_deps.ensure_dependencies(["beautifulsoup4"], root=tmp_path, runner=runner)
     assert result.ok and result.installed == ["beautifulsoup4"]
     assert any("venv" in c for c in calls[0]) and plugin_deps.VENV_DIRNAME in calls[0][-1]
-    assert any("pip" in c for c in calls[-1]) and calls[-1][-1] == "beautifulsoup4"
+    assert any("pip" in c for c in calls[-1]) and "beautifulsoup4==4.15.0" in calls[-1]
 
     def failing(cmd, timeout):
         return subprocess.CompletedProcess(cmd, 1 if "pip" in cmd else 0, "", "no network")

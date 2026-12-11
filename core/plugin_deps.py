@@ -19,8 +19,18 @@ log = logging.getLogger(__name__)
 VENV_DIRNAME = "venv_auto_generated"
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 INSTALL_TIMEOUT_SEC = 180.0
+# Exact versions only: an unpinned install would pull whatever is newest on the index (supply-chain risk).
+PINNED_VERSIONS = {"beautifulsoup4": "4.15.0", "soupsieve": "4.0"}
 
 Runner = Callable[[list[str], float], "subprocess.CompletedProcess"]
+
+
+def _pinned_requirements(package: str) -> list[str]:
+    """``package`` plus its known transitive dependencies, each at an exact version."""
+    names = [package]
+    if package == "beautifulsoup4":
+        names.append("soupsieve")
+    return [f"{name}=={PINNED_VERSIONS[name]}" if name in PINNED_VERSIONS else name for name in names]
 
 
 @dataclass
@@ -95,7 +105,8 @@ def ensure_dependencies(packages: Iterable[str], *, root: Path | None = None, ru
             if is_installed(package, root, runner):
                 result.installed.append(package)
                 continue
-            proc = run([str(py), "-m", "pip", "install", "--disable-pip-version-check", "--no-input", package],
+            proc = run([str(py), "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
+                        "--only-binary=:all:", *_pinned_requirements(package)],
                        INSTALL_TIMEOUT_SEC)
             if proc.returncode == 0:
                 result.installed.append(package)
