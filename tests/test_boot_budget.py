@@ -45,7 +45,7 @@ def test_cold_and_warm_boot_within_budget(tmp_path: Path) -> None:
         last_refs_count = len(refs)
         assert reg.imported_names == set()
 
-    assert last_refs_count == 164
+    assert last_refs_count == 165
     assert _median(cold_timings_ms) <= 150.0, f"Cold boot median too slow: {cold_timings_ms}"
 
     # Warm boot on the populated temp cache
@@ -56,7 +56,7 @@ def test_cold_and_warm_boot_within_budget(tmp_path: Path) -> None:
     warm_refs = reg_warm.scan_unified()
     warm_ms = (time.perf_counter() - t1) * 1000.0
 
-    assert len(warm_refs) == 164
+    assert len(warm_refs) == 165
     assert warm_ms <= 40.0, f"Warm boot too slow: {warm_ms:.2f}ms"
     assert get_kernel_metrics().registry_cache_hits >= 164
 
@@ -69,14 +69,14 @@ def test_corrupt_registry_cache_recovers_silently(tmp_path: Path) -> None:
 
     reg = NeuralPluginRegistry(PLUGINS_DIR, actions_dir=ACTIONS_DIR, cache_path=cache_path)
     refs = reg.scan_unified()
-    assert len(refs) == 164
+    assert len(refs) == 165
     assert reg.imported_names == set()
 
     # Also test wrong schema type (list instead of dict)
     cache_path.write_text("[]", encoding="utf-8")
     reg2 = NeuralPluginRegistry(PLUGINS_DIR, actions_dir=ACTIONS_DIR, cache_path=cache_path)
     refs2 = reg2.scan_unified()
-    assert len(refs2) == 164
+    assert len(refs2) == 165
 
 
 def test_no_threadpool_and_multiprocessing_pool_over_32_files(tmp_path: Path, monkeypatch) -> None:
@@ -158,8 +158,8 @@ def test_repo_registry_cache_portability_and_counts() -> None:
     warm_ms = (time.perf_counter() - t0) * 1000.0
     plugins_count = sum(1 for r in refs.values() if r.kind == "plugin")
     actions_count = sum(1 for r in refs.values() if r.kind == "action")
-    assert len(refs) == 164
-    assert plugins_count == 32
+    assert len(refs) == 165
+    assert plugins_count == 33
     assert actions_count == 132
     assert "app_launcher" in refs
     assert "vscode_agent" in refs

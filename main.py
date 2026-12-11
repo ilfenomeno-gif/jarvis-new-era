@@ -220,7 +220,11 @@ SWARM_POLICY = (
     "le informazioni (action='search', query, limit); per reindicizzare la memoria usa `run_swarm` con action='index'. "
     "Se l'utente chiede quanti lavori ci sono in coda o cosa stai facendo, usa il tool `queue_status` (o `run_swarm` "
     "con action='queue') e leggi a voce il campo `message`: lavori in esecuzione, in attesa e avanzamento; per "
-    "annullare un lavoro usa `queue_status` con action='cancel' e job_id."
+    "annullare un lavoro usa `queue_status` con action='cancel' e job_id. "
+    "Se l'utente chiede di tenere d'occhio lo schermo o di avvisarlo quando compaiono errori, chiedi prima il "
+    "permesso e solo dopo il suo 'sì' chiama `screen_vision` con action='start' e consent=true (elaborazione "
+    "locale, si ferma da sola); per fermarla usa action='stop'. Se un avviso di visione proattiva riporta un "
+    "errore, leggilo con parole tue senza aggiungere dettagli che non vedi."
 )
 SCREEN_POLICY = (
     "Se l'utente dice 'guarda lo schermo', 'cosa vedo' o simili, chiama il tool `screen_control` con "
@@ -1501,6 +1505,9 @@ class JarvisLive:
         from core.focus_mode import FocusModeController
 
         self._focus_mode_controller = FocusModeController(self._proactive)
+        from core import screen_vision
+
+        screen_vision.set_dispatcher(self._queue_proactive_event)
         self._last_user_speech = time.monotonic()  # updated on every user utterance
         self._session_log: list[str] = []          # conversation turns for end-of-session summary
         self._last_user_text = ""                  # latest transcript for intent routing
