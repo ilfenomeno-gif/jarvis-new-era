@@ -64,3 +64,5 @@ build/
 /plugins/auto_generated/
 /docs/auto_generated_plugins.md
 /venv_auto_generated/
+# downloaded Piper voice models (offline_voice action='prepare')
+/providers/voices/
