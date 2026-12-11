@@ -85,6 +85,8 @@ WORKSPACE = get_writable_path() / "workspace"
 ACTIONS = ["create_plugin", "upgrade", "list", "inspect", "deprecate", "rollback", "configure", "call_plugin", "reload",
            "remove_plugin"]
 _ERROR_PREFIXES = ("error", "errore", "sir, ")
+_REPORT_ERROR_HINT = ("Tell the user this exact error text. Do NOT invent causes such as 'timeout' or "
+                      "'connection problems'; if it says HTTP 401, say HTTP 401.")
 _LOCK = threading.RLock()  # manifest read-modify-write; the key wizard completes on its own thread
 
 
@@ -237,6 +239,22 @@ def _looks_like_error(output: str) -> bool:
             data = json.loads(text)
             return isinstance(data, dict) and data.get("ok") is False
     return False
+
+
+def _error_detail(output: str) -> str:
+    """The plugin's own error text, without the 'Error:'/'Sir,' wrapper, so the LLM can quote it verbatim."""
+    text = str(output or "").strip()
+    if text.startswith("{"):
+        with contextlib.suppress(ValueError):
+            data = json.loads(text)
+            if isinstance(data, dict) and data.get("error"):
+                text = str(data["error"]).strip()
+    lowered = text.lower()
+    for prefix in ("sir, ", "errore:", "error:", "errore ", "error "):
+        if lowered.startswith(prefix):
+            text = text[len(prefix):].strip()
+            break
+    return text.rstrip(".") or "unknown error"
 
 
 def _smoke(path: Path, meta: dict, smoke_args: dict | None) -> tuple[bool, str]:
@@ -706,7 +724,13 @@ def _call_plugin(name: str, arguments_json) -> dict:
     _audit("called", name, arguments=str(arguments)[:300])
     if TIMEOUT_MARKER in str(output):
         _audit("killed", name, reason="watchdog timeout")
-        return {"ok": False, "plugin": name, "error": "Plugin execution timed out"}
+        return {"ok": False, "plugin": name, "error": f"Plugin failed with error: {TIMEOUT_MARKER}",
+                "instruction": _REPORT_ERROR_HINT}
+    if _looks_like_error(output):
+        detail = _error_detail(output)
+        _audit("call_failed", name, error=detail[:300])
+        return {"ok": False, "plugin": name, "error": f"Plugin failed with error: {detail}",
+                "instruction": _REPORT_ERROR_HINT}
     return {"ok": True, "plugin": name, "result": output}
 
 

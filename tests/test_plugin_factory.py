@@ -315,3 +315,39 @@ def test_chat_stream_plugin_ask_config_submits_the_typed_key(monkeypatch):
         chat.close()
         chat.deleteLater()
         app.processEvents()
+
+
+# --------------------------------------------------------------------------- exact error reporting
+def test_api_client_reports_the_exact_http_error(monkeypatch):
+    import urllib.error
+    import urllib.request
+
+    source = render_template("api_client", "err_probe", "REST API", version="1.0.0",
+                             base_url="https://api.example.com/v1", api_key_name="DEMO_API_KEY", api_key_param="appid")
+    namespace: dict = {}
+    exec(compile(source, "err_probe", "exec"), namespace)  # noqa: S102 - rendered from our own template
+
+    def deny(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", deny)
+    assert namespace["run"]({"_config": {"DEMO_API_KEY": "bad"}}) == "Error: HTTP 401 Unauthorized"
+
+
+def test_call_plugin_failure_is_formatted_unambiguously(env):
+    registry, _tmp = env
+    code = _plugin("always_401").replace('return "hello " + str(parameters.get("who", "world"))',
+                                         'return "Error: HTTP 401 Unauthorized"')
+    # no sample args are declared, so the smoke test accepts it; the failure only shows up when the plugin is called
+    assert _act(action="create_plugin", plugin_name="always_401", description="d", code=code)["ok"]
+    assert "always_401" in registry.auto_generated_names()
+    out = _act(action="call_plugin", plugin_name="always_401", arguments_json="{}")
+    assert out["ok"] is False
+    assert out["error"] == "Plugin failed with error: HTTP 401 Unauthorized"
+    assert "HTTP 401" in out["instruction"] and "Do NOT invent" in out["instruction"]
+
+
+def test_swarm_policy_demands_the_exact_error():
+    import main
+
+    assert "DEVI riportare l'errore ESATTO" in main.SWARM_POLICY and "HTTP 401" in main.SWARM_POLICY

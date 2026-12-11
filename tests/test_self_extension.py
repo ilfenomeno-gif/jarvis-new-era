@@ -253,7 +253,8 @@ def test_infinite_loop_plugin_is_killed_by_the_watchdog(env, monkeypatch):
     monkeypatch.setattr(plugin_sandbox, "AUTO_GENERATED_TIMEOUT_SEC", 1.5)  # same code path, shorter wait
     started = time.monotonic()
     called = json.loads(self_extension.run({"action": "call_plugin", "plugin_name": "spinner", "arguments_json": "{}"}))
-    assert called == {"ok": False, "plugin": "spinner", "error": "Plugin execution timed out"}
+    assert called["ok"] is False and called["plugin"] == "spinner"
+    assert called["error"] == "Plugin failed with error: Plugin execution timed out"
     assert time.monotonic() - started < 15  # Jarvis is not blocked
     assert "Plugin execution timed out" in registry.run("spinner", {})
     assert "killed" in [e["event"] for e in _audit_events(log)]

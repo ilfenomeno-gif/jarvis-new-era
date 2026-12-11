@@ -68,14 +68,14 @@ def _request(base, query, headers):
             with urllib.request.urlopen(req, timeout=TIMEOUT_SEC) as resp:
                 return resp.read(1000000).decode("utf-8", "replace"), ""
         except urllib.error.HTTPError as exc:
-            failure = f"HTTP {exc.code}"
+            failure = f"HTTP {exc.code} {exc.reason}".strip()
             if exc.code == 429:
-                failure += f" rate limited (Retry-After: {exc.headers.get('Retry-After', 'unknown')})"
+                failure += f" (rate limited, Retry-After: {exc.headers.get('Retry-After', 'unknown')})"
             if exc.code not in RETRYABLE:
                 break
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             failure = f"network error: {type(exc).__name__}"
-    return "", f"{failure} after {attempt} attempt(s)"
+    return "", failure + (f" (after {attempt} attempts)" if attempt > 1 else "")
 
 
 def run(parameters):
@@ -104,7 +104,7 @@ def run(parameters):
             headers["Authorization"] = f"Bearer {key}"
     body, failure = _request(base, query, headers)
     if failure:
-        return f"Error: {failure}."
+        return f"Error: {failure}"
     try:
         body = json.dumps(json.loads(body), ensure_ascii=False)
     except ValueError:

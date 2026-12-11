@@ -211,7 +211,11 @@ SWARM_POLICY = (
     "restituisce una stringa; solo libreria standard (preferisci urllib a requests), vietati os, subprocess, "
     "sys, shutil, socket, open, eval, exec, __import__. Se il codice viene rifiutato, correggi gli errori "
     "indicati e riprova. Dopo la creazione usalo subito con `self_extension` action='call_plugin' "
-    "(plugin_name, arguments_json); non dire all'utente di fare nulla a mano."
+    "(plugin_name, arguments_json); non dire all'utente di fare nulla a mano. "
+    "Se un tool o un plugin restituisce un errore, DEVI riportare l'errore ESATTO. NON inventare scuse come "
+    "'timeout', 'la richiesta è scaduta' o 'problemi di connessione'. Se il plugin dice 'HTTP 401', di' "
+    "'HTTP 401' (es. chiave API non valida); cita il testo dell'errore così com'è, poi proponi una soluzione "
+    "(es. fornire una chiave valida con action='configure')."
 )
 SCREEN_POLICY = (
     "Se l'utente dice 'guarda lo schermo', 'cosa vedo' o simili, chiama il tool `screen_control` con "
