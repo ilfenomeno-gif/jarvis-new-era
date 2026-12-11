@@ -224,7 +224,10 @@ SWARM_POLICY = (
     "Se l'utente chiede di tenere d'occhio lo schermo o di avvisarlo quando compaiono errori, chiedi prima il "
     "permesso e solo dopo il suo 'sì' chiama `screen_vision` con action='start' e consent=true (elaborazione "
     "locale, si ferma da sola); per fermarla usa action='stop'. Se un avviso di visione proattiva riporta un "
-    "errore, leggilo con parole tue senza aggiungere dettagli che non vedi."
+    "errore, leggilo con parole tue senza aggiungere dettagli che non vedi. "
+    "Se l'utente chiede della voce offline o locale (senza cloud), chiama `offline_voice` (action='status') e "
+    "leggi a voce il campo `message` con i `steps` mancanti; solo dopo il suo consenso usa action='prepare' "
+    "per scaricare una volta i modelli mancanti."
 )
 SCREEN_POLICY = (
     "Se l'utente dice 'guarda lo schermo', 'cosa vedo' o simili, chiama il tool `screen_control` con "
