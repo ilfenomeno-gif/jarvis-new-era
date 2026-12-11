@@ -13,6 +13,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from core import task_queue
 from plugins import _workspace_layout as _layout
 from plugins.fs_sandbox import FsSandbox
 
@@ -26,7 +27,8 @@ PLUGIN = {
         "Start the multi-agent supervisor (researcher/architect/implementer/reviewer/browser) in background on a goal. "
         "Returns at once; the user is notified with the report path when done. Projects live in "
         "workspace/Projects/<date>_<project_name>/. action='index' rebuilds workspace/INDEX.md and re-indexes the long-term memory. "
-        "action='status' reports running tasks (count, elapsed seconds, progress %, current step) or the last 3 finished. "
+        "action='status' reports running tasks (count, elapsed seconds, progress %, current step) or the last 3 finished; "
+        "action='queue' lists every job of the central background queue (running, waiting, finished). "
         "action='parallel' runs several independent tasks at the same time (one thread each, max 2 model calls at once) "
         "and merges them into final_report.md: pass `tasks`. action='resume' continues a task interrupted by a crash "
         "(status lists these as `orphaned`)."
@@ -34,7 +36,7 @@ PLUGIN = {
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "description": "start (default) | parallel (same job on several items at once) | status (running tasks) | resume (continue an orphaned/interrupted project_name) | index (rebuild workspace/INDEX.md and the memory_rag index)"},
+            "action": {"type": "STRING", "description": "start (default) | parallel (same job on several items at once) | status (running tasks) | resume (continue an orphaned/interrupted project_name) | index (rebuild workspace/INDEX.md and the memory_rag index) | queue (all background jobs: running, waiting, done)"},
             "goal": {"type": "STRING", "description": "The objective to achieve."},
             "tasks": {
                 "type": "ARRAY",
@@ -157,6 +159,7 @@ def _notify(player, project: str, outcome: dict) -> None:
 
 
 def _worker(sup, goal: str, project: str, steps: list[dict], limits: dict, player, kind=None, tasks=None, resume=False) -> None:
+    _STARTED[project] = _now()  # the run may have waited in the queue: elapsed time counts from the real start
     try:
         if resume:
             result = sup.resume(project, **{k: v for k, v in limits.items() if v is not None})
@@ -182,17 +185,20 @@ def _worker(sup, goal: str, project: str, steps: list[dict], limits: dict, playe
             outcome["report"] = str(sup._write_report(plan) or "")
         except Exception:  # noqa: BLE001
             pass
+    task_queue.mark_job(ok=outcome["ok"] or (outcome.get("status") == "interrupted" and task_queue.is_cancelled()),
+                        error=None if outcome["ok"] else str(outcome.get("reason") or outcome.get("status") or ""),
+                        output=outcome.get("final_report") or outcome.get("report"))
     _notify(player, project, outcome)
 
 
-def _index() -> str:
+def _index(player=None) -> str:
     root = FsSandbox().roots[0]
     path = _layout.update_index(root)
     out = {"ok": True, "index": str(path)}
     try:  # long-term memory (RAG): action='index' also forces a full re-index; never fails the INDEX.md rebuild
         from plugins import memory_rag
 
-        out["memory"] = memory_rag.index(workspace=Path(root), force=True)
+        out["memory"] = memory_rag.index_job(workspace=Path(root), force=True, player=player)
     except Exception as exc:  # noqa: BLE001
         out["memory"] = {"ok": False, "error": str(exc)}
     return _json(out)
@@ -216,7 +222,7 @@ def _stamp(value) -> float | None:
 def _active_runs(exclude_current: bool = False) -> list[tuple[str, object]]:
     from plugins import subagents
 
-    me = threading.current_thread()
+    me = task_queue.current_job() or threading.current_thread()
     return [
         (project, sup) for project, (sup, thread) in list(subagents._RUNS.items())
         if thread.is_alive() and project not in _NOTIFYING and not (exclude_current and thread is me)
@@ -307,6 +313,14 @@ def _load_plan_file(project: str) -> dict:
         return {}
 
 
+def _job_for(project: str):
+    from plugins import subagents
+
+    entry = subagents._RUNS.get(project)
+    job = entry[1] if entry else None
+    return job if isinstance(job, task_queue.Job) else None
+
+
 def status(include_recent: bool = False) -> str:
     """Live view of the background tasks: how many, for how long and how far along.
 
@@ -320,10 +334,19 @@ def status(include_recent: bool = False) -> str:
             plan = sup.load_plan(project)
         except Exception:  # noqa: BLE001 - a plan being rewritten must not break the monitor
             plan = {}
-        active.append(_describe(project, plan, True))
+        info = _describe(project, plan, True)
+        job = _job_for(project)
+        if job is not None and job.status == task_queue.PENDING:
+            info.update(status="queued", current_step="In coda: in attesa di uno slot libero", elapsed_time=0.0)
+        if job is not None:
+            info["job_id"] = job.id
+        active.append(info)
     out: dict = {"ok": True, "active_processes": len(active), "processes": active}
     if not active or include_recent:
         out["recent"] = _recent_finished()
+    queue = task_queue.get_job_manager().snapshot()
+    if queue["pending"] or queue["running"]:
+        out["queue"] = {"pending": queue["pending"], "running": queue["running"], "message": task_queue.describe_queue(queue)}
     orphans = _orphans()
     if orphans:
         out["orphaned"] = orphans
@@ -345,12 +368,33 @@ def _log_active(player) -> None:
 
 def _track_in_ui(player, project: str) -> None:
     """Ask the HUD to show a live progress widget for the task (it marshals itself onto the Qt thread)."""
-    track = getattr(player, "track_background_task", None)
-    if callable(track):
-        try:
-            track(project)
-        except Exception:  # noqa: BLE001 - the UI is optional, never fail the task for it
-            pass
+    task_queue.track_in_ui(player, project)
+
+
+def _job_progress(project: str, sup) -> dict:
+    """Live progress of a running swarm job, read from its plan (the job queue shows it as-is)."""
+    try:
+        plan = sup.load_plan(project)
+    except Exception:  # noqa: BLE001 - a plan being rewritten must not break the monitor
+        plan = {}
+    info = _describe(project, plan, True)
+    extra = {k: info[k] for k in ("steps_done", "steps_total", "parallel") if k in info}
+    return {"progress": info["progress_percentage"], "current_step": info["current_step"], "extra": extra}
+
+
+def _launch(sup, project: str, worker_args: tuple, player):
+    """Queue the swarm on the central job queue; ``subagents._RUNS`` keeps the (supervisor, job) pair for stop/status."""
+    from plugins import subagents
+
+    stop = getattr(sup, "stop", None)
+    job = task_queue.get_job_manager().enqueue(
+        f"Swarm {project}", _worker, *worker_args, kind="swarm", key=project,
+        on_cancel=stop if callable(stop) else None, progress_source=lambda: _job_progress(project, sup))
+    subagents._RUNS[project] = (sup, job)  # lets `subagents stop` interrupt it
+    _STARTED[project] = _now()
+    _log_active(player)
+    _track_in_ui(player, project)
+    return job
 
 
 def _speak_missing_key(player):
@@ -386,13 +430,7 @@ def _resume(parameters: dict, player) -> str:
             return _json({"ok": False, "error": f"project '{project}' is already completed"})
         sup.on_missing_key = _speak_missing_key(player)
         limits = {"max_steps": _int(parameters.get("max_steps"), 12), "max_model_calls": _int(parameters.get("max_model_calls"), 60)}
-        thread = threading.Thread(target=_worker, args=(sup, str(plan["goal"]), project, [], limits, player, None, None, True),
-                                  name=f"run-swarm-{project}", daemon=True)
-        subagents._RUNS[project] = (sup, thread)
-        _STARTED[project] = _now()
-        thread.start()
-        _log_active(player)
-        _track_in_ui(player, project)
+        _launch(sup, project, (sup, str(plan["goal"]), project, [], limits, player, None, None, True), player)
         return _json({"ok": True, "resumed": project, "message": "Task ripreso dal checkpoint. Ti avviserò al termine."})
     except Exception as exc:  # noqa: BLE001
         return _json({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
@@ -407,11 +445,13 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
             return _json({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
     if action == "index":
         try:
-            return _index()
+            return _index(player)
         except Exception as exc:  # noqa: BLE001
             return _json({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+    if action in ("queue", "queue_status"):
+        return _json(dict(task_queue.get_job_manager().snapshot(), message=task_queue.describe_queue()))
     if action not in ("start", "parallel", "resume"):
-        return _json({"ok": False, "error": "action must be 'start', 'parallel', 'resume', 'status' or 'index'"})
+        return _json({"ok": False, "error": "action must be 'start', 'parallel', 'resume', 'status', 'queue' or 'index'"})
     if action == "resume":
         return _resume(parameters, player)
     parallel = action == "parallel"
@@ -453,17 +493,7 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
                 "max_steps": _int(parameters.get("max_steps"), 12),
                 "max_model_calls": _int(parameters.get("max_model_calls"), 60),
             }
-        thread = threading.Thread(
-            target=_worker,
-            args=(sup, goal, project, steps, limits, player, kind, tasks),
-            name=f"run-swarm-{project}",
-            daemon=True,
-        )
-        subagents._RUNS[project] = (sup, thread)  # lets `subagents stop` interrupt it
-        _STARTED[project] = _now()
-        thread.start()
-        _log_active(player)
-        _track_in_ui(player, project)
+        _launch(sup, project, (sup, goal, project, steps, limits, player, kind, tasks), player)
         message = (f"Swarm avviato: {len(tasks)} task in parallelo (al massimo {subagents.MAX_LLM_CONCURRENCY} chiamate "
                    "al modello alla volta), poi sintesi in final_report.md. Ti avviserò al termine."
                    if tasks else "Task avviato in background con successo. Ti avviserò al termine.")

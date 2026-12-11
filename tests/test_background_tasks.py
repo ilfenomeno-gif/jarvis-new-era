@@ -335,3 +335,95 @@ def test_parallel_task_shows_one_bar_per_thread_and_a_combined_counter(monkeypat
         assert all("✓" in bars[i][0].text() for i in (1, 2, 3))  # the per-thread bars stay in the finished message
     finally:
         _close(panel, app)
+
+
+def _queued(name, label=None):
+    return {"project_name": name, "name": label or name, "status": "queued", "progress_percentage": 0,
+            "elapsed_time": 0.0, "current_step": "In attesa"}
+
+
+def test_queue_view_shows_one_running_and_two_waiting_jobs_with_summary_and_cancel(monkeypatch):
+    app = _app(monkeypatch)
+    from ui_components.background_tasks import BackgroundTaskTracker
+    from ui_components.mark58_deck import M58
+
+    feed = Feed()
+    feed.processes = [dict(_running("memory:index", 45, 75, "3/7 · Projects/a.md"), name="Indicizzazione memoria"),
+                      _queued("plugin:meteo", "Plugin meteo"), _queued("swarm-x", "Swarm x")]
+    cancelled = []
+    panel = BackgroundTaskTracker(poll=feed, cancel_fn=cancelled.append)
+    try:
+        for name in ("memory:index", "plugin:meteo", "swarm-x"):
+            panel.track(name)
+        assert panel.summary_text == "In coda: 2 · In esecuzione: 1" and panel.summary.text() == panel.summary_text
+        run, wait = panel.rows["memory:index"], panel.rows["plugin:meteo"]
+        assert run.title.text() == "Indicizzazione memoria" and run.percent.text() == "45%"
+        assert run.elapsed.text() == "01:15" and "3/7" in run.step.text() and run.bar.value() == 45
+        assert wait.percent.text() == "In coda" and wait.bar.value() == 0 and M58.AMB in wait.percent.styleSheet()
+        assert not any(r.cancel_btn.isHidden() for r in panel.rows.values())
+
+        wait.cancel_btn.click()  # "Annulla" on a waiting job
+        assert cancelled == ["plugin:meteo"] and not wait.cancel_btn.isEnabled()
+
+        feed.processes = [_running("swarm-x", 10, 3)]
+        feed.recent = [
+            {"project_name": "memory:index", "status": "completed", "elapsed_time": 80, "report": ""},
+            {"project_name": "plugin:meteo", "status": "cancelled", "elapsed_time": 0, "reason": "cancelled before it started"},
+        ]
+        panel.refresh()
+        assert panel.summary_text == "In coda: 0 · In esecuzione: 1"
+        assert run.finished and run.percent.text() == "Completato" and M58.GREEN in run.bar.styleSheet()
+        assert wait.finished and wait.percent.text() == "Annullato" and wait.cancel_btn.isHidden()
+        assert not panel.rows["swarm-x"].finished and not panel.rows["swarm-x"].cancel_btn.isHidden()
+
+        feed.processes, feed.recent = [], [{"project_name": "swarm-x", "status": "failed", "elapsed_time": 9, "reason": "HTTP 401"}]
+        panel.refresh()
+        failed = panel.rows["swarm-x"]
+        assert failed.percent.text() == "Fallito" and M58.MUTED in failed.bar.styleSheet() and "HTTP 401" in failed.step.text()
+        assert panel.summary_text == "" and panel.summary.isHidden()
+    finally:
+        _close(panel, app)
+
+
+def test_default_poll_reads_the_job_manager_and_links_the_output(monkeypatch, tmp_path):
+    app = _app(monkeypatch)
+    from core import task_queue
+    from ui_components.background_tasks import BackgroundTaskTracker, default_poll
+
+    gate = threading.Event()
+    docs = tmp_path / "docs.md"
+    docs.write_text("# d", encoding="utf-8")
+
+    def blocked(label):
+        task_queue.report_progress(40, f"{label} in corso")
+        gate.wait(WAIT)
+        task_queue.mark_job(output=str(docs))
+
+    manager = task_queue.get_job_manager()
+    first = manager.enqueue("Primo", blocked, "uno", key="job-a")
+    second = manager.enqueue("Secondo", blocked, "due", key="job-b")
+    third = manager.enqueue("Terzo", blocked, "tre", key="job-c")
+    panel = BackgroundTaskTracker(poll=default_poll)
+    try:
+        _wait_for(app, lambda: first.current_step and second.current_step)
+        data = default_poll()
+        assert data["counts"] == {"pending": 1, "running": 2}
+        states = {p["project_name"]: p["status"] for p in data["processes"]}
+        assert states == {"job-a": "running", "job-b": "running", "job-c": "queued"}
+        for key in ("job-a", "job-c"):
+            panel.track(key)
+        assert panel.summary_text == "In coda: 1 · In esecuzione: 2"
+        assert panel.rows["job-c"].percent.text() == "In coda"
+
+        panel.rows["job-c"].cancel_btn.click()  # real cancel through the manager
+        assert third.status == task_queue.CANCELLED and panel.rows["job-c"].percent.text() == "Annullato"
+
+        gate.set()
+        assert first.wait(WAIT)
+        panel.refresh()
+        row = panel.rows["job-a"]
+        assert row.finished and row.percent.text() == "Completato" and row.report == str(docs)
+        assert "Apri il report" in row.step.text()
+    finally:
+        gate.set()
+        _close(panel, app)

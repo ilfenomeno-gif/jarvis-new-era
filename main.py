@@ -217,7 +217,10 @@ SWARM_POLICY = (
     "'HTTP 401' (es. chiave API non valida); cita il testo dell'errore così com'è, poi proponi una soluzione "
     "(es. fornire una chiave valida con action='configure'). "
     "Se l'utente ti chiede di ricordare qualcosa del passato, usa il tool `memory_rag.search` per trovare "
-    "le informazioni (action='search', query, limit); per reindicizzare la memoria usa `run_swarm` con action='index'."
+    "le informazioni (action='search', query, limit); per reindicizzare la memoria usa `run_swarm` con action='index'. "
+    "Se l'utente chiede quanti lavori ci sono in coda o cosa stai facendo, usa il tool `queue_status` (o `run_swarm` "
+    "con action='queue') e leggi a voce il campo `message`: lavori in esecuzione, in attesa e avanzamento; per "
+    "annullare un lavoro usa `queue_status` con action='cancel' e job_id."
 )
 SCREEN_POLICY = (
     "Se l'utente dice 'guarda lo schermo', 'cosa vedo' o simili, chiama il tool `screen_control` con "

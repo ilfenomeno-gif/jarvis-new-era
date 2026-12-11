@@ -20,7 +20,7 @@ KEEP_TOOLS = frozenset({
     "read_active_page", "stop_reading", "terminal_run", "code_helper", "send_message",
     "flight_finder", "schedule_task", "delegate_task", "research_agent", "undo",
     "shutdown_jarvis", "organize_chat",
-    "run_swarm", "subagents", "fs_sandbox", "mcp_gateway", "screen_control", "chrome_reader", "self_extension", "memory_rag",
+    "run_swarm", "subagents", "fs_sandbox", "mcp_gateway", "screen_control", "chrome_reader", "self_extension", "memory_rag", "queue_status",
 })
 
 MAX_DESCRIPTION = 150

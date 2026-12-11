@@ -21,6 +21,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from core import task_queue
 from core.paths import get_writable_path
 
 PLUGIN = {
@@ -273,8 +274,12 @@ def index(workspace: Path | None = None, force: bool = False) -> dict:
                 col.delete(where={"path": {"$ne": ""}})
             seen: dict[str, dict] = {}
             indexed = skipped = chunks_added = 0
-            for path in _source_files(ws):
+            files = _source_files(ws)
+            task_queue.report_progress(0, f"Scansione di {len(files)} file")
+            for number, path in enumerate(files, 1):
+                task_queue.check_cancelled()
                 rel = path.relative_to(ws).as_posix()
+                task_queue.report_progress(number / max(1, len(files)) * 100, f"{number}/{len(files)} · {rel}")
                 try:
                     raw = path.read_text(encoding="utf-8", errors="replace")
                 except OSError:
@@ -305,8 +310,33 @@ def index(workspace: Path | None = None, force: bool = False) -> dict:
             _save_state(ws, embedder, seen)
             return {"ok": True, "indexed_files": indexed, "unchanged_files": skipped, "removed_files": removed,
                     "chunks_added": chunks_added, "total_chunks": col.count(), "embedder": embedder.name}
+    except task_queue.JobCancelled:
+        raise
     except Exception as exc:  # noqa: BLE001 - memory must never crash the caller
         return {"ok": False, "error": f"memory index failed: {exc}"}
+
+
+INDEX_WAIT_S = 8.0  # small indexes finish within this and are returned synchronously; big ones keep running in the queue
+
+
+def index_job(workspace: Path | None = None, force: bool = False, wait: float = INDEX_WAIT_S, player=None) -> dict:
+    """Run ``index`` as a queued background job (progress per file in the HUD) and return its result.
+
+    If the index is still running after ``wait`` seconds the call returns ``{"queued": True, "job_id": ...}``
+    and the job goes on in the background; a second request while one is active reuses the same job.
+    """
+    ws = Path(workspace or WORKSPACE)
+    job, done = task_queue.run_job_blocking(
+        "Indicizzazione memoria", index, ws, force, wait=wait, player=player, kind="memory", key="memory:index",
+        unique=True, timeout=1800)
+    if not done:
+        return {"ok": True, "queued": True, "job_id": job.id,
+                "message": "Indicizzazione della memoria in corso in background (vedi coda lavori)."}
+    if job.status == task_queue.CANCELLED:
+        return {"ok": False, "error": "memory index cancelled"}
+    if isinstance(job.result, dict):
+        return job.result
+    return {"ok": False, "error": job.error or "memory index failed"}
 
 
 def search(query: str, limit: int = 5, workspace: Path | None = None, max_distance: float | None = None) -> dict:
@@ -394,7 +424,7 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
     parameters = parameters or {}
     action = str(parameters.get("action") or "search").strip().lower()
     if action == "index":
-        return _json(index())
+        return _json(index_job(player=player))
     if action == "clear":
         return _json(clear())
     if action == "search":

@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
-from core import env_secrets, plugin_deps, plugin_manifest, plugin_sandbox
+from core import env_secrets, plugin_deps, plugin_manifest, plugin_sandbox, task_queue
 from core.guardrails import resolve_safe_path
 from core.paths import get_base_path, get_writable_path
 from core.plugin_guard import NAME_RE, validate_plugin_source
@@ -405,6 +405,7 @@ def _finish(ctx: _Ctx, entry: dict, vrec: dict, source: str, meta: dict, player,
                         f"action='configure' plugin_name='{ctx.name}' key_name='{missing[0]}' key_value='...'."),
         }
     vrec.pop("awaiting_keys", None)
+    task_queue.report_progress(75, "Smoke test")
     _move(ctx, vrec, "testing", "smoke test")
     path = ctx.vdir / vrec["file"]
     passed, detail = _smoke(path, meta, smoke_args)
@@ -422,6 +423,7 @@ def _finish(ctx: _Ctx, entry: dict, vrec: dict, source: str, meta: dict, player,
             "hint": "Fix the code and call create_plugin again" + (f"; v{live} stays active." if live else "."),
         }
     _audit("smoke_passed", ctx.name, version=vrec["version"], output=detail[:120])
+    task_queue.report_progress(90, "Attivazione")
     return _promote(ctx, entry, vrec, source, meta)
 
 
@@ -462,6 +464,7 @@ def _create_locked(ctx: _Ctx, desc: str, source: str, digest: str, player, templ
     name = ctx.name
     entry = ctx.entry
     kind = None
+    task_queue.report_progress(10, "Generazione e validazione del codice")
     if not source.strip():
         kind = str(template or (entry or {}).get("template") or choose_template(desc)).strip().lower()
         if kind not in KINDS:
@@ -498,6 +501,7 @@ def _create_locked(ctx: _Ctx, desc: str, source: str, digest: str, player, templ
     notes: list[str] = []
     dep_failure = None
     deps = list(meta.get("dependencies") or [])
+    task_queue.report_progress(30, "Dipendenze" if deps else "Controlli di sicurezza superati")
     if deps:
         installed = plugin_deps.ensure_dependencies(deps)
         if not installed.ok:
@@ -541,6 +545,7 @@ def _create_locked(ctx: _Ctx, desc: str, source: str, digest: str, player, templ
     _audit("updated" if updated else "created", name, path=str(ctx.vdir / vrec["file"]), sha256=digest,
            description=desc[:300], version=version, template=kind)
     _move(ctx, vrec, "draft", "created")
+    task_queue.report_progress(60, "Codice salvato in bozza")
 
     if dep_failure is not None:
         vrec["error"] = entry["last_error"] = f"dependency install failed: {dep_failure.error}"[:300]
@@ -734,6 +739,31 @@ def _call_plugin(name: str, arguments_json) -> dict:
     return {"ok": True, "plugin": name, "result": output}
 
 
+QUEUE_WAIT_S = 120.0  # a create/smoke-test normally ends well within this; longer ones keep running in the queue
+
+
+def _queued(label: str, func, *args, **kwargs) -> dict:
+    """Create/upgrade through the central job queue (visible in the HUD); the caller still gets the final result."""
+    name = str(args[0] or "").strip() if args else ""
+
+    def job():
+        result = func(*args, **kwargs)
+        if isinstance(result, dict):
+            task_queue.mark_job(ok=bool(result.get("ok")), error=None if result.get("ok") else str(result.get("error", "")),
+                                output=str(_docs_path(_ctx(name).folder)) if result.get("ok") and name else None)
+        return result
+
+    job_ref, done = task_queue.run_job_blocking(f"{label} {name}".strip(), job, wait=QUEUE_WAIT_S, kind="plugin",
+                                                key=f"plugin:{name}" if name else None, timeout=600,
+                                                player=kwargs.get("player"))
+    if not done:
+        return {"ok": True, "queued": True, "job_id": job_ref.id, "plugin": name,
+                "message": f"La creazione del plugin '{name}' è in coda/in corso in background (vedi coda lavori)."}
+    if isinstance(job_ref.result, dict):
+        return job_ref.result
+    return {"ok": False, "error": job_ref.error or "plugin job did not return a result"}
+
+
 def run(parameters: dict, player=None, session_memory=None) -> str:
     params = parameters or {}
     action = str(params.get("action") or "create_plugin").strip().lower()
@@ -741,12 +771,13 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
     try:
         if action == "create_plugin":
             smoke = params.get("arguments_json")
-            return _json(create_plugin(
-                name, params.get("description"), params.get("code"), player=player, template=params.get("template"),
-                template_options=params.get("template_options"), smoke_args=_parse_options(smoke) if smoke else None))
+            return _json(_queued(
+                "Plugin", create_plugin, name, params.get("description"), params.get("code"), player=player,
+                template=params.get("template"), template_options=params.get("template_options"),
+                smoke_args=_parse_options(smoke) if smoke else None))
         if action == "upgrade":
-            return _json(upgrade_plugin(name, params.get("description"), params.get("code"), player=player,
-                                        template_options=params.get("template_options")))
+            return _json(_queued("Upgrade plugin", upgrade_plugin, name, params.get("description"), params.get("code"),
+                                 player=player, template_options=params.get("template_options")))
         if action == "configure":
             return _json(configure_plugin(name, params.get("key_name"), params.get("key_value"), player=player))
         if action in ("list", "list_plugins"):

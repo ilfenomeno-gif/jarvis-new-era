@@ -45,7 +45,7 @@ def test_cold_and_warm_boot_within_budget(tmp_path: Path) -> None:
         last_refs_count = len(refs)
         assert reg.imported_names == set()
 
-    assert last_refs_count == 163
+    assert last_refs_count == 164
     assert _median(cold_timings_ms) <= 150.0, f"Cold boot median too slow: {cold_timings_ms}"
 
     # Warm boot on the populated temp cache
@@ -56,9 +56,9 @@ def test_cold_and_warm_boot_within_budget(tmp_path: Path) -> None:
     warm_refs = reg_warm.scan_unified()
     warm_ms = (time.perf_counter() - t1) * 1000.0
 
-    assert len(warm_refs) == 163
+    assert len(warm_refs) == 164
     assert warm_ms <= 40.0, f"Warm boot too slow: {warm_ms:.2f}ms"
-    assert get_kernel_metrics().registry_cache_hits >= 163
+    assert get_kernel_metrics().registry_cache_hits >= 164
 
 
 def test_corrupt_registry_cache_recovers_silently(tmp_path: Path) -> None:
@@ -69,14 +69,14 @@ def test_corrupt_registry_cache_recovers_silently(tmp_path: Path) -> None:
 
     reg = NeuralPluginRegistry(PLUGINS_DIR, actions_dir=ACTIONS_DIR, cache_path=cache_path)
     refs = reg.scan_unified()
-    assert len(refs) == 163
+    assert len(refs) == 164
     assert reg.imported_names == set()
 
     # Also test wrong schema type (list instead of dict)
     cache_path.write_text("[]", encoding="utf-8")
     reg2 = NeuralPluginRegistry(PLUGINS_DIR, actions_dir=ACTIONS_DIR, cache_path=cache_path)
     refs2 = reg2.scan_unified()
-    assert len(refs2) == 163
+    assert len(refs2) == 164
 
 
 def test_no_threadpool_and_multiprocessing_pool_over_32_files(tmp_path: Path, monkeypatch) -> None:
@@ -136,7 +136,7 @@ def test_repo_registry_cache_portability_and_counts() -> None:
     assert REPO_CACHE.is_file(), "data/registry_cache.json must exist as pre-warmed build artifact"
     payload = json.loads(REPO_CACHE.read_text(encoding="utf-8"))
     entries = payload.get("entries", {})
-    assert isinstance(entries, dict) and len(entries) >= 163
+    assert isinstance(entries, dict) and len(entries) >= 164
 
     for key, val in entries.items():
         assert not Path(key).is_absolute(), f"Cache key must be repo-relative, got {key!r}"
@@ -158,8 +158,8 @@ def test_repo_registry_cache_portability_and_counts() -> None:
     warm_ms = (time.perf_counter() - t0) * 1000.0
     plugins_count = sum(1 for r in refs.values() if r.kind == "plugin")
     actions_count = sum(1 for r in refs.values() if r.kind == "action")
-    assert len(refs) == 163
-    assert plugins_count == 31
+    assert len(refs) == 164
+    assert plugins_count == 32
     assert actions_count == 132
     assert "app_launcher" in refs
     assert "vscode_agent" in refs
