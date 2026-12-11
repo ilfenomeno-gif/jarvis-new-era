@@ -8,6 +8,7 @@ path acquires it.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from collections.abc import Callable
@@ -20,6 +21,8 @@ from plugins.synthesizer import _SYNTH_ROLES
 
 PLUGIN_HELPER = True
 
+# Per-step retries (the failed step is redone with the error as feedback) before it is marked "failed_partial".
+DEFAULT_MAX_RETRIES = 2
 # Swarm mode: at most this many model calls run at once across every parallel task (Ollama / API rate limits).
 MAX_LLM_CONCURRENCY = 2
 _MAX_PARALLEL_TASKS = 8
@@ -95,6 +98,10 @@ class OrchestratorMixin:
                                        _after_step=after_step)
                 if result.get("ok") or result.get("interrupted") or last or "step_id" not in result:
                     break
+                if result.get("degraded"):
+                    if self._degraded:
+                        break  # every provider is down: another attempt would only wait for the same failure
+                    self._degraded = True
                 attempt += 1
                 feedback = f"\n\nThe previous attempt failed: {str(result.get('error', ''))[:300]}\nAvoid that failure."
                 self._trace(project, "route", decision="retry", role=item["role"], attempt=attempt, parallel_task=index)
@@ -178,14 +185,54 @@ class OrchestratorMixin:
             futures = [pool.submit(self._parallel_task, project, i, it, str(goal), len(items))
                        for i, it in enumerate(items, 1)]
             results = [f.result() for f in futures]
+        return self._finish_parallel(project, str(goal), results, synth_role)
 
+    def resume_parallel(self, project: str, max_model_calls: int | None = None) -> dict:
+        """Continue a swarm-mode plan that was interrupted or orphaned by a crash.
+
+        Tasks already ``done`` keep their ``.tmp`` output; the others are run again and the synthesis is redone.
+        """
+        project = _slug(project)
+        plan = self.load_plan(project)
+        par = plan.get("parallel") or {}
+        entries = {t["index"]: t for t in par.get("tasks", [])}
+        queued = {q["pindex"]: q for q in plan.get("queue", []) if "pindex" in q}
+        if not entries or not par.get("synthesizer"):
+            return {"ok": False, "status": "failed", "error": f"project '{project}' is not a resumable swarm plan"}
+        goal, total = str(plan.get("goal", "")), len(entries)
+        self._stop.clear()
+        with self._count_lock:
+            self._calls_total = int(plan.get("model_calls", 0))
+        self._max_calls = self._calls_total + (max(1, int(max_model_calls)) if max_model_calls else 20 * total + 10)
+        results: dict[int, dict] = {}
+        pending: list[int] = []
+        for index, entry in sorted(entries.items()):
+            tmp = self._tmp_file(project, index)
+            if entry.get("status") == "done" and tmp.exists():
+                results[index] = {"index": index, "role": entry["role"], "task": entry["task"], "status": "done", "ok": True,
+                                  "interrupted": False, "output": "", "error": None,
+                                  "text": tmp.read_text(encoding="utf-8")}
+            else:
+                pending.append(index)
+        workers, _ = plugin_registry.parallel_workers(max(1, min(len(pending), _MAX_PARALLEL_WORKERS)))
+        self._parallel_update(project, lambda p: p.update(status="running", reason=""))
+        self._trace(project, "parallel_resume", pending=pending, kept=sorted(results))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"swarm-{project}") as pool:
+            futures = {i: pool.submit(self._parallel_task, project, i,
+                                      {"role": queued.get(i, entries[i])["role"], "task": queued.get(i, entries[i])["task"]},
+                                      goal, total) for i in pending}
+            for i, future in futures.items():
+                results[i] = future.result()
+        return self._finish_parallel(project, goal, [results[i] for i in sorted(results)], par["synthesizer"])
+
+    def _finish_parallel(self, project: str, goal: str, results: list[dict], synth_role: str) -> dict:
         failed = [r for r in results if r["status"] == "failed"]
         interrupted = next((r for r in results if r["interrupted"]), None)
         status, reason, final = "completed", "", ""
         if interrupted or self._stop.is_set():
             status, reason = "interrupted", (interrupted or {}).get("error") or "stop requested"
         else:
-            synth = self._synthesize(project, str(goal), results, synth_role)
+            synth = self._synthesize(project, goal, results, synth_role)
             if synth.get("interrupted"):
                 status, reason = "interrupted", synth["error"]
             elif not synth.get("path"):
@@ -220,6 +267,7 @@ class OrchestratorMixin:
         plan.update(status="running", limits={"max_steps": max_steps, "max_model_calls": self._max_calls})
         self.save_plan(plan)
         status, reason, executed = "completed", "", 0
+        partial: list[str] = []
         while True:
             plan = self.load_plan(project)
             if not plan.get("queue"):
@@ -251,7 +299,11 @@ class OrchestratorMixin:
                 break
             if not result.get("ok"):
                 attempts = int(item.get("attempts", 0)) + 1
-                if attempts <= self.max_retries:
+                # With every provider down a retry cannot succeed: skip it once the outage has been seen.
+                hopeless = bool(result.get("degraded")) and self._degraded
+                if result.get("degraded"):
+                    self._degraded = True
+                if attempts <= self.max_retries and not hopeless:
                     # Conditional routing: redo the failed step with the failure as feedback.
                     plan["queue"][0] = dict(item, attempts=attempts, feedback=str(result.get("error", ""))[:300])
                     self._trace(project, "route", decision="retry", role=item["role"], attempt=attempts)
@@ -259,6 +311,7 @@ class OrchestratorMixin:
                     continue
             plan["queue"].pop(0)
             executed += 1
+            self._stamp_checkpoint(plan)
             if result.get("ok"):
                 if item["role"] == "reviewer":
                     rejection = self._route_after_review(project, plan, plan["steps"][-1])
@@ -270,10 +323,15 @@ class OrchestratorMixin:
                 self.save_plan(plan)
                 self._write_artifact(project, plan["steps"][-1])
             else:
+                # Retries exhausted: the step is kept as "failed_partial" and the run goes on with the rest.
+                self._mark_failed_partial(plan, item, result)
+                partial.append(f"{item['role']}: {self._failure_reason(result)}")
+                self._trace(project, "route", decision="failed_partial", role=item["role"], error=result.get("error"))
                 self.save_plan(plan)
-                status, reason = "failed", result.get("error", "")
-                break
         plan = self.load_plan(project)
+        if partial and status == "completed":
+            status = "failed"
+            reason = f"{len(partial)} step(s) failed_partial ({'; '.join(p[:100] for p in partial)}); report still produced"
         plan.update(status=status, reason=reason, model_calls=self._calls_total)
         if status == "completed" and plan.get("enforce_output"):
             gap = self._output_gap(plan)
@@ -283,7 +341,27 @@ class OrchestratorMixin:
         self.save_plan(plan)
         if status == "completed":
             self._learn_procedure(plan)
+        final = self._ensure_final_report(project, plan) if status == "failed" else ""
         self._trace(project, "run_end", status=status, reason=reason, steps_run=executed, model_calls=self._calls_total)
         report = self._write_report(plan)
         return {"ok": status == "completed", "status": status, "reason": reason, "steps_run": executed,
-                "report": report, "folder": plan.get("folder", "")}
+                "report": report, "folder": plan.get("folder", ""), **({"final_report": final} if final else {})}
+
+    @staticmethod
+    def _mark_failed_partial(plan: dict, item: dict, result: dict) -> None:
+        step_id = result.get("step_id")
+        step = next((s for s in plan["steps"] if s.get("id") == step_id), None) if step_id else None
+        if step is None:  # the failure happened before a step was recorded (e.g. unknown role)
+            step = {"id": len(plan["steps"]) + 1, "role": item.get("role", "?"), "task": str(item.get("task", ""))[:500],
+                    "output": "", "error": result.get("error"), "files": {}, "skipped": [], "sources": {},
+                    "finished": _now()}
+            plan["steps"].append(step)
+        step["status"] = "failed_partial"
+
+    @staticmethod
+    def _stamp_checkpoint(plan: dict) -> None:
+        """Marker written with every finished step so a crashed run (OOM, reboot) can be recognised and resumed."""
+        plan["checkpoint"] = {
+            "ts": _now(), "steps_done": sum(1 for s in plan["steps"] if s.get("status") == "done"),
+            "steps_total": len(plan["steps"]), "queue_left": len(plan.get("queue") or []), "pid": os.getpid(),
+        }

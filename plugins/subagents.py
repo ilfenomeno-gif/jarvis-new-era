@@ -35,9 +35,11 @@ from plugins._subagent_core import (  # noqa: F401
 )
 from plugins.fs_sandbox import FsSandbox
 from plugins.orchestrator import (  # noqa: F401
-    MAX_LLM_CONCURRENCY, OrchestratorMixin, _MAX_PARALLEL_TASKS, _MAX_PARALLEL_WORKERS, _PARALLEL_UNSAFE_ROLES,
+    DEFAULT_MAX_RETRIES, MAX_LLM_CONCURRENCY, OrchestratorMixin, _MAX_PARALLEL_TASKS, _MAX_PARALLEL_WORKERS,
+    _PARALLEL_UNSAFE_ROLES,
 )
 from plugins.planner import PlannerMixin
+from plugins.resilience import TOOL_FALLBACKS, UNVERIFIED_NOTE, ResilienceMixin  # noqa: F401
 from plugins.synthesizer import (  # noqa: F401
     SynthesizerMixin, _APOLOGY_LINE, _PLACEHOLDER_URL_LINE, _SYNTH_EXCERPT_CHARS, _SYNTH_ROLES, _clean_report_text,
 )
@@ -212,9 +214,10 @@ def restrict_role(role: Role, *texts: str) -> Role:
     return replace(role, tools=tools, prompt=role.prompt + _BROWSER_BAN_NOTE)
 
 
-class Supervisor(PlannerMixin, OrchestratorMixin, SynthesizerMixin):
+class Supervisor(PlannerMixin, OrchestratorMixin, SynthesizerMixin, ResilienceMixin):
     """Facade: state, model calls, tool execution and delegation live here; planning (``plugins.planner``),
-    parallel/sequential execution (``plugins.orchestrator``) and reporting (``plugins.synthesizer``) are mixins."""
+    parallel/sequential execution (``plugins.orchestrator``), reporting (``plugins.synthesizer``) and tool
+    fallbacks / key self-healing (``plugins.resilience``) are mixins."""
     def __init__(
         self,
         sandbox: FsSandbox | None = None,
@@ -226,7 +229,7 @@ class Supervisor(PlannerMixin, OrchestratorMixin, SynthesizerMixin):
         memory=None,
         approver: Callable[[str, str, dict], bool] | None = None,
         reflexion: bool = False,
-        max_retries: int = 1,
+        max_retries: int | None = None,
         max_revisions: int = 1,
         chrome=None,
     ) -> None:
@@ -244,7 +247,12 @@ class Supervisor(PlannerMixin, OrchestratorMixin, SynthesizerMixin):
         # No approver means such tools are denied (safe default for unattended runs).
         self.approver = approver
         self.reflexion = reflexion
-        self.max_retries = max(0, int(max_retries))
+        if max_retries is None:  # per-step retries: explicit argument > config/subagents.json "max_retries" > 2
+            max_retries = self.config.get("max_retries", DEFAULT_MAX_RETRIES)
+        try:
+            self.max_retries = max(0, int(max_retries))
+        except (TypeError, ValueError):
+            self.max_retries = DEFAULT_MAX_RETRIES
         self.max_revisions = max(0, int(max_revisions))
         self._lock = threading.Lock()
         self._plan_lock = threading.RLock()  # plan read-modify-write cycles of concurrent parallel tasks
@@ -252,6 +260,9 @@ class Supervisor(PlannerMixin, OrchestratorMixin, SynthesizerMixin):
         self._stop = threading.Event()
         self._calls_total = 0
         self._max_calls: int | None = None
+        self.on_missing_key: Callable[[str, str], None] | None = None  # asked once per missing API key
+        self._asked_keys: set[str] = set()
+        self._degraded = False  # every provider failed: further retries cannot help
 
     # -- helpers ------------------------------------------------------------
     def _web_module(self):
@@ -391,7 +402,8 @@ class Supervisor(PlannerMixin, OrchestratorMixin, SynthesizerMixin):
         return "\n\n".join(chunks)[:_MAX_CONTEXT_CHARS]
 
     # -- tool execution -----------------------------------------------------------
-    def _exec_tool(self, role: Role, name: str, args: dict, project: str, run: dict) -> dict:
+    def _exec_tool_once(self, role: Role, name: str, args: dict, project: str, run: dict) -> dict:
+        """One tool call without fallbacks; ``ResilienceMixin._exec_tool`` wraps it with the fallback chain."""
         if name not in role.tools:
             return {"ok": False, "error": f"tool '{name}' is not declared for role '{role.name}'"}
         if run.get("readonly") and (name in _WRITE_TOOLS or name.endswith((".mkdir", ".copy", ".move"))):
@@ -616,14 +628,20 @@ class Supervisor(PlannerMixin, OrchestratorMixin, SynthesizerMixin):
             reply = provider.chat(messages)
         run["model_calls"] += 1
         self._count_call()
+        used = getattr(provider, "last_used", "")
+        skipped = getattr(provider, "skipped", None)
+        if skipped:
+            self._trace(project, "provider_fallback", role=role, failed=[str(s)[:120] for s in skipped], used=used)
         self._trace(project, "model_call", role=role, purpose=purpose,
-                    ms=round((time.perf_counter() - started) * 1000), chars=len(reply or ""))
+                    ms=round((time.perf_counter() - started) * 1000), chars=len(reply or ""),
+                    **({"provider": used} if used else {}))
         return reply
 
     def _agent_turn(self, role: Role, task: str, context: str, project: str, run: dict) -> dict:
         provider = self._provider(role.name)
         if provider is None:
-            return {"ok": False, "error": f"no provider available for role '{role.name}' (set DEEPSEEK_API_KEY or configure config/subagents.json)"}
+            return {"ok": False, "degraded": True,
+                    "error": f"no provider available for role '{role.name}' (set DEEPSEEK_API_KEY or configure config/subagents.json)"}
         if role.name == "implementer" and _APPEND_TASK_RE.search(task):
             context = f"{context}\n\n{_APPEND_HINT}".strip()
         messages = [
@@ -631,6 +649,8 @@ class Supervisor(PlannerMixin, OrchestratorMixin, SynthesizerMixin):
             {"role": "user", "content": f"{task}\n\n{('Context:' + chr(10) + context) if context else ''}".strip()},
         ]
         run["exact_paths"] = set(self._required_files(task)) if role.name == "browser" else set()
+        run["task"] = task
+        run.pop("unverified", None)
         try:
             wrote = False
             for _ in range(_ROLE_TOOL_STEPS.get(role.name, _MAX_TOOL_STEPS) + 1):
@@ -662,11 +682,11 @@ class Supervisor(PlannerMixin, OrchestratorMixin, SynthesizerMixin):
                     if missing:
                         return {"ok": False, "error": f"browser did not save the required file(s): {', '.join(missing)}",
                                 "output": self._redact(reply)}
-                return {"ok": True, "output": self._redact(reply)}
+                return {"ok": True, "output": self._redact(self._mark_unverified(reply, run))}
         except Interrupted as exc:
             return {"ok": False, "error": str(exc), "interrupted": True}
         except _agent_llm.ProviderError as exc:
-            return {"ok": False, "error": str(exc)}
+            return {"ok": False, "error": str(exc), "degraded": True}
         return {"ok": False, "error": f"tool step limit ({_ROLE_TOOL_STEPS.get(role.name, _MAX_TOOL_STEPS)}) reached without a final answer"}
 
     def _reflect(self, provider, role: Role, task: str, reply: str, messages: list[dict], run: dict, project: str) -> str:
@@ -824,6 +844,7 @@ class Supervisor(PlannerMixin, OrchestratorMixin, SynthesizerMixin):
             plan["steps"].append(step)
             if _after_step is not None:
                 _after_step(plan, step)
+            self._stamp_checkpoint(plan)
             self.save_plan(plan)
         self._trace(project, "step", id=step["id"], role=spec.name, status=step["status"], error=step["error"],
                     model_calls=run["model_calls"], reflections=run.get("reflections", 0))

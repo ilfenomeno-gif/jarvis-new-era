@@ -1707,6 +1707,7 @@ class JarvisLive:
         self.ui.query_public_apis = self._query_public_apis
         self.ui.get_hud_runtime = self._hud_runtime_snapshot
         self.ui.request_say = self.plugin_say   # plugins: mid-task speech channel
+        self.ui.plugin_ask_config = self._plugin_ask_config   # plugins: inline API-key prompt in the chat
         self._hud = HudBridge()
         if self._symbiosis_hub is not None:
             self._hud.symbiosis_provider = self._symbiosis_hub.get_hud_state
@@ -2106,6 +2107,13 @@ class JarvisLive:
             return False
         self._pending_vision = (buffer.getvalue(), "image/jpeg", question, "screen")
         return True
+
+    def _plugin_ask_config(self, plugin_name: str, key_name: str, on_submit) -> None:
+        """Show the inline API-key input of the chat stream (the stream itself is thread safe)."""
+        chat = getattr(getattr(self.ui, "_win", None), "_chat_view", None)
+        ask = getattr(chat, "plugin_ask_config", None)
+        if callable(ask):
+            ask(plugin_name, key_name, on_submit)
 
     def plugin_say(self, instruction: str) -> None:
         """

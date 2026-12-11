@@ -104,6 +104,8 @@ class PlannerMixin:
         plan = self.load_plan(project)
         if plan.get("status") == "new":
             return {"ok": False, "error": f"no plan for project '{project}'"}
+        if plan.get("mode") == "parallel":
+            return self.resume_parallel(project, max_model_calls=max_model_calls)
         self._calls_total = int(plan.get("model_calls", 0))
         return self._execute(project, max_steps, max_model_calls)
 

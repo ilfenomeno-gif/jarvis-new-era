@@ -31,7 +31,7 @@ def make(tmp_path, replies, web=None, **kwargs):
         config={},
         provider_factory=lambda name, cfg, model=None: fake,
         web=web,
-        **kwargs,
+        **{"max_retries": 1, **kwargs},
     )
     return sup, fake, root
 

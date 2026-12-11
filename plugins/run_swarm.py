@@ -28,12 +28,13 @@ PLUGIN = {
         "workspace/Projects/<date>_<project_name>/. action='index' rebuilds workspace/INDEX.md. "
         "action='status' reports running tasks (count, elapsed seconds, progress %, current step) or the last 3 finished. "
         "action='parallel' runs several independent tasks at the same time (one thread each, max 2 model calls at once) "
-        "and merges them into final_report.md: pass `tasks`."
+        "and merges them into final_report.md: pass `tasks`. action='resume' continues a task interrupted by a crash "
+        "(status lists these as `orphaned`)."
     ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
-            "action": {"type": "STRING", "description": "start (default) | parallel (same job on several items at once) | status (running tasks) | index (rebuild workspace/INDEX.md)"},
+            "action": {"type": "STRING", "description": "start (default) | parallel (same job on several items at once) | status (running tasks) | resume (continue an orphaned/interrupted project_name) | index (rebuild workspace/INDEX.md)"},
             "goal": {"type": "STRING", "description": "The objective to achieve."},
             "tasks": {
                 "type": "ARRAY",
@@ -155,9 +156,11 @@ def _notify(player, project: str, outcome: dict) -> None:
         _NOTIFYING.discard(project)
 
 
-def _worker(sup, goal: str, project: str, steps: list[dict], limits: dict, player, kind=None, tasks=None) -> None:
+def _worker(sup, goal: str, project: str, steps: list[dict], limits: dict, player, kind=None, tasks=None, resume=False) -> None:
     try:
-        if tasks:
+        if resume:
+            result = sup.resume(project, **{k: v for k, v in limits.items() if v is not None})
+        elif tasks:
             result = sup.start_parallel(goal, project, tasks, kind=kind, max_model_calls=limits.get("max_model_calls"))
         else:
             result = sup.start(goal, project, steps=steps, kind=kind, **limits)
@@ -276,11 +279,32 @@ def _recent_finished(limit: int = 3) -> list[dict]:
             for p in plans[:limit]]
 
 
+def _orphans() -> list[dict]:
+    """Plans left "running" by a dead process: nothing is executing them, they can be continued with action='resume'."""
+    live = {p for p, _ in _active_runs()}
+    found = []
+    for item in _recent_finished(limit=50):
+        if item["status"] == "interrupted" and item["project_name"] not in live:
+            plan = _load_plan_file(item["project_name"])
+            if plan.get("status") == "running":
+                item["resume_hint"] = f"run_swarm action='resume' project_name='{item['project_name']}'"
+                found.append(item)
+    return found
+
+
+def _load_plan_file(project: str) -> dict:
+    try:
+        return json.loads(Path(FsSandbox().roots[0], ".plan", f"{project}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
 def status(include_recent: bool = False) -> str:
     """Live view of the background tasks: how many, for how long and how far along.
 
     The last 3 finished plans are added when nothing is running, or always with ``include_recent``
     (the HUD widget needs them to tell how a task that just ended finished while others still run).
+    Orphaned "running" plans (crash, reboot, OOM) are listed with the ``action='resume'`` call that continues them.
     """
     active = []
     for project, sup in _active_runs():
@@ -292,6 +316,12 @@ def status(include_recent: bool = False) -> str:
     out: dict = {"ok": True, "active_processes": len(active), "processes": active}
     if not active or include_recent:
         out["recent"] = _recent_finished()
+    orphans = _orphans()
+    if orphans:
+        out["orphaned"] = orphans
+        out["message"] = ("Signore, ci sono task rimasti a metà (probabile crash o riavvio): "
+                          + ", ".join(o["project_name"] for o in orphans)
+                          + ". Posso riprenderli con action='resume'.")
     return _json(out)
 
 
@@ -315,6 +345,51 @@ def _track_in_ui(player, project: str) -> None:
             pass
 
 
+def _speak_missing_key(player):
+    """Voice callback for the self-healing flow: asks the user for a key the supervisor could not find."""
+    def ask(key: str, message: str) -> None:
+        log = getattr(player, "write_log", None)
+        say = getattr(player, "request_say", None)
+        for fn, text in ((log, f"SYS: {message}"), (say, message)):
+            if callable(fn):
+                try:
+                    fn(text)
+                except Exception:  # noqa: BLE001
+                    pass
+    return ask
+
+
+def _resume(parameters: dict, player) -> str:
+    project = str(parameters.get("project_name") or parameters.get("project") or "").strip()
+    if not project:
+        return _json({"ok": False, "error": "project_name is required"})
+    try:
+        from plugins import subagents
+
+        project = subagents._slug(project)
+        existing = subagents._RUNS.get(project)
+        if existing and existing[1].is_alive():
+            return _json({"ok": False, "error": f"project '{project}' is already running"})
+        sup = subagents.Supervisor(memory=subagents._default_memory())
+        plan = sup.load_plan(project)
+        if plan.get("status") in (None, "new") or not plan.get("goal"):
+            return _json({"ok": False, "error": f"no plan to resume for project '{project}'"})
+        if plan.get("status") == "completed":
+            return _json({"ok": False, "error": f"project '{project}' is already completed"})
+        sup.on_missing_key = _speak_missing_key(player)
+        limits = {"max_steps": _int(parameters.get("max_steps"), 12), "max_model_calls": _int(parameters.get("max_model_calls"), 60)}
+        thread = threading.Thread(target=_worker, args=(sup, str(plan["goal"]), project, [], limits, player, None, None, True),
+                                  name=f"run-swarm-{project}", daemon=True)
+        subagents._RUNS[project] = (sup, thread)
+        _STARTED[project] = _now()
+        thread.start()
+        _log_active(player)
+        _track_in_ui(player, project)
+        return _json({"ok": True, "resumed": project, "message": "Task ripreso dal checkpoint. Ti avviserò al termine."})
+    except Exception as exc:  # noqa: BLE001
+        return _json({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+
 def run(parameters: dict, player=None, session_memory=None) -> str:
     action = str(parameters.get("action") or "start").strip().lower()
     if action == "status":
@@ -327,8 +402,10 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
             return _index()
         except Exception as exc:  # noqa: BLE001
             return _json({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
-    if action not in ("start", "parallel"):
-        return _json({"ok": False, "error": "action must be 'start', 'parallel', 'status' or 'index'"})
+    if action not in ("start", "parallel", "resume"):
+        return _json({"ok": False, "error": "action must be 'start', 'parallel', 'resume', 'status' or 'index'"})
+    if action == "resume":
+        return _resume(parameters, player)
     parallel = action == "parallel"
     raw_tasks = parameters.get("tasks")
     goal = str(parameters.get("goal") or "").strip()
@@ -348,6 +425,7 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
         if existing and existing[1].is_alive():
             return _json({"ok": False, "error": f"project '{project}' is already running"})
         sup = subagents.Supervisor(memory=subagents._default_memory())
+        sup.on_missing_key = _speak_missing_key(player)
         tasks = None
         if parallel:
             try:

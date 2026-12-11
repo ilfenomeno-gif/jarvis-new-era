@@ -66,6 +66,47 @@ class ProviderError(RuntimeError):
     pass
 
 
+class AllProvidersFailed(ProviderError):
+    """Every provider of the fallback chain failed: the caller switches to degraded mode."""
+
+    def __init__(self, failures: list[str]) -> None:
+        self.failures = list(failures)
+        super().__init__("all providers failed: " + "; ".join(self.failures))
+
+
+class FallbackChat:
+    """Tries the providers of a chain in order; the first one that answers wins.
+
+    A provider failure (HTTP 5xx/429 quota, timeout, unreachable, bad payload, missing key) moves on to the next
+    one. ``last_used`` names the provider that answered and ``skipped`` those that failed on the last call.
+    """
+
+    def __init__(self, providers: list) -> None:
+        self.providers = list(providers)
+        self.name = "chain:" + ">".join(getattr(p, "name", "?") for p in self.providers)
+        self.last_used = ""
+        self.skipped: list[str] = []
+
+    @property
+    def available(self) -> bool:
+        return any(getattr(p, "available", True) for p in self.providers)
+
+    def chat(self, messages: list[dict], max_tokens: int = 2048) -> str:
+        failures: list[str] = []
+        for provider in self.providers:
+            try:
+                reply = provider.chat(messages, max_tokens)
+            except (ProviderError, OSError) as exc:
+                failures.append(str(exc) if isinstance(exc, ProviderError) else f"{getattr(provider, 'name', '?')}: {type(exc).__name__}")
+                continue
+            self.last_used = str(getattr(provider, "name", ""))
+            self.skipped = failures
+            return reply
+        self.last_used = ""
+        self.skipped = failures
+        raise AllProvidersFailed(failures)
+
+
 def _default_http(method: str, url: str, headers: dict, body: bytes | None, timeout: float) -> tuple[int, bytes]:
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
@@ -122,6 +163,7 @@ class OpenAICompatChat:
         self.api_key_env = api_key_env
         self.api_key_default = api_key_default
         self.timeout = timeout
+        self.max_attempts = _MAX_ATTEMPTS
         self._http = http or _default_http
 
     def _api_key(self) -> str:
@@ -138,9 +180,9 @@ class OpenAICompatChat:
         and must fail fast. Only the status code is surfaced, never headers or body.
         """
         status, raw = 0, b""
-        for attempt in range(_MAX_ATTEMPTS):
+        for attempt in range(self.max_attempts):
             status, raw = self._http("POST", f"{self.base_url}/chat/completions", headers, body, self.timeout)
-            if status not in _RETRY_STATUSES or attempt == _MAX_ATTEMPTS - 1:
+            if status not in _RETRY_STATUSES or attempt == self.max_attempts - 1:
                 break
             _sleep(_BACKOFF_BASE_S * (2**attempt) + random.uniform(0, 0.25))
         return status, raw
@@ -200,8 +242,24 @@ def build_provider(name: str, config: dict, http: HttpFn | None = None, model: s
     return provider if provider.available else None
 
 
+DEFAULT_PROVIDER_CHAIN = ("ollama", "deepseek", "gemini", "openrouter")
+_CHAIN_RETRY_ATTEMPTS = 2  # inside a chain a flaky provider is abandoned sooner: the next one is the retry
+
+
+def provider_chain_names(config: dict) -> list[str]:
+    """``provider_chain`` from config/subagents.json (a list of names), [] when absent or invalid."""
+    chain = config.get("provider_chain")
+    if not isinstance(chain, (list, tuple)):
+        return []
+    return [str(n).strip().lower() for n in chain if isinstance(n, str) and n.strip()]
+
+
 def provider_for_role(role: str, config: dict, factory=build_provider):
-    """Per-role provider/model from config, falling back to ``default_provider``."""
+    """Per-role provider/model from config, falling back to ``default_provider``.
+
+    With ``provider_chain`` configured the role's provider goes first and the others follow in chain order; the
+    providers that cannot be built (no key) are skipped, and the result is a ``FallbackChat`` when 2+ remain.
+    """
     override = (config.get("roles") or {}).get(role)
     override = override if isinstance(override, dict) else {}
     default_name = config.get("default_provider") or "deepseek"
@@ -210,4 +268,20 @@ def provider_for_role(role: str, config: dict, factory=build_provider):
     # The global model belongs to the default provider; don't leak it to another one.
     if not isinstance(model, str) and name == default_name:
         model = config.get("model")
-    return factory(str(name), config, model=model if isinstance(model, str) else None)
+    model = model if isinstance(model, str) else None
+    chain = provider_chain_names(config)
+    if not chain:
+        return factory(str(name), config, model=model)
+    names = [str(name).lower(), *(n for n in chain if n != str(name).lower())]
+    providers = []
+    for candidate in names:
+        provider = factory(candidate, config, model=model if candidate == str(name).lower() else None)
+        if provider is not None:
+            providers.append(provider)
+    if len(providers) > 1:
+        for provider in providers[:-1]:
+            if hasattr(provider, "max_attempts"):
+                provider.max_attempts = _CHAIN_RETRY_ATTEMPTS
+    if not providers:
+        return None
+    return providers[0] if len(providers) == 1 else FallbackChat(providers)

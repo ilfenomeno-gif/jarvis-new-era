@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from core import plugin_manifest
 from core.guardrails import resolve_safe_path
 from core.plugin_guard import validate_plugin_source
 from kernel.metrics import get_kernel_metrics
@@ -59,6 +60,9 @@ class PluginRecord:
     extra_tool_declarations: Callable | None = None
     run_extra_tool: Callable | None = None
     sandboxed: bool = True    # Default safe sandbox; explicit PLUGIN["sandboxed"]=False runs in-process
+    requires_keys: list = field(default_factory=list)   # API keys injected as parameters["_config"] (auto-generated only)
+    host_info: bool = False   # injects a psutil snapshot as parameters["_system"] (auto-generated only)
+    dependencies: list = field(default_factory=list)
     _loaded: bool = False
 
 
@@ -101,7 +105,7 @@ class PluginRegistry:
             for path in sorted(folder.glob("*.py")):
                 if path.name.startswith(("_", ".")):
                     continue
-                rec = _validate_auto_generated(path)
+                rec = _validate_auto_generated(path, known_plugins=plugin_manifest.auto_generated_names(folder))
                 if rec.valid and rec.name in self._reserved_tool_names:
                     rec = PluginRecord(name=rec.name, file=str(path), error=f"Name '{rec.name}' collides with a built-in tool.")
                 elif rec.valid and rec.name in self._plugins and rec.name not in self._auto_names:
@@ -275,8 +279,15 @@ class PluginRegistry:
                 from core.plugin_sandbox import SandboxError, SandboxTimeout, run_sandboxed
                 timeout = (plugin_sandbox.AUTO_GENERATED_TIMEOUT_SEC if rec.name in self._auto_names
                            else plugin_sandbox.DEFAULT_TIMEOUT_SEC)
+                python = None
+                if rec.name in self._auto_names:
+                    parameters = _inject_runtime_context(rec, parameters)
+                    if rec.dependencies:
+                        from core import plugin_deps
+                        venv_py = plugin_deps.venv_python()
+                        python = str(venv_py) if venv_py else None
                 try:
-                    return run_sandboxed(rec.file, parameters, timeout=timeout) or "Done."
+                    return run_sandboxed(rec.file, parameters, timeout=timeout, python=python) or "Done."
                 except SandboxTimeout:
                     self._logger(f"Plugin '{rec.name}' killed after {timeout:.0f}s watchdog timeout")
                     return f"Sir, Plugin execution timed out: '{rec.name}' was killed after {timeout:.0f}s."
@@ -375,10 +386,42 @@ class PluginRegistry:
         return out
 
 
-def _validate_auto_generated(path: Path) -> PluginRecord:
+def _inject_runtime_context(rec: PluginRecord, parameters: dict) -> dict:
+    """Hand an auto-generated plugin what its sandbox cannot read itself: declared API keys and host metrics.
+
+    Only the keys named in ``PLUGIN["requires_keys"]`` are passed; the reserved ``_config`` / ``_system``
+    parameters can never be supplied by the caller.
+    """
+    params = {k: v for k, v in dict(parameters or {}).items() if k not in ("_config", "_system")}
+    if rec.requires_keys:
+        from core import env_secrets
+        found = {k: env_secrets.find_key(k) for k in rec.requires_keys}
+        params["_config"] = {k: hit[0] for k, hit in found.items() if hit}
+    if rec.host_info:
+        params["_system"] = _system_snapshot()
+    return params
+
+
+def _system_snapshot() -> dict:
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        net = psutil.net_io_counters()
+        return {
+            "cpu_percent": psutil.cpu_percent(interval=0.2), "cpu_count": psutil.cpu_count(logical=True),
+            "ram_total_gb": round(vm.total / 2**30, 2), "ram_available_gb": round(vm.available / 2**30, 2),
+            "ram_percent": vm.percent,
+            "net_sent_mb": round(net.bytes_sent / 2**20, 1) if net else 0.0,
+            "net_recv_mb": round(net.bytes_recv / 2**20, 1) if net else 0.0,
+        }
+    except Exception as exc:  # noqa: BLE001 - psutil missing or denied: the plugin reports it
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
+def _validate_auto_generated(path: Path, known_plugins: frozenset | set | None = None) -> PluginRecord:
     """Re-run the security gate on a stored file (it may have been edited since creation)."""
     try:
-        result = validate_plugin_source(path.read_text(encoding="utf-8"), path.stem)
+        result = validate_plugin_source(path.read_text(encoding="utf-8"), path.stem, known_plugins=known_plugins)
     except (OSError, UnicodeDecodeError) as exc:
         return PluginRecord(name=path.stem, file=str(path), error=f"unreadable: {exc}")
     if not result.ok or result.plugin is None:
@@ -391,6 +434,9 @@ def _validate_auto_generated(path: Path) -> PluginRecord:
         file=str(path),
         valid=True,
         sandboxed=True,
+        requires_keys=list(meta.get("requires_keys") or []),
+        host_info=bool(meta.get("host_info")),
+        dependencies=list(meta.get("dependencies") or []),
     )
 
 

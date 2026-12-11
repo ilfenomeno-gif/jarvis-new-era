@@ -32,6 +32,18 @@ ALLOWED_MODULES = frozenset({
 })
 ALLOWED_DOTTED = frozenset({"urllib.request", "urllib.parse", "urllib.error", "html.parser", "html.entities",
                             "xml.etree.ElementTree", "xml.etree", "collections.abc"})
+# Third-party packages a plugin may declare in PLUGIN["dependencies"] (pip name -> import roots). Vetted and parse-only:
+# anything else, e.g. `requests`, stays blocked (urllib covers HTTP without an extra dependency).
+OPTIONAL_DEPENDENCIES: dict[str, tuple[str, ...]] = {"beautifulsoup4": ("bs4",)}
+ALTERNATIVES: dict[str, str] = {
+    "requests": "urllib.request (stdlib) instead of requests",
+    "httpx": "urllib.request (stdlib) instead of httpx",
+    "beautifulsoup4": "html.parser (stdlib) instead of beautifulsoup4",
+    "bs4": "html.parser (stdlib) instead of beautifulsoup4",
+}
+COMPOSITION_PREFIX = "plugins.auto_generated"
+KEY_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,63}$")
+VERSION_RE = re.compile(r"^\d+(\.\d+){0,2}$")
 FORBIDDEN_CALLS = frozenset({
     "eval", "exec", "compile", "__import__", "open", "input", "breakpoint", "getattr", "setattr", "delattr",
     "globals", "locals", "vars", "dir", "memoryview", "exit", "quit", "help",
@@ -49,10 +61,22 @@ class GuardResult:
         return "; ".join(self.errors)
 
 
-def _import_error(module: str) -> str | None:
+def _import_error(module: str, extra_roots: frozenset = frozenset(), known_plugins: frozenset = frozenset(),
+                  own_name: str | None = None) -> str | None:
     root = module.split(".")[0]
+    if module == COMPOSITION_PREFIX or module.startswith(COMPOSITION_PREFIX + "."):
+        parts = module.split(".")
+        target = parts[2] if len(parts) > 2 else ""
+        if len(parts) != 3 or target not in known_plugins or target == own_name:
+            return (f"import '{module}' is not allowed: only other auto-generated plugins "
+                    "(listed in manifest.json with auto_generated=true) can be imported")
+        return None
     if module in DANGEROUS_MODULES or root in DANGEROUS_MODULES:
         return f"dangerous import '{module}' is blocked"
+    if root in extra_roots:
+        return None
+    if any(root in roots for roots in OPTIONAL_DEPENDENCIES.values()):
+        return f"import '{module}' requires its package in PLUGIN[\"dependencies\"]"
     if root not in ALLOWED_MODULES:
         return f"import '{module}' is not in the allowed module list"
     if root in {"urllib", "html", "xml", "collections"} and module != root and module not in ALLOWED_DOTTED:
@@ -60,16 +84,21 @@ def _import_error(module: str) -> str | None:
     return None
 
 
-def _check_node(node: ast.AST, errors: list[str]) -> None:
+def _check_node(node: ast.AST, errors: list[str], extra_roots: frozenset = frozenset(),
+                known_plugins: frozenset = frozenset(), own_name: str | None = None) -> None:
     line = getattr(node, "lineno", "?")
     if isinstance(node, ast.Import):
         for alias in node.names:
-            if (err := _import_error(alias.name)):
+            if (err := _import_error(alias.name, extra_roots, known_plugins, own_name)):
                 errors.append(f"line {line}: {err}")
     elif isinstance(node, ast.ImportFrom):
         if node.level:
             errors.append(f"line {line}: relative imports are blocked")
-        elif node.module and (err := _import_error(node.module)):
+        elif node.module == COMPOSITION_PREFIX:  # from plugins.auto_generated import other_plugin
+            for alias in node.names:
+                if (err := _import_error(f"{COMPOSITION_PREFIX}.{alias.name}", extra_roots, known_plugins, own_name)):
+                    errors.append(f"line {line}: {err}")
+        elif node.module and (err := _import_error(node.module, extra_roots, known_plugins, own_name)):
             errors.append(f"line {line}: {err}")
     elif isinstance(node, ast.Name):
         if node.id in FORBIDDEN_CALLS:
@@ -109,8 +138,45 @@ def _plugin_literal(tree: ast.Module) -> tuple[dict | None, str | None]:
     return meta, None
 
 
-def validate_plugin_source(code: str, plugin_name: str | None = None) -> GuardResult:
-    """Return ``GuardResult(ok=True, plugin=<PLUGIN dict>)`` only when the source is safe and well-formed."""
+def _declared_dependencies(meta: dict | None, errors: list[str]) -> frozenset:
+    """Import roots unlocked by PLUGIN["dependencies"]; unknown packages are reported."""
+    deps = (meta or {}).get("dependencies")
+    if deps is None:
+        return frozenset()
+    if not isinstance(deps, list) or not all(isinstance(d, str) for d in deps):
+        errors.append('PLUGIN["dependencies"] must be a list of package names')
+        return frozenset()
+    roots: set[str] = set()
+    for dep in deps:
+        if dep in OPTIONAL_DEPENDENCIES:
+            roots.update(OPTIONAL_DEPENDENCIES[dep])
+        else:
+            hint = ALTERNATIVES.get(dep)
+            errors.append(f"dependency '{dep}' is not allowed" + (f" (use {hint})" if hint else
+                          f" (allowed: {', '.join(sorted(OPTIONAL_DEPENDENCIES))})"))
+    return frozenset(roots)
+
+
+def _check_extra_meta(meta: dict, errors: list[str]) -> None:
+    version = meta.get("version")
+    if version is not None and (not isinstance(version, str) or not VERSION_RE.match(version)):
+        errors.append('PLUGIN["version"] must look like "1.0" or "1.2.3"')
+    keys = meta.get("requires_keys")
+    if keys is not None and (not isinstance(keys, list) or not all(isinstance(k, str) and KEY_NAME_RE.match(k) for k in keys)):
+        errors.append('PLUGIN["requires_keys"] must be a list of UPPER_SNAKE_CASE names such as "OPENWEATHER_API_KEY"')
+    if meta.get("host_info") is not None and not isinstance(meta["host_info"], bool):
+        errors.append('PLUGIN["host_info"] must be true or false')
+    if meta.get("example") is not None and not isinstance(meta["example"], dict):
+        errors.append('PLUGIN["example"] must be a dict of sample parameters')
+
+
+def validate_plugin_source(code: str, plugin_name: str | None = None, *,
+                           known_plugins: frozenset | set | None = None) -> GuardResult:
+    """Return ``GuardResult(ok=True, plugin=<PLUGIN dict>)`` only when the source is safe and well-formed.
+
+    ``known_plugins`` are the names of existing auto-generated plugins this one may import
+    (``from plugins.auto_generated import <name>``); without it composition is refused.
+    """
     if not isinstance(code, str) or not code.strip():
         return GuardResult(False, ["code is empty"])
     if len(code) > MAX_CODE_CHARS:
@@ -121,13 +187,17 @@ def validate_plugin_source(code: str, plugin_name: str | None = None) -> GuardRe
         return GuardResult(False, [f"syntax error at line {exc.lineno}: {exc.msg}"])
 
     errors: list[str] = []
-    for node in ast.walk(tree):
-        _check_node(node, errors)
-
     meta, meta_error = _plugin_literal(tree)
+    extra_roots = _declared_dependencies(meta, errors)
+    known = frozenset(known_plugins or ())
+    own = plugin_name or (meta or {}).get("name")
+    for node in ast.walk(tree):
+        _check_node(node, errors, extra_roots, known, own)
+
     if meta_error:
         errors.append(meta_error)
     elif meta is not None:
+        _check_extra_meta(meta, errors)
         name = meta.get("name")
         if not isinstance(name, str) or not NAME_RE.match(name):
             errors.append("PLUGIN['name'] must be lowercase letters/digits/underscore, 3-41 chars, starting with a letter")

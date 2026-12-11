@@ -60,3 +60,5 @@ build/
 
 # plugins written by Jarvis at runtime (self_extension)
 /plugins/auto_generated/
+/docs/auto_generated_plugins.md
+/venv_auto_generated/

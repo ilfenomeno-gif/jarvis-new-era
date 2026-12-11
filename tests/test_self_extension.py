@@ -150,8 +150,8 @@ def test_valid_plugin_is_saved_loaded_and_runs_sandboxed(env):
     assert saved.is_file() and out["path"] == str(saved)
     assert registry.get_record("greeter").sandboxed is True
     assert player.said and self_extension.SPOKEN_NOTICE in player.said[0]
-    events = [e["event"] for e in _audit_events(log)]
-    assert events == ["created", "loaded"]
+    events = [e["event"] for e in _audit_events(log) if e["event"] != "lifecycle"]
+    assert events == ["created", "smoke_passed", "loaded"]
     assert _audit_events(log)[0]["description"] == "saluta"
     assert "hello jarvis" in registry.run("greeter", {"who": "jarvis"})
     assert "greeter" in [d["name"] for d in registry.get_tool_declarations()]
@@ -232,7 +232,7 @@ def test_timing_and_threading_imports_are_rejected(env):
 def test_infinite_loop_plugin_is_killed_by_the_watchdog(env, monkeypatch):
     from core import plugin_sandbox
 
-    registry, _auto_dir, log = env
+    registry, auto_dir, log = env
     spin = textwrap.dedent('''
         PLUGIN = {"name": "spinner", "description": "never returns", "parameters": {"type": "OBJECT", "properties": {}}}
 
@@ -241,8 +241,15 @@ def test_infinite_loop_plugin_is_killed_by_the_watchdog(env, monkeypatch):
             while True:
                 pass
     ''')
-    assert _create("spinner", spin)["ok"]  # the AST guard cannot see an infinite loop
     assert plugin_sandbox.AUTO_GENERATED_TIMEOUT_SEC == 10.0
+    # the AST guard cannot see an infinite loop: the smoke test catches it and the plugin is never activated
+    monkeypatch.setattr(self_extension, "SMOKE_TIMEOUT_SEC", 1.5)
+    refused = _create("spinner", spin)
+    assert refused["ok"] is False and refused["status"] == "draft" and "timed out" in refused["error"]
+    assert "spinner" not in registry.auto_generated_names()
+    # a spinner that reached the folder anyway (hand-copied file) is still stopped by the runtime watchdog
+    (auto_dir / "spinner.py").write_text(spin, encoding="utf-8")
+    assert "spinner" in registry.reload_all_auto_generated()
     monkeypatch.setattr(plugin_sandbox, "AUTO_GENERATED_TIMEOUT_SEC", 1.5)  # same code path, shorter wait
     started = time.monotonic()
     called = json.loads(self_extension.run({"action": "call_plugin", "plugin_name": "spinner", "arguments_json": "{}"}))

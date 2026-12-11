@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timezone
 
-from plugins import _agent_llm
+from core import env_secrets
 from plugins import _workspace_layout as _layout
 from plugins._subagent_core import Interrupted, _URL_RE, _now, _slug
 
@@ -28,6 +28,55 @@ _APOLOGY_LINE = re.compile(
 
 def _clean_report_text(text: str) -> str:
     return _APOLOGY_LINE.sub("", _PLACEHOLDER_URL_LINE.sub("", text))
+
+
+_RESULT_SEPARATOR = "\n\n---\n\n"
+_ACTION_RULES: tuple[tuple[re.Pattern, str], ...] = (
+    (re.compile(r"TAVILY|web_research|not configured", re.I),
+     "Configura TAVILY_API_KEY (variabile d'ambiente oppure ~/.jarvis/env) per abilitare la ricerca web."),
+    (re.compile(r"chrome|devtools|9222|read_active_page|list_pages", re.I),
+     "Apri Chrome con --remote-debugging-port=9222 (oppure rilancia il task senza usare il browser)."),
+    (re.compile(r"no provider|all providers failed|unreachable|HTTP (?:4\d\d|5\d\d)|quota|rate limit|disabled", re.I),
+     "Avvia Ollama (ollama serve) oppure configura DEEPSEEK_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY, "
+     "e controlla provider_chain in config/subagents.json."),
+    (re.compile(r"timed out|timeout", re.I),
+     "Riduci il numero di task paralleli o aumenta il timeout in config/subagents.json."),
+    (re.compile(r"limite di server mcp|server mcp", re.I),
+     "Chiudi un server MCP inutilizzato (mcp_gateway action='close') e rilancia."),
+)
+
+
+def corrective_actions(texts) -> list[str]:
+    """Static, model-free suggestions that match the failure messages (never invented sources)."""
+    blob = "\n".join(str(t) for t in texts if t)
+    actions = [action for pattern, action in _ACTION_RULES if pattern.search(blob)]
+    for key in dict.fromkeys(env_secrets.missing_key_in(line) for line in blob.splitlines()):
+        if key and not any(key in a for a in actions):
+            actions.append(f"Configura {key} (variabile d'ambiente oppure ~/.jarvis/env).")
+    return actions or ["Controlla la trace in workspace/.traces/<progetto>.jsonl e rilancia con action='resume'."]
+
+
+def render_degraded_report(project: str, goal: str, entries: list[dict], reason: str = "", completed: str = "") -> str:
+    """Report built from a fixed template (no model): what went wrong and what to do about it.
+
+    ``entries`` are ``{"label", "status", "detail", "output"}``; failed ones list their reason, finished ones keep
+    an excerpt of their output so partial work is never thrown away.
+    """
+    failed = [e for e in entries if e["status"] not in ("done",)]
+    lines = [
+        f"# Final report: {project}", "", f"- Goal: {goal}", f"- Generated: {_now()}",
+        *([f"- Parallel tasks completed: {completed}"] if completed else []),
+        f"- Mode: **degraded** (static template, no model synthesis){' - ' + reason if reason else ''}", "",
+        "## Task falliti", "",
+        *([f"- {e['label']} fallito: {e.get('detail') or 'no detail'} ({e['status']})" for e in failed]
+          or ["- nothing failed; the synthesis step itself was unavailable"]), "",
+        "## Suggested actions", "", *(f"- {a}" for a in corrective_actions([e.get("detail") for e in failed] + [reason])), "",
+    ]
+    finished = [e for e in entries if e["status"] == "done" and e.get("output")]
+    if finished:
+        lines += ["## Partial results", "", _RESULT_SEPARATOR.join(
+            f"### {e['label']}\n\n{str(e['output'])[:_SYNTH_EXCERPT_CHARS]}" for e in finished), ""]
+    return "\n".join(lines)
 
 
 class SynthesizerMixin:
@@ -68,26 +117,34 @@ class SynthesizerMixin:
                 ], run, project, role, "synthesis").strip()
             except Interrupted as exc:
                 return {"interrupted": True, "error": str(exc)}
-            except _agent_llm.ProviderError as exc:
-                error = str(exc)
+            except Exception as exc:  # noqa: BLE001 - a failing synthesis model never loses the task outputs
+                error = str(exc) or type(exc).__name__
         done = len(parts)
-        body = [] if not parts else [
-            "## Synthesis", "",
-            summary or f"(synthesis unavailable: {error or 'empty reply'}; the detailed results follow)", "",
-        ]
-        if notes:
-            body += ["## Task falliti", "", *(f"- {n}" for n in notes), ""]
-        if parts:
-            body += ["## Detailed results", "", "\n\n".join(parts), ""]
-        # Same filter for every outcome (1, 2 or all tasks failed): placeholder sources and apologies never ship.
-        content = self._redact(_clean_report_text("\n".join([
-            f"# Final report: {project}", "",
-            f"- Goal: {goal}", f"- Generated: {_now()}", f"- Parallel tasks completed: {done}/{len(results)}", "",
-            *body,
-        ])))
+        if not parts:
+            # Every task failed: fixed template, no model involved.
+            entries = [{"label": f"Task {r['index']}", "status": r["status"],
+                        "detail": self._failure_reason(r)} for r in results]
+            content = self._redact(_clean_report_text(render_degraded_report(project, goal, entries, error, f"0/{len(results)}")))
+        else:
+            body = [
+                "## Synthesis", "",
+                summary or f"(synthesis unavailable: {error or 'empty reply'}; the task outputs follow, concatenated as they are)", "",
+            ]
+            if notes:
+                body += ["## Task falliti", "", *(f"- {n}" for n in notes), ""]
+            body += ["## Detailed results", "", _RESULT_SEPARATOR.join(parts), ""]
+            # Same filter for every outcome: placeholder sources and apologies never ship.
+            content = self._redact(_clean_report_text("\n".join([
+                f"# Final report: {project}", "",
+                f"- Goal: {goal}", f"- Generated: {_now()}", f"- Parallel tasks completed: {done}/{len(results)}", "",
+                *body,
+            ])))
         plan = self.load_plan(project)
         target = f"{plan.get('folder') or _slug(project)}/final_report.md"
         written = self.sandbox.execute("write_file", path=target, content=content, overwrite=True)
+        if not written["ok"]:  # last resort: the project root, so a useful file is always left behind
+            written = self.sandbox.execute("write_file", path=f"{_slug(project)}/final_report.md", content=content,
+                                           overwrite=True)
         path = written["paths"][0] if written["ok"] else ""
         step = {
             "id": 0, "role": role, "task": f"synthesizer: merge {len(results)} parallel results into final_report.md",
@@ -106,6 +163,27 @@ class SynthesizerMixin:
         self._trace(project, "step", id=step["id"], role=role, status=step["status"], error=step["error"],
                     model_calls=run["model_calls"])
         return {"path": path, "error": step["error"], "synthesis_ok": bool(summary)}
+
+    def _ensure_final_report(self, project: str, plan: dict) -> str:
+        """A failed sequential run must still leave a useful file: ``final_report.md`` built from a fixed template."""
+        entries = []
+        for step in plan.get("steps", []):
+            entries.append({
+                "label": f"Step {step['id']} - {step['role']}: {str(step.get('task', ''))[:100]}",
+                "status": step.get("status", "?"),
+                "detail": str(step.get("error") or "")[:300],
+                "output": step.get("output", ""),
+            })
+        for item in plan.get("queue") or []:  # steps that never ran
+            entries.append({"label": f"Queued - {item.get('role') or item.get('team')}: {str(item.get('task', ''))[:100]}",
+                            "status": "not_run", "detail": "the run ended before this step"})
+        content = self._redact(render_degraded_report(project, plan.get("goal", ""), entries, plan.get("reason", "")))
+        folder = plan.get("folder") or _slug(project)
+        for target in (f"{folder}/final_report.md", f"{_slug(project)}/final_report.md"):
+            written = self.sandbox.execute("write_file", path=target, content=content, overwrite=True)
+            if written["ok"]:
+                return written["paths"][0]
+        return ""
 
     def _is_scaffold(self, path: str, folder: str) -> bool:
         return bool(folder) and path.replace("\\", "/").endswith(f"{folder}/README.md")

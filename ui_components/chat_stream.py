@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QTextDocument
-from PyQt6.QtWidgets import QFrame, QLabel, QScrollArea, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
 from ui_components.mark58_deck import M58
 
@@ -61,6 +61,7 @@ class ChatStreamView(QScrollArea):
     """Scrollable list of ``ChatMessageWidget`` that follows the newest message."""
 
     link_clicked = pyqtSignal(str)
+    _config_requested = pyqtSignal(str, str, object, str)  # queued onto the GUI thread when emitted by a plugin thread
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -84,8 +85,10 @@ class ChatStreamView(QScrollArea):
         self._lay.addStretch(1)
         self.setWidget(self._content)
         self.messages: list[ChatMessageWidget] = []
+        self.config_prompts: list[QWidget] = []
         self._follow = True
         bar = self.verticalScrollBar()
+        self._config_requested.connect(self._build_config_prompt)
         bar.rangeChanged.connect(self._on_range_changed)
         bar.valueChanged.connect(self._on_value_changed)
 
@@ -96,6 +99,41 @@ class ChatStreamView(QScrollArea):
         self.messages.append(message)
         self.scroll_to_bottom()
         return message
+
+    def plugin_ask_config(self, plugin_name: str, key_name: str, on_submit, prompt: str | None = None) -> None:
+        """Show an inline, masked input under a new Jarvis message asking for ``key_name``.
+
+        Safe to call from any thread. ``on_submit(value)`` receives the typed key; the field is cleared right after.
+        """
+        self._config_requested.emit(str(plugin_name), str(key_name), on_submit, prompt or "")
+
+    def _build_config_prompt(self, plugin_name: str, key_name: str, on_submit, prompt: str) -> None:
+        text = prompt or f"Il plugin <b>{plugin_name}</b> richiede la chiave <b>{key_name}</b>. Inseriscila qui sotto."
+        message = self.add_message("assistant", text)
+        row = QWidget(message)
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(0, 0, 0, 0)
+        field = QLineEdit(row)
+        field.setEchoMode(QLineEdit.EchoMode.Password)
+        field.setPlaceholderText(key_name)
+        button = QPushButton("Salva", row)
+        lay.addWidget(field, 1)
+        lay.addWidget(button)
+
+        def submit() -> None:
+            value = field.text().strip()
+            if not value:
+                return
+            field.clear()
+            row.setEnabled(False)
+            message.text_label.setText(f"Chiave <b>{key_name}</b> ricevuta per il plugin <b>{plugin_name}</b>.")
+            on_submit(value)
+
+        button.clicked.connect(submit)
+        field.returnPressed.connect(submit)
+        message.attach_widget(row)
+        self.config_prompts.append(row)
+        self.scroll_to_bottom()
 
     def scroll_to_bottom(self) -> None:
         self._follow = True
