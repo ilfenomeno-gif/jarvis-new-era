@@ -41,13 +41,22 @@ def _real_pipeline(events: list, **kwargs) -> sv.ScreenVision:
     return sv.ScreenVision(dispatch, **kwargs)
 
 
+_TK = (
+    "import sys, tkinter as tk\n"
+    "r = tk.Tk(); r.attributes('-topmost', True); r.geometry('1100x400+60+60')\n"
+    "t = tk.Text(r, font=('Consolas', 22)); t.insert('1.0', open(sys.argv[1], encoding='utf-8').read()); t.pack(fill='both', expand=True)\n"
+    "r.after(60000, r.destroy); r.mainloop()\n"
+)
+
+
 def _show(text: str, suffix: str) -> subprocess.Popen | None:
     path = Path(tempfile.mkdtemp()) / f"vision_probe{suffix}"
     path.write_text(text, encoding="utf-8")
     if suffix == ".html":
         os.startfile(path)  # default browser
         return None
-    return subprocess.Popen(["notepad.exe", str(path)])
+    # A topmost window: Notepad can reuse a minimised instance and never become visible.
+    return subprocess.Popen([sys.executable, "-c", _TK, str(path)])
 
 
 def scenario_traceback() -> dict:

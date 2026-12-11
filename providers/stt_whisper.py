@@ -274,7 +274,9 @@ class WhisperSTT:
             await self._ensure_model(log)
             t0 = time.monotonic()
             silence = audio.to_float32(b"\x00" * 3200)   # 0.1s at 16 kHz
+            kept = self.detected_language
             await asyncio.to_thread(self._transcribe_blocking, silence)
+            self.detected_language = kept   # silence has no language; do not let it pick the voice
             if log:
                 log(f"SYS: speech recognition warm "
                     f"({time.monotonic() - t0:.1f}s, paid once)")

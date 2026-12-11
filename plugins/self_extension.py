@@ -639,6 +639,32 @@ def _blocked_by_dependents(ctx: _Ctx, force: bool) -> dict | None:
                       "first, or pass force=true to break them on purpose.")}
 
 
+def _cascade_deprecate(ctx: _Ctx, forced: bool) -> list[str]:
+    """After a forced removal, deprecate everything that imported the plugin (transitively): they can only crash."""
+    if not forced:
+        return []
+    done: list[str] = []
+    pending = [ctx.name]
+    while pending:
+        parent = pending.pop()
+        for child in plugin_manifest.dependents_of(ctx.folder, parent):
+            if child in done or child == ctx.name:
+                continue
+            child_ctx = _ctx(child)
+            child_live = _live(child_ctx)
+            if child_live is None or child_ctx.entry is None:
+                continue
+            _unload(child_ctx)
+            _move(child_ctx, child_live, "deprecated", f"dependency '{parent}' was force-removed")
+            child_ctx.entry["last_error"] = f"dependency '{parent}' was force-removed"
+            _refresh(child_ctx.entry)
+            child_ctx.commit()
+            _audit("cascade_deprecated", child, dependency=parent)
+            done.append(child)
+            pending.append(child)
+    return done
+
+
 def deprecate_plugin(plugin_name, force=False) -> dict:
     with _LOCK:
         ctx = _ctx(str(plugin_name or "").strip())
@@ -655,8 +681,12 @@ def deprecate_plugin(plugin_name, force=False) -> dict:
         _refresh(entry)
         ctx.commit()
         _audit("deprecated", ctx.name, version=live["version"])
-        return {"ok": True, "plugin": ctx.name, "status": "deprecated", "version": live["version"],
-                "message": "Plugin disattivato; 'rollback' lo riattiva."}
+        result = {"ok": True, "plugin": ctx.name, "status": "deprecated", "version": live["version"],
+                  "message": "Plugin disattivato; 'rollback' lo riattiva."}
+        if cascaded := _cascade_deprecate(ctx, bool(force)):
+            result["cascaded"] = cascaded
+            result["message"] += f" Deprecati anche i plugin che lo importavano: {', '.join(cascaded)}."
+        return result
 
 
 def rollback_plugin(plugin_name, version=None, player=None) -> dict:
@@ -716,7 +746,10 @@ def _remove_plugin(name: str, force=False) -> dict:
             _refresh(entry)
             ctx.commit()
         _audit("removed", name, path=str(ctx.target))
-        return {"ok": True, "plugin": name, "removed": True}
+        result = {"ok": True, "plugin": name, "removed": True}
+        if cascaded := _cascade_deprecate(ctx, bool(force)):
+            result["cascaded"] = cascaded
+        return result
 
 
 def upgrade_plugin(plugin_name, description, code, player=None, template_options=None) -> dict:

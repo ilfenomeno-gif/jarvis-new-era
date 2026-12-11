@@ -157,3 +157,26 @@ def test_swarm_policy_mentions_offline_voice():
     import main
 
     assert "offline_voice" in main.SWARM_POLICY
+
+
+def test_warmup_does_not_seed_the_voice_language():
+    import asyncio
+
+    from providers.stt_whisper import WhisperSTT
+
+    stt = WhisperSTT({})
+
+    async def ready(log=None):
+        return None
+
+    def fake_transcribe(samples):
+        stt._accept_language("en", 0.5, "")  # what Whisper does with a tenth of a second of silence
+        return ""
+
+    stt._ensure_model = ready
+    stt._transcribe_blocking = fake_transcribe
+    asyncio.run(stt.warmup())
+    assert stt.detected_language == ""
+    stt.detected_language = "it"
+    asyncio.run(stt.warmup())
+    assert stt.detected_language == "it"

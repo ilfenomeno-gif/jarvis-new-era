@@ -202,3 +202,100 @@ def test_swarm_policy_requires_consent_before_watching():
     import main
 
     assert "screen_vision" in main.SWARM_POLICY and "consent=true" in main.SWARM_POLICY
+
+
+# --------------------------------------------------------------------------- hardening (real OCR schema)
+def _real_words(lines):
+    """Words shaped exactly like core.computer_use.ocr_screen output: x/y/width/height, no top/left."""
+    words = []
+    for row, line in enumerate(lines):
+        x = 40
+        for word in line.split():
+            words.append({"text": word, "confidence": 90.0, "x": x, "y": 100 + row * 34 + (row % 2) * 3,
+                          "width": 9 * len(word), "height": 22})
+            x += 9 * len(word) + 12
+    return words
+
+
+def test_ocr_text_rebuilds_lines_from_the_real_ocr_schema():
+    words = _real_words(["Traceback (most recent call last):", "  File x.py line 1", "SyntaxError: invalid syntax"])
+    words.reverse()
+    text = screen_vision._ocr_text(words)
+    assert text.split("\n") == ["Traceback (most recent call last):", "File x.py line 1", "SyntaxError: invalid syntax"]
+    finding = classify_screen_text(screen_vision._ocr_text(_real_words(["ok", "A fatal error occurred", "bye"])))
+    assert finding is not None and finding.excerpt == "A fatal error occurred"
+
+
+def test_finding_key_survives_ocr_noise_and_digits():
+    a = screen_vision.Finding("python_traceback", "ValueError: invalid literal for int() with base 10: 'x'")
+    b = screen_vision.Finding("python_traceback", "ValueError: invalid literal for int() with base 10: 'x' |")
+    c = screen_vision.Finding("python_traceback", "ValueError: invalid literal for int() with base 16: 'x'")
+    assert a.key == b.key == c.key
+    assert a.key != screen_vision.Finding("python_traceback", "KeyError: 'name'").key
+
+
+def test_real_pipeline_cooldown_holds_when_ocr_text_wobbles():
+    sent = []
+    frames = iter(["ValueError: bad input 'x'", "ValueError: bad input 'x' ;", "ValueError: bad input 'x' ."])
+    current = {}
+
+    def capture():
+        current["t"] = next(frames)
+        return Frame(current["t"]), {"left": 0}
+
+    vision = ScreenVision(lambda e: sent.append(e) or True, capture=capture,
+                          ocr=lambda image=None, monitor=None: _real_words([current["t"]]),
+                          stop_check=lambda: False, cooldown=600)
+    for _ in range(3):
+        vision.scan_once()
+    assert len(sent) == 1
+
+
+def test_own_alert_on_screen_does_not_retrigger():
+    own = "Sullo schermo vedo un errore Python: «ValueError: bad»."
+    assert classify_screen_text(own) is None
+    assert classify_screen_text(own + "\nreal crash: Traceback (most recent call last)") is not None
+
+
+def test_big_frames_are_downscaled_before_ocr_and_small_ones_are_not():
+    from PIL import Image
+
+    big = screen_vision._fit_frame(Image.new("RGB", (3840, 2160)))
+    assert big.width == screen_vision.MAX_FRAME_WIDTH and big.height == round(2160 * big.width / 3840)
+    small = Image.new("RGB", (1280, 720))
+    assert screen_vision._fit_frame(small) is small
+    assert screen_vision._fit_frame(Frame("not an image")).tag == "not an image"
+
+
+def test_default_ocr_has_a_deadline_and_a_roomy_word_budget(monkeypatch):
+    from core import computer_use
+
+    seen = {}
+    monkeypatch.setattr(computer_use, "ocr_screen", lambda **kw: seen.update(kw) or [])
+    screen_vision._default_ocr(image=object(), monitor={"left": 0, "top": 0})
+    assert seen["timeout"] == screen_vision.OCR_TIMEOUT and seen["max_words"] == screen_vision.OCR_MAX_WORDS
+    assert screen_vision.OCR_MAX_WORDS > computer_use.MAX_OCR_WORDS
+
+
+def test_ocr_screen_honours_max_words_and_timeout(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from core import computer_use
+
+    n = 50
+    calls = {}
+    fake = ModuleType("pytesseract")
+    fake.Output = type("Output", (), {"DICT": "dict"})
+    fake.TesseractNotFoundError = type("TesseractNotFoundError", (Exception,), {})
+
+    def image_to_data(image, **kw):
+        calls.update(kw)
+        return {"text": [f"w{i}" for i in range(n)], "conf": ["90"] * n, "left": ["1"] * n, "top": ["1"] * n,
+                "width": ["5"] * n, "height": ["5"] * n}
+
+    fake.image_to_data = image_to_data
+    monkeypatch.setitem(sys.modules, "pytesseract", fake)
+    out = computer_use.ocr_screen(image=object(), monitor={"left": 0, "top": 0}, max_words=10, timeout=7)
+    assert len(out) == 10 and calls["timeout"] == 7
+    assert len(computer_use.ocr_screen(image=object(), monitor={"left": 0, "top": 0})) == n

@@ -198,3 +198,16 @@ def test_deprecate_and_remove_are_refused_while_others_import_the_plugin(env):
     assert forced["ok"] and "base_plugin" not in registry.auto_generated_names()
     assert _act(action="remove_plugin", plugin_name="top_plugin")["ok"]
     assert _act(action="remove_plugin", plugin_name="base_plugin")["ok"]
+
+
+def test_forcing_a_parent_out_deprecates_its_dependents_instead_of_leaving_them_broken(env):
+    registry, _tmp = _env = env
+    _composed(_env)
+    forced = _act(action="deprecate", plugin_name="base_plugin", force=True)
+    assert forced["ok"] and forced["cascaded"] == ["top_plugin"], forced
+    assert "top_plugin" not in registry.auto_generated_names()
+    states = {p["name"]: p["status"] for p in _act(action="list")["plugins"]}
+    assert states["top_plugin"] == "deprecated" and states["base_plugin"] == "deprecated"
+    assert _act(action="rollback", plugin_name="base_plugin")["ok"]
+    assert _act(action="rollback", plugin_name="top_plugin")["ok"]
+    assert {"base_plugin", "top_plugin"} <= registry.auto_generated_names()

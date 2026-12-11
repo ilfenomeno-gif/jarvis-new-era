@@ -21,6 +21,9 @@ MIN_INTERVAL = 5.0
 MAX_MINUTES_LIMIT = 240.0
 DEFAULT_MAX_MINUTES = 30.0
 EXCERPT_CHARS = 110
+MAX_FRAME_WIDTH = 2560
+OCR_MAX_WORDS = 1500
+OCR_TIMEOUT = 20
 
 _ERROR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("python_traceback", re.compile(r"Traceback \(most recent call last\)|\b\w+(?:Error|Exception):\s*\S+")),
@@ -60,7 +63,8 @@ class Finding:
 
     @property
     def key(self) -> str:
-        normal = re.sub(r"\d+", "#", self.excerpt.casefold())
+        # Letters only, first 24: OCR noise (stray symbols, digits, a mangled tail) must not make one error look new.
+        normal = re.sub(r"[^a-z]", "", self.excerpt.casefold())[:24]
         return f"screen_error:{self.category}:{hashlib.sha1(normal.encode('utf-8')).hexdigest()[:12]}"
 
     @property
@@ -83,6 +87,10 @@ def classify_screen_text(text: str) -> Finding | None:
     """The first visible error in ``text``, or None. Sensitive screens always yield None."""
     if not text or is_sensitive(text):
         return None
+    # Jarvis' own alert (HUD, chat) can be on screen; never read it back as a new error.
+    text = "\n".join(line for line in text.split("\n") if "sullo schermo vedo" not in line.casefold())
+    if not text:
+        return None
     for category, pattern in _ERROR_PATTERNS:
         match = pattern.search(text)
         if match:
@@ -94,16 +102,48 @@ def classify_screen_text(text: str) -> Finding | None:
 
 
 def _ocr_text(words: Any) -> str:
-    """OCR words (dicts with text/top/left) back into lines, so a finding quotes one line, not the whole screen."""
+    """OCR words back into lines, so a finding quotes one line, not the whole screen.
+
+    ``computer_use.ocr_screen`` reports x/y/width/height; ``left``/``top`` are accepted too. Words are grouped by
+    the vertical centre of their box, then ordered left to right.
+    """
     if not isinstance(words, list):
         raise RuntimeError("OCR returned an unexpected result")
-    rows: dict[int, list[tuple[int, str]]] = {}
+    boxes: list[tuple[float, float, str]] = []
     for word in words:
         if not isinstance(word, dict) or not isinstance(word.get("text"), str) or not word["text"].strip():
             continue
-        rows.setdefault(int(round(float(word.get("top", 0)) / 12)), []).append(
-            (int(word.get("left", 0) or 0), word["text"].strip()))
-    return "\n".join(" ".join(w for _x, w in sorted(items)) for _y, items in sorted(rows.items()))
+        try:
+            x = float(word.get("x", word.get("left", 0)) or 0)
+            y = float(word.get("y", word.get("top", 0)) or 0)
+            height = float(word.get("height", 12) or 12)
+        except (TypeError, ValueError):
+            continue
+        boxes.append((y + height / 2, x, word["text"].strip(), height))
+    if not boxes:
+        return ""
+    heights = sorted(b[3] for b in boxes)
+    tolerance = max(6.0, 0.6 * heights[len(heights) // 2])
+    rows: list[list[tuple[float, float, str, float]]] = []
+    for box in sorted(boxes):
+        if rows and abs(box[0] - sum(b[0] for b in rows[-1]) / len(rows[-1])) <= tolerance:
+            rows[-1].append(box)
+        else:
+            rows.append([box])
+    return "\n".join(" ".join(b[2] for b in sorted(row, key=lambda b: b[1])) for row in rows)
+
+
+def _fit_frame(image):
+    """Shrink very wide frames (4K) so OCR stays fast and light; anything that is not an image passes through."""
+    try:
+        width, height = image.size
+        if width <= MAX_FRAME_WIDTH:
+            return image
+        from PIL import Image
+        return image.resize((MAX_FRAME_WIDTH, max(1, round(height * MAX_FRAME_WIDTH / width))),
+                            Image.Resampling.BILINEAR)
+    except Exception:
+        return image
 
 
 def _default_capture():
@@ -113,7 +153,7 @@ def _default_capture():
 
 def _default_ocr(image=None, monitor=None):
     from core import computer_use
-    return computer_use.ocr_screen(image=image, monitor=monitor)
+    return computer_use.ocr_screen(image=image, monitor=monitor, max_words=OCR_MAX_WORDS, timeout=OCR_TIMEOUT)
 
 
 class ScreenVision:
@@ -165,7 +205,7 @@ class ScreenVision:
             if digest and digest == self._last_frame:
                 return None
             self._last_frame = digest
-        findings = classify_screen_text(_ocr_text(self._ocr(image=image, monitor=monitor)))
+        findings = classify_screen_text(_ocr_text(self._ocr(image=_fit_frame(image), monitor=monitor)))
         del image
         if findings is None:
             return None
