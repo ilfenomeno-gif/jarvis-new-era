@@ -9,6 +9,8 @@ config/mcp_servers.json
 config/fs_sandbox.json
 config/subagents.json
 /workspace/
+/tests/manual_plugin_examples/
+/venv_auto_generated/
 config/secrets.json
 config/ui_layout.json
 config/notes.json

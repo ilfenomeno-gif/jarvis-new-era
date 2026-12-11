@@ -402,12 +402,24 @@ def _inject_runtime_context(rec: PluginRecord, parameters: dict) -> dict:
     return params
 
 
+def _disk_snapshot(psutil) -> dict:
+    """Usage of the drive that holds the project; empty when it cannot be read (the plugin then reports it)."""
+    try:
+        usage = psutil.disk_usage(str(Path(__file__).resolve().anchor or "/"))
+    except Exception:  # noqa: BLE001 - a missing drive must not hide CPU/RAM
+        return {}
+    return {"disk_total_gb": round(usage.total / 2**30, 2), "disk_free_gb": round(usage.free / 2**30, 2),
+            "disk_percent": usage.percent}
+
+
 def _system_snapshot() -> dict:
     try:
         import psutil
         vm = psutil.virtual_memory()
         net = psutil.net_io_counters()
+        disk = _disk_snapshot(psutil)
         return {
+            **disk,
             "cpu_percent": psutil.cpu_percent(interval=0.2), "cpu_count": psutil.cpu_count(logical=True),
             "ram_total_gb": round(vm.total / 2**30, 2), "ram_available_gb": round(vm.available / 2**30, 2),
             "ram_percent": vm.percent,
