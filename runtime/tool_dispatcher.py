@@ -39,6 +39,10 @@ def _wrap_untrusted_result(name: str, result, args: dict | None = None):
         return result
     if result.startswith(("Ask the user", "Execution blocked:", "Action blocked")):
         return result
+    from core.untrusted_wrapper import is_verify_v1_enabled, wrap_untrusted
+
+    if is_verify_v1_enabled():
+        return wrap_untrusted(result, name, force=True)
     return outcome.untrusted(name, result)
 
 

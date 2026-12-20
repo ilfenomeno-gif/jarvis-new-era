@@ -243,10 +243,22 @@ class WhisperSTT:
         if self.backend == "api":
             return await asyncio.to_thread(self._api_blocking, pcm, sample_rate)
 
+        was_cold = self._model is None
         await self._ensure_model(log)
         samples = audio.to_float32(
             audio.resample(pcm, sample_rate, 16_000))    # Whisper is a 16 kHz model
-        return await asyncio.to_thread(self._transcribe_blocking, samples)
+        t0 = time.perf_counter()
+        text = await asyncio.to_thread(self._transcribe_blocking, samples)
+        try:
+            from core.voice_mode import is_voice_local_enabled
+
+            if is_voice_local_enabled():
+                from .voice_telemetry import VOICE_TELEMETRY
+
+                VOICE_TELEMETRY.record_stt_latency((time.perf_counter() - t0) * 1000.0, cold=was_cold)
+        except Exception:  # noqa: BLE001 - telemetry must never break STT
+            pass
+        return text
 
     async def warmup(self, log=None) -> None:
         """Load the model AND run one throwaway recognition, before the user

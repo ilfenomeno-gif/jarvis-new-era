@@ -138,6 +138,7 @@ from core.intent_router import route_tool
 from core.passive_reads import is_passive_read
 from core.page_reader import PAGE_READ_MODES
 from core.paths import get_base_path, get_writable_path
+from core.voice_mode import get_voice_mode, is_voice_local_enabled  # QW-1 hook (flag off by default)
 from core.plugin_loader import discover_plugins, set_active_registry
 from core.proactive_engine import ProactiveEngine, parse_pause_command
 from core.prompt_router import PromptRouter
