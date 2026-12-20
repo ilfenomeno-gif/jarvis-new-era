@@ -542,6 +542,15 @@ async def _handle_turn_complete(
 
     in_buf.clear()
     full_out = main._deduplicate_repeated_utterances(" ".join(out_buf).strip())
+    turn_tools = getattr(live, "_turn_tool_names", None)
+    if turn_tools is None:
+        turn_tools = set()
+    if main.swarm_claim_without_call(full_in, full_out, turn_tools):
+        message = "Gemini ha detto di aver avviato il task ma NON ha chiamato run_swarm in questo turno."
+        logging.getLogger("main").warning("[SWARM] %s Richiesta: %r", message, full_in[:120])
+        with suppress(Exception):
+            live.ui.write_log(f"WARN: {message}")
+    live._turn_tool_names = set()
     if full_out and getattr(live, "_local_reply_echo_pending", False):
         live._local_reply_echo_pending = False
         full_out = ""
@@ -735,6 +744,10 @@ async def receive_audio(live):
                     for fc in response.tool_call.function_calls:
                         main._live_log(f"[JARVIS] 📞 {fc.name}")
                         live._tools_used.add(fc.name)
+                        turn_tools = getattr(live, "_turn_tool_names", None)
+                        if turn_tools is None:
+                            turn_tools = live._turn_tool_names = set()
+                        turn_tools.add(fc.name)
 
                         def _run_tool(fc=fc):
                             return (

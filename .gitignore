@@ -5,9 +5,12 @@ config/clipboard_history.json
 config/voice_settings.json
 config/n8n.json
 config/mcp_servers.json
+.playwright-mcp/
 config/fs_sandbox.json
 config/subagents.json
 /workspace/
+/tests/manual_plugin_examples/
+/venv_auto_generated/
 config/secrets.json
 config/ui_layout.json
 config/notes.json
@@ -56,3 +59,10 @@ third_party/stable-fast-3d/
 # PyInstaller output
 dist/
 build/
+
+# plugins written by Jarvis at runtime (self_extension)
+/plugins/auto_generated/
+/docs/auto_generated_plugins.md
+/venv_auto_generated/
+# downloaded Piper voice models (offline_voice action='prepare')
+/providers/voices/

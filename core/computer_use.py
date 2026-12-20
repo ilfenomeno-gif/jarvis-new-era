@@ -335,6 +335,8 @@ def ocr_screen(
     *,
     image=None,
     monitor: dict[str, int] | None = None,
+    max_words: int = MAX_OCR_WORDS,
+    timeout: float | None = None,
 ) -> list[dict[str, Any]]:
     try:
         import pytesseract
@@ -345,11 +347,13 @@ def ocr_screen(
         image, monitor = capture_screen()
     elif monitor is None:
         raise ValueError("monitor metadata is required when OCR uses a supplied frame.")
+    extra = {"timeout": timeout} if timeout else {}
     try:
         data = pytesseract.image_to_data(
             image,
             lang=language,
             output_type=Output.DICT,
+            **extra,
         )
     except pytesseract.TesseractNotFoundError as exc:
         raise RuntimeError(
@@ -373,7 +377,7 @@ def ocr_screen(
             "width": int(data["width"][index]),
             "height": int(data["height"][index]),
         })
-        if len(results) >= MAX_OCR_WORDS:
+        if len(results) >= max_words:
             break
     return results
 

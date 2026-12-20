@@ -13,6 +13,8 @@ add blocked patterns and tune limits; it can never remove the default patterns.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import fnmatch
 import json
 import os
@@ -26,7 +28,7 @@ from core.paths import get_writable_path
 BASE_DIR = get_writable_path()
 CONFIG_PATH = BASE_DIR / "config" / "fs_sandbox.json"
 DEFAULT_ROOT = BASE_DIR / "workspace"
-
+MISC_DIR = "Projects/Misc"  # catch-all for files written straight into the workspace root
 DEFAULT_ALLOWED_ROOTS: tuple[Path, ...] = (DEFAULT_ROOT,)
 DEFAULT_BLOCKED_PATTERNS: tuple[str, ...] = (
     ".env",
@@ -42,6 +44,9 @@ DEFAULT_BLOCKED_PATTERNS: tuple[str, ...] = (
     ".plan",  # supervisor state: plans, artifacts and reports are internal
     ".artifacts",
     ".reports",
+    ".tmp",  # per-task partial outputs of parallel swarm runs
+    ".screen",  # desktop screenshots are private to the Gemini Live session
+    ".memory",  # vector index of the long-term memory (plugins.memory_rag)
 )
 DEFAULT_MAX_FILE_SIZE_MB = 2.0
 DEFAULT_MAX_FILES_PER_CALL = 200
@@ -53,7 +58,8 @@ PLUGIN = {
         "Create folders and text files safely inside the confined workspace "
         "(workspace/ by default). Actions: mkdir, write_file, append_file, "
         "list_dir, read_file, move, copy. There is no delete. Paths outside the "
-        "allowed roots are refused. Use this to create project files; do NOT use "
+        "allowed roots are refused. Files written directly in the workspace root "
+        "go to Projects/Misc/. Use this to create project files; do NOT use "
         "file_controller for generated project code."
     ),
     "parameters": {
@@ -64,7 +70,8 @@ PLUGIN = {
                 "description": "mkdir | write_file | append_file | list_dir | read_file | move | copy",
             },
             "path": {"type": "STRING", "description": "Target path (relative = inside workspace/)"},
-            "content": {"type": "STRING", "description": "Text for write_file/append_file"},
+            "content": {"type": "STRING", "description": "Text (or base64 data when encoding='base64') for write_file/append_file"},
+            "encoding": {"type": "STRING", "description": "'utf-8' (default) or 'base64' to write binary files such as screenshots"},
             "overwrite": {"type": "BOOLEAN", "description": "Allow replacing an existing file (default false)"},
             "src": {"type": "STRING", "description": "Source path for move/copy"},
             "dst": {"type": "STRING", "description": "Destination path for move/copy"},
@@ -210,11 +217,29 @@ class FsSandbox:
         self._audit("mkdir", real, True, existed=existed)
         return {"paths": [real]}
 
-    def _write(self, path: str, content: str, mode: str, overwrite: bool) -> dict:
+    def redirect_root_file(self, raw: str) -> str:
+        """A file aimed straight at the workspace root is filed under Projects/Misc/ instead."""
+        real = self._resolve(raw)
+        root = self.roots[0]
+        if os.path.normcase(os.path.dirname(real)) == os.path.normcase(root) and not os.path.isdir(real):
+            return os.path.join(root, *MISC_DIR.split("/"), os.path.basename(real))
+        return raw
+
+    def _write(self, path: str, content: str, mode: str, overwrite: bool, encoding: str = "utf-8") -> dict:
         if not isinstance(content, str):
             raise FsSandboxError("content must be a string")
+        requested = path
+        path = self.redirect_root_file(path)
         real = self._resolve(path)
-        data = content.encode("utf-8")
+        if encoding == "base64":
+            try:
+                data = base64.b64decode(content, validate=True)
+            except (ValueError, binascii.Error) as exc:
+                raise FsSandboxError(f"content is not valid base64: {exc}") from exc
+        elif encoding == "utf-8":
+            data = content.encode("utf-8")
+        else:
+            raise FsSandboxError("encoding must be 'utf-8' or 'base64'")
         exists = os.path.exists(real)
         if exists and os.path.isdir(real):
             raise FsSandboxError("path is a directory")
@@ -231,16 +256,17 @@ class FsSandbox:
             overwrite=bool(exists and mode == "w"),
             size_before=before,
             size_after=after,
+            **({"redirected_from": str(requested)} if path != requested else {}),
         )
         with open(real, "wb" if mode == "w" else "ab") as handle:
             handle.write(data)
-        return {"paths": [real], "bytes": len(data)}
+        return {"paths": [real], "bytes": len(data), **({"redirected_from": str(requested)} if path != requested else {})}
 
-    def _do_write_file(self, path: str, content: str = "", overwrite: bool = False) -> dict:
-        return self._write(path, content, "w", bool(overwrite))
+    def _do_write_file(self, path: str, content: str = "", overwrite: bool = False, encoding: str = "utf-8") -> dict:
+        return self._write(path, content, "w", bool(overwrite), encoding)
 
-    def _do_append_file(self, path: str, content: str = "") -> dict:
-        return self._write(path, content, "a", False)
+    def _do_append_file(self, path: str, content: str = "", encoding: str = "utf-8") -> dict:
+        return self._write(path, content, "a", False, encoding)
 
     def _do_list_dir(self, path: str = ".") -> dict:
         real = self._resolve(path)
@@ -339,7 +365,7 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
     """Plugin entry point: returns the structured result as a JSON string."""
     params = dict(parameters or {})
     action = params.pop("action", "")
-    allowed = {"path", "content", "overwrite", "src", "dst", "max_bytes"}
+    allowed = {"path", "content", "overwrite", "src", "dst", "max_bytes", "encoding"}
     unknown = set(params) - allowed
     if unknown:
         return json.dumps(

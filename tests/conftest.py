@@ -36,6 +36,16 @@ def flush_qt_gc_on_main_thread():
 
 
 @pytest.fixture(autouse=True)
+def fresh_job_manager():
+    """Every test gets its own background queue: a job left blocked by one test must not starve the next."""
+    from core import task_queue
+
+    task_queue.reset_manager()
+    yield
+    task_queue.reset_manager()
+
+
+@pytest.fixture(autouse=True)
 def reset_sounddevice_defaults():
     def reset():
         sounddevice = sys.modules.get("sounddevice")

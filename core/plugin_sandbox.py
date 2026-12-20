@@ -22,6 +22,8 @@ from contextlib import suppress
 from pathlib import Path
 
 DEFAULT_TIMEOUT_SEC = 30.0
+# Model-written plugins get a much shorter leash: the watchdog kills the worker process after this many seconds.
+AUTO_GENERATED_TIMEOUT_SEC = 10.0
 MAX_OUTPUT_CHARS = 4000
 _MAX_LINE_BYTES = 1_000_000
 _MAX_STDERR_BYTES = 64_000
@@ -48,6 +50,10 @@ _ALLOWED_ENV_KEYS = (
 
 class SandboxError(RuntimeError):
     pass
+
+
+class SandboxTimeout(SandboxError):
+    """The worker process exceeded its time budget and was killed."""
 
 
 def _worker_python() -> str:
@@ -186,11 +192,15 @@ def run_sandboxed(
     *,
     timeout: float = DEFAULT_TIMEOUT_SEC,
     python: str | None = None,
+    restricted: bool = False,
+    allowed_hosts: list | None = None,
 ) -> str:
     """Run a plugin's run(parameters) in a subprocess; return its spoken result.
 
-    Raises SandboxError on timeout, bad IPC, or a non-"ok" envelope. Never
-    imports the plugin in this process.
+    ``restricted`` arms the runtime guard (no writes, reads only under the Python/plugin roots, public network only);
+    it is meant for auto-generated plugins. ``allowed_hosts`` (restricted only) narrows the network: None = any public
+    host, ``[]`` = none, otherwise the listed names. Raises SandboxError on timeout, bad IPC, or a non-"ok" envelope.
+    Never imports the plugin in this process.
     """
     plugin_file = Path(plugin_file)
     if not plugin_file.is_file():
@@ -203,6 +213,8 @@ def run_sandboxed(
         "project_root": str(_PROJECT_ROOT),
         "parameters": parameters or {},
         "player_available": False,
+        "restricted": bool(restricted),
+        "allowed_hosts": list(allowed_hosts) if allowed_hosts is not None else None,
     }).encode("utf-8")
 
     from core.guardrails import trusted_internal_subprocess
@@ -246,7 +258,7 @@ def run_sandboxed(
                 proc.kill()
                 with suppress(Exception):
                     proc.wait(timeout=2.0)
-                raise SandboxError(f"plugin timed out after {timeout:.0f}s")
+                raise SandboxTimeout(f"plugin timed out after {timeout:.0f}s")
             if stdout_box.get("overflow"):
                 proc.kill()
                 with suppress(Exception):

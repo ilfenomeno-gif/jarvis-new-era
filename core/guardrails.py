@@ -65,7 +65,7 @@ _INTERNAL_EXECUTABLES = {
     "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe",
     "magnify.exe", "cmd", "cmd.exe", "powershell", "powershell.exe", "cua-driver.exe",
     "python", "python.exe", "python3", "python3.exe", "pip", "pip.exe",
-    "node", "node.exe", "npm", "npm.cmd", "code.cmd",
+    "node", "node.exe", "npm", "npm.cmd", "npx", "npx.cmd", "code.cmd",
     "crontab", "osascript", "netsh", "arp", "arp.exe", "ipconfig", "ipconfig.exe",
     "systemctl", "launchctl",
 }
@@ -356,3 +356,132 @@ def redact_memory_file(path: Path) -> None:
         return
     data = json.loads(path.read_text(encoding="utf-8"))
     path.write_text(json.dumps(redact_sensitive(data), indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+# ── QW-3: Risk classification (T0–T3) & symbolic allowlist helpers ──────────
+# status: unverified (requires local verification via pytest in .venv).
+# Feature flag `verify.v1` defaults to OFF (`False`).
+
+from enum import Enum
+from urllib.parse import urlparse
+
+FLAG_VERIFY_V1_ENV = "JARVIS_FLAG_VERIFY_V1"
+_FLAG_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+class RiskTier(str, Enum):
+    """Action risk levels aligned with WS-4.1."""
+
+    T0 = "T0"  # read-only locale (nessuna conferma)
+    T1 = "T1"  # write locale reversibile (auto-approve su ripetizione identica con esito ok)
+    T2 = "T2"  # write irreversibile o effetto esterno (default se incerto)
+    T3 = "T3"  # azioni distruttive, finanziarie o su credenziali (HITL sincrono obbligatorio)
+
+
+DEFAULT_UNCERTAIN_TIER = RiskTier.T2
+
+ACTION_RISK_TIERS: dict[str, RiskTier] = {
+    # T0: read-only locale
+    "get_system_status": RiskTier.T0,
+    "list_monitors": RiskTier.T0,
+    "read_active_page": RiskTier.T0,
+    "workspace_reader": RiskTier.T0,
+    "large_file_reader": RiskTier.T0,
+    "accessibility_read_screen": RiskTier.T0,
+    "memory_rag_search": RiskTier.T0,
+    # T1: write locale reversibile
+    "save_memory": RiskTier.T1,
+    "file_processor_write": RiskTier.T1,
+    "add_monitor": RiskTier.T1,
+    "remove_monitor": RiskTier.T1,
+    "open_app": RiskTier.T1,
+    # T2: write irreversibile o effetto esterno
+    "web_search": RiskTier.T2,
+    "browser_control": RiskTier.T2,
+    "n8n_bridge": RiskTier.T2,
+    "send_email": RiskTier.T2,
+    "external_api_post": RiskTier.T2,
+    # T3: distruttivo / finanziario / credenziali
+    "delete_file": RiskTier.T3,
+    "shell_command": RiskTier.T3,
+    "credential_access": RiskTier.T3,
+    "financial_transaction": RiskTier.T3,
+    "propose_rule_update": RiskTier.T3,
+}
+
+
+def is_risk_policy_enabled() -> bool:
+    """Return True only when the `verify.v1` feature flag is explicitly enabled."""
+    return os.environ.get(FLAG_VERIFY_V1_ENV, "0").strip().lower() in _FLAG_TRUTHY
+
+
+def classify_action_risk(action_name: str) -> RiskTier:
+    """Classify an action into T0–T3; defaults to T2 when unknown/uncertain."""
+    key = str(action_name or "").strip().lower()
+    if not key:
+        return DEFAULT_UNCERTAIN_TIER
+    return ACTION_RISK_TIERS.get(key, DEFAULT_UNCERTAIN_TIER)
+
+
+class SessionApprovalTracker:
+    """Tracks repeated T1 actions within a session.
+
+    Only T1 actions with an identical (action_name, target_key) and prior
+    outcome == "ok" may be auto-approved. T2 and T3 are NEVER auto-approved.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._approved_t1_ok: set[tuple[str, str]] = set()
+
+    def record_outcome(self, action_name: str, target_key: str, outcome: str) -> None:
+        tier = classify_action_risk(action_name)
+        if tier is not RiskTier.T1:
+            return
+        if str(outcome or "").strip().lower() == "ok":
+            with self._lock:
+                self._approved_t1_ok.add((action_name.strip().lower(), str(target_key)))
+
+    def can_auto_approve(self, action_name: str, target_key: str) -> bool:
+        tier = classify_action_risk(action_name)
+        if tier is RiskTier.T0:
+            return True
+        if tier is not RiskTier.T1:
+            return False
+        with self._lock:
+            return (action_name.strip().lower(), str(target_key)) in self._approved_t1_ok
+
+
+def is_allowed_domain(url_or_host: str, allowlist: set[str] | frozenset[str] | None = None) -> bool:
+    """Symbolic domain allowlist check (deny-by-default when allowlist is empty)."""
+    if not allowlist:
+        return False
+    raw = str(url_or_host or "").strip()
+    if not raw:
+        return False
+    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host:
+        return False
+    for entry in allowlist:
+        allowed = entry.strip().rstrip(".").lower()
+        if not allowed:
+            continue
+        if host == allowed or host.endswith(f".{allowed}"):
+            return True
+    return False
+
+
+def is_allowed_recipient(recipient: str, allowlist: set[str] | frozenset[str] | None = None) -> bool:
+    """Symbolic recipient allowlist check (deny-by-default when allowlist is empty)."""
+    if not allowlist:
+        return False
+    target = str(recipient or "").strip().lower()
+    if not target or "@" not in target:
+        return False
+    normalized = {entry.strip().lower() for entry in allowlist if entry.strip()}
+    if target in normalized:
+        return True
+    domain = target.rsplit("@", 1)[-1]
+    return f"@{domain}" in normalized
+

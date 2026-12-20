@@ -20,6 +20,7 @@ numpy
 mss
 pytesseract
 psutil
+chromadb
 num2words>=0.5.13,<1
 send2trash
 youtube-transcript-api

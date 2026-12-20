@@ -5121,6 +5121,10 @@ class JarvisUI:
     def write_log(self, text: str):
         self._win._log_sig.emit(text)
 
+    def track_background_task(self, project: str) -> None:
+        """Thread-safe: show a live progress widget for a background swarm task in the HUD."""
+        self._win._native_hud_cmd_sig.emit({"action": "track_task", "project": str(project)})
+
     def show_hud_browser(self, url: str) -> None:
         """Load the bridge HUD in Jarvis's central UI without opening a browser."""
         self._win._hud_browser_sig.emit(str(url))

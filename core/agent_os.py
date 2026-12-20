@@ -37,7 +37,7 @@ BUILTIN_POLICY: dict[str, Any] = {
         r"(?i)\\\.jarvis[\\/]+secrets",
         r"(?i)format\s+[a-z]:",
     ],
-    "rate_limit_per_minute": {"default": 120, "cua_driver": 60, "terminal_assistant": 30},
+    "rate_limit_per_minute": {"default": 120, "cua_driver": 60, "terminal_assistant": 30, "screen_control": 30},
 }
 
 

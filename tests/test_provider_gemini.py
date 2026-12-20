@@ -124,7 +124,7 @@ def test_supervisor_json_tool_call_over_gemini(tmp_path, monkeypatch):
         provider_factory=lambda n, c, model=None: llm.build_provider(n, c, http=http, model=model),
     )
     out = sup.delegate("implementer", "write", project="p")
-    assert out["ok"] and (root / "p" / "a.txt").read_text() == "hi"
+    assert out["ok"] and next((root / "Projects").glob("*_p")).joinpath("a.txt").read_text() == "hi"
 
 def _sequence(statuses, calls):
     ok = json.dumps({"choices": [{"message": {"content": "pong"}}]}).encode()

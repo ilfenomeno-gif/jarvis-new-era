@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import tomllib
 import traceback
 from collections.abc import Callable
@@ -23,8 +24,13 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from core import plugin_manifest
 from core.guardrails import resolve_safe_path
+from core.plugin_guard import validate_plugin_source
 from kernel.metrics import get_kernel_metrics
+
+AUTO_GENERATED_DIRNAME = "auto_generated"
+_ACTIVE_REGISTRY: PluginRegistry | None = None
 
 
 def get_plugin_enabled(name: str) -> bool:
@@ -35,6 +41,9 @@ def get_plugin_enabled(name: str) -> bool:
 
 _NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
 _DEFAULT_PARAMS = {"type": "OBJECT", "properties": {}}
+
+# Parallel tool calls must not observe a plugin module that another thread is still executing.
+_LOAD_LOCK = threading.RLock()
 
 
 @dataclass
@@ -51,6 +60,10 @@ class PluginRecord:
     extra_tool_declarations: Callable | None = None
     run_extra_tool: Callable | None = None
     sandboxed: bool = True    # Default safe sandbox; explicit PLUGIN["sandboxed"]=False runs in-process
+    requires_keys: list = field(default_factory=list)   # API keys injected as parameters["_config"] (auto-generated only)
+    host_info: bool = False   # injects a psutil snapshot as parameters["_system"] (auto-generated only)
+    dependencies: list = field(default_factory=list)
+    allowed_hosts: list | None = None   # network hosts an auto-generated plugin may reach; None = legacy (any public)
     _loaded: bool = False
 
 
@@ -68,7 +81,63 @@ class PluginRegistry:
         self._extra_tool_routes: dict[str, PluginRecord] = {}
         self._extra_tools_loaded: set[str] = set()
         self._extra_declarations_cache: dict[str, list[dict]] = {}
+        self.auto_dir: Path | None = None
+        self._auto_names: set[str] = set()
 
+    # -- auto-generated (model-written) plugins ------------------------------
+    def auto_generated_names(self) -> set[str]:
+        return set(self._auto_names)
+
+    def get_record(self, name: str) -> PluginRecord | None:
+        return self._plugins.get(name)
+
+    def load_auto_generated(self, directory: Path | None = None) -> list[str]:
+        """Scan the auto-generated folder, re-validate each file and register the safe ones.
+
+        Registered plugins are always sandboxed: they run in the throwaway subprocess worker
+        (which imports the file by path with importlib.util.spec_from_file_location), so the
+        generated code never executes inside the assistant process.
+        """
+        folder = Path(directory) if directory is not None else self.auto_dir
+        if folder is None or not folder.is_dir():
+            return []
+        loaded: list[str] = []
+        with _LOAD_LOCK:
+            for path in sorted(folder.glob("*.py")):
+                if path.name.startswith(("_", ".")):
+                    continue
+                rec = _validate_auto_generated(path, known_plugins=plugin_manifest.auto_generated_names(folder))
+                if rec.valid and rec.name in self._reserved_tool_names:
+                    rec = PluginRecord(name=rec.name, file=str(path), error=f"Name '{rec.name}' collides with a built-in tool.")
+                elif rec.valid and rec.name in self._plugins and rec.name not in self._auto_names:
+                    rec = PluginRecord(name=rec.name, file=str(path), error=f"Name '{rec.name}' already used by another plugin.")
+                self._all_records = [r for r in self._all_records if r.file != rec.file]
+                self._all_records.append(rec)
+                if rec.valid:
+                    self._plugins[rec.name] = rec
+                    self._auto_names.add(rec.name)
+                    loaded.append(rec.name)
+                    self._logger(f"Auto-generated plugin loaded: {rec.name} ({path.name})")
+                else:
+                    self._logger(f"Auto-generated plugin rejected: {path.name} — {rec.error}")
+        return loaded
+
+    def unload_auto_generated(self, name: str) -> bool:
+        with _LOAD_LOCK:
+            if name not in self._auto_names:
+                return False
+            rec = self._plugins.pop(name, None)
+            self._auto_names.discard(name)
+            if rec is not None:
+                self._all_records = [r for r in self._all_records if r is not rec and r.file != rec.file]
+            return True
+
+    def reload_all_auto_generated(self, directory: Path | None = None) -> list[str]:
+        """Forget every auto-generated plugin and load the folder again (hot reload, no restart)."""
+        with _LOAD_LOCK:
+            for name in list(self._auto_names):
+                self.unload_auto_generated(name)
+            return self.load_auto_generated(directory)
     # GEV lifecycle hook
     def start_all(self) -> None:
         """Start plugin lifecycle hooks in discovery order."""
@@ -143,6 +212,12 @@ class PluginRegistry:
     def _ensure_loaded(self, rec: PluginRecord) -> None:
         if rec._loaded or rec.sandboxed or not rec.file:
             return
+        with _LOAD_LOCK:
+            self._load_module(rec)
+
+    def _load_module(self, rec: PluginRecord) -> None:
+        if rec._loaded:
+            return
         if rec.run is not None:
             rec._loaded = True
             return
@@ -201,9 +276,24 @@ class PluginRegistry:
                 # Run in a separate process over declarative JSON IPC. The
                 # plugin module is never imported here; player/session_memory
                 # (live Qt objects) do not cross the process boundary.
-                from core.plugin_sandbox import SandboxError, run_sandboxed
+                from core import plugin_sandbox
+                from core.plugin_sandbox import SandboxError, SandboxTimeout, run_sandboxed
+                timeout = (plugin_sandbox.AUTO_GENERATED_TIMEOUT_SEC if rec.name in self._auto_names
+                           else plugin_sandbox.DEFAULT_TIMEOUT_SEC)
+                python = None
+                is_auto = rec.name in self._auto_names
+                if is_auto:
+                    parameters = _inject_runtime_context(rec, parameters)
+                    if rec.dependencies:
+                        from core import plugin_deps
+                        venv_py = plugin_deps.venv_python()
+                        python = str(venv_py) if venv_py else None
                 try:
-                    return run_sandboxed(rec.file, parameters) or "Done."
+                    return run_sandboxed(rec.file, parameters, timeout=timeout, python=python, restricted=is_auto,
+                                         allowed_hosts=rec.allowed_hosts if is_auto else None) or "Done."
+                except SandboxTimeout:
+                    self._logger(f"Plugin '{rec.name}' killed after {timeout:.0f}s watchdog timeout")
+                    return f"Sir, Plugin execution timed out: '{rec.name}' was killed after {timeout:.0f}s."
                 except SandboxError as exc:
                     self._logger(f"Plugin '{rec.name}' sandbox error: {exc}")
                     return f"Sir, the '{rec.name}' plugin failed: {exc}"
@@ -299,6 +389,94 @@ class PluginRegistry:
         return out
 
 
+def _inject_runtime_context(rec: PluginRecord, parameters: dict) -> dict:
+    """Hand an auto-generated plugin what its sandbox cannot read itself: declared API keys and host metrics.
+
+    Only the keys named in ``PLUGIN["requires_keys"]`` are passed; the reserved ``_config`` / ``_system``
+    parameters can never be supplied by the caller.
+    """
+    params = {k: v for k, v in dict(parameters or {}).items() if k not in ("_config", "_system")}
+    if rec.requires_keys:
+        from core import env_secrets
+        found = {k: env_secrets.find_key(k) for k in rec.requires_keys}
+        params["_config"] = {k: hit[0] for k, hit in found.items() if hit}
+    if rec.host_info:
+        params["_system"] = _system_snapshot()
+    return params
+
+
+def _disk_snapshot(psutil) -> dict:
+    """Usage of the drive that holds the project; empty when it cannot be read (the plugin then reports it)."""
+    try:
+        usage = psutil.disk_usage(str(Path(__file__).resolve().anchor or "/"))
+    except Exception:  # noqa: BLE001 - a missing drive must not hide CPU/RAM
+        return {}
+    return {"disk_total_gb": round(usage.total / 2**30, 2), "disk_free_gb": round(usage.free / 2**30, 2),
+            "disk_percent": usage.percent}
+
+
+def _system_snapshot() -> dict:
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        net = psutil.net_io_counters()
+        disk = _disk_snapshot(psutil)
+        return {
+            **disk,
+            "cpu_percent": psutil.cpu_percent(interval=0.2), "cpu_count": psutil.cpu_count(logical=True),
+            "ram_total_gb": round(vm.total / 2**30, 2), "ram_available_gb": round(vm.available / 2**30, 2),
+            "ram_percent": vm.percent,
+            "net_sent_mb": round(net.bytes_sent / 2**20, 1) if net else 0.0,
+            "net_recv_mb": round(net.bytes_recv / 2**20, 1) if net else 0.0,
+        }
+    except Exception as exc:  # noqa: BLE001 - psutil missing or denied: the plugin reports it
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
+def _validate_auto_generated(path: Path, known_plugins: frozenset | set | None = None) -> PluginRecord:
+    """Re-run the security gate on a stored file (it may have been edited since creation)."""
+    try:
+        result = validate_plugin_source(path.read_text(encoding="utf-8"), path.stem, known_plugins=known_plugins)
+    except (OSError, UnicodeDecodeError) as exc:
+        return PluginRecord(name=path.stem, file=str(path), error=f"unreadable: {exc}")
+    if not result.ok or result.plugin is None:
+        return PluginRecord(name=path.stem, file=str(path), error=f"blocked by security validation: {result.message()}")
+    meta = result.plugin
+    return PluginRecord(
+        name=meta["name"],
+        description=meta["description"].strip(),
+        parameters=meta.get("parameters") or dict(_DEFAULT_PARAMS),
+        file=str(path),
+        valid=True,
+        sandboxed=True,
+        requires_keys=list(meta.get("requires_keys") or []),
+        host_info=bool(meta.get("host_info")),
+        dependencies=list(meta.get("dependencies") or []),
+        allowed_hosts=list(meta["allowed_hosts"]) if isinstance(meta.get("allowed_hosts"), list) else None,
+    )
+
+
+def set_active_registry(registry: PluginRegistry | None) -> None:
+    global _ACTIVE_REGISTRY
+    _ACTIVE_REGISTRY = registry
+
+
+def get_active_registry() -> PluginRegistry | None:
+    return _ACTIVE_REGISTRY
+
+
+def load_auto_generated(registry: PluginRegistry | None = None, directory: Path | None = None) -> list[str]:
+    """Load plugins/auto_generated/*.py into the (active) registry; returns the loaded plugin names."""
+    target = registry or _ACTIVE_REGISTRY
+    return target.load_auto_generated(directory) if target is not None else []
+
+
+def reload_all_auto_generated(registry: PluginRegistry | None = None, directory: Path | None = None) -> list[str]:
+    """Force a hot reload of every auto-generated plugin; the next tool-declaration build sees the result."""
+    target = registry or _ACTIVE_REGISTRY
+    return target.reload_all_auto_generated(directory) if target is not None else []
+
+
 def _call_run(run_fn, parameters, player, session_memory):
     """Invoke run() passing only the kwargs it actually declares (or all of them
     if it has **kwargs), so a minimal `def run(parameters):` plugin still works."""
@@ -310,6 +488,18 @@ def _call_run(run_fn, parameters, player, session_memory):
     if has_var_kw or "session_memory" in sig.parameters:
         kwargs["session_memory"] = session_memory
     return run_fn(parameters, **kwargs)
+
+
+def _is_helper_module(path: Path) -> bool:
+    """A module with a top-level ``PLUGIN_HELPER = True`` is shared code (not a tool) and is skipped by discovery."""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, ValueError):
+        return False
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "PLUGIN_HELPER" for t in stmt.targets):
+            return isinstance(stmt.value, ast.Constant) and stmt.value.value is True
+    return False
 
 
 def _extract_plugin_ast(path: Path) -> tuple[dict | None, bool, str | None]:
@@ -465,6 +655,7 @@ def discover_plugins(
     logger: Callable[[str], None] = print,
     *,
     cache_path: Path | None = None,
+    auto_dir: Path | None = None,
 ) -> PluginRegistry:
     """
     Scans plugins_dir for *.py files (skips files starting with '_', e.g. __init__.py,
@@ -521,7 +712,7 @@ def discover_plugins(
                     sandboxed=bool(cached.get("sandboxed", True)),
                     _loaded=False,
                 )
-            elif kind == "dir_no_manifest":
+            elif kind == "dir_no_manifest" or (kind == "py" and _is_helper_module(path)):
                 cache_misses += 1
                 new_cache[cache_key] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "skip": True}
                 continue
@@ -582,6 +773,8 @@ def discover_plugins(
 
     registry = PluginRegistry(valid, logger, reserved_tool_names=core_tool_names)
     registry._all_records = all_records
+    registry.auto_dir = Path(auto_dir) if auto_dir is not None else plugins_dir / AUTO_GENERATED_DIRNAME
+    registry.load_auto_generated()
     logger(f"Plugin discovery complete: {len(valid)} active, "
            f"{len(all_records) - len(valid)} rejected, {len(all_records)} total.")
     return registry

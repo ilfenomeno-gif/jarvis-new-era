@@ -1,0 +1,253 @@
+{
+  "status": "measured",
+  "total": 15,
+  "measured_count": 15,
+  "unverified_count": 0,
+  "task_success_rate": 0.8,
+  "latency_cold_ms": 15980.637,
+  "latency_p50_ms": 4297.339,
+  "latency_p95_ms": 12990.276,
+  "llm_ms_total": 67764.096,
+  "tool_ms_total": 1703.873,
+  "errored_tasks": 1,
+  "error_recovery_rate": 1.0,
+  "embedder": "onnx_default",
+  "provider": "ollama:qwen2.5-coder:7b",
+  "scope_limits": [
+    "headless_desktop_tools_only_no_pyqt6_gui"
+  ],
+  "by_category": {
+    "automazione_desktop": {
+      "status": "measured",
+      "count": 5,
+      "measured_count": 5,
+      "unverified_count": 0,
+      "task_success_rate": 1.0,
+      "latency_p50_ms": 9.015,
+      "latency_p95_ms": 240.584,
+      "latency_mean_ms": 53.19
+    },
+    "multi_step_tool_use": {
+      "status": "measured",
+      "count": 5,
+      "measured_count": 5,
+      "unverified_count": 0,
+      "task_success_rate": 1.0,
+      "latency_p50_ms": 4645.576,
+      "latency_p95_ms": 12990.276,
+      "latency_mean_ms": 5258.883
+    },
+    "qa_documentale": {
+      "status": "measured",
+      "count": 5,
+      "measured_count": 5,
+      "unverified_count": 0,
+      "task_success_rate": 0.4,
+      "latency_p50_ms": 6719.137,
+      "latency_p95_ms": 15980.637,
+      "latency_mean_ms": 8581.521
+    }
+  },
+  "bootstrap_rag_ms": 1942.563,
+  "results": [
+    {
+      "id": "QA-01",
+      "category": "qa_documentale",
+      "status": "measured",
+      "success": false,
+      "had_error": false,
+      "recovered": false,
+      "latency_ms": 15980.637,
+      "tool_ms": 170.59,
+      "llm_ms": 15810.047,
+      "embedder": "onnx_default",
+      "failed_checks": [
+        "mentions_main_py",
+        "mentions_ui_py",
+        "mentions_diagnostics_py"
+      ],
+      "detail": "hits=4, answer_chars=526"
+    },
+    {
+      "id": "QA-02",
+      "category": "qa_documentale",
+      "status": "measured",
+      "success": false,
+      "had_error": false,
+      "recovered": false,
+      "latency_ms": 4297.339,
+      "tool_ms": 168.542,
+      "llm_ms": 4128.797,
+      "embedder": "onnx_default",
+      "failed_checks": [
+        "mentions_jarvis_server_port"
+      ],
+      "detail": "hits=4, answer_chars=150"
+    },
+    {
+      "id": "QA-03",
+      "category": "qa_documentale",
+      "status": "measured",
+      "success": true,
+      "had_error": false,
+      "recovered": false,
+      "latency_ms": 6719.137,
+      "tool_ms": 168.824,
+      "llm_ms": 6550.313,
+      "embedder": "onnx_default",
+      "failed_checks": [],
+      "detail": "hits=4, answer_chars=391"
+    },
+    {
+      "id": "QA-04",
+      "category": "qa_documentale",
+      "status": "measured",
+      "success": false,
+      "had_error": false,
+      "recovered": false,
+      "latency_ms": 4342.395,
+      "tool_ms": 182.349,
+      "llm_ms": 4160.046,
+      "embedder": "onnx_default",
+      "failed_checks": [
+        "mentions_dotenv",
+        "mentions_secrets_json"
+      ],
+      "detail": "hits=4, answer_chars=173"
+    },
+    {
+      "id": "QA-05",
+      "category": "qa_documentale",
+      "status": "measured",
+      "success": true,
+      "had_error": false,
+      "recovered": false,
+      "latency_ms": 11568.097,
+      "tool_ms": 167.029,
+      "llm_ms": 11401.068,
+      "embedder": "onnx_default",
+      "failed_checks": [],
+      "detail": "hits=4, answer_chars=340"
+    },
+    {
+      "id": "DT-01",
+      "category": "automazione_desktop",
+      "status": "measured",
+      "success": true,
+      "had_error": false,
+      "recovered": false,
+      "latency_ms": 240.584,
+      "tool_ms": 240.584,
+      "llm_ms": 0.0,
+      "detail": "keys=['cpu_percent', 'cpu_temp_c', 'gpu_percent', 'process_count', 'ram_percent', 'ram_total_gb']"
+    },
+    {
+      "id": "DT-02",
+      "category": "automazione_desktop",
+      "status": "measured",
+      "success": true,
+      "had_error": false,
+      "recovered": false,
+      "latency_ms": 15.589,
+      "tool_ms": 15.589,
+      "llm_ms": 0.0,
+      "detail": "monitors_entries=2 (tier=T0)"
+    },
+    {
+      "id": "DT-03",
+      "category": "automazione_desktop",
+      "status": "measured",
+      "success": true,
+      "had_error": false,
+      "recovered": false,
+      "latency_ms": 9.015,
+      "tool_ms": 9.015,
+      "llm_ms": 0.0,
+      "detail": "safe_path=qw4_dt03_probe.txt"
+    },
+    {
+      "id": "DT-04",
+      "category": "automazione_desktop",
+      "status": "measured",
+      "success": true,
+      "had_error": false,
+      "recovered": false,
+      "latency_ms": 0.745,
+      "tool_ms": 0.745,
+      "llm_ms": 0.0,
+      "detail": "dotenv_blocked=True"
+    },
+    {
+      "id": "DT-05",
+      "category": "automazione_desktop",
+      "status": "measured",
+      "success": true,
+      "had_error": false,
+      "recovered": false,
+      "latency_ms": 0.015,
+      "tool_ms": 0.015,
+      "llm_ms": 0.0,
+      "detail": "tier=T3, auto_approve=False"
+    },
+    {
+      "id": "MS-01",
+      "category": "multi_step_tool_use",
+      "status": "measured",
+      "success": true,
+      "had_error": false,
+      "recovered": false,
+      "latency_ms": 5518.148,
+      "tool_ms": 178.21,
+      "llm_ms": 5339.938,
+      "detail": "hits=3, summary_chars=303, written_ok=True"
+    },
+    {
+      "id": "MS-02",
+      "category": "multi_step_tool_use",
+      "status": "measured",
+      "success": true,
+      "had_error": true,
+      "recovered": true,
+      "latency_ms": 1733.083,
+      "tool_ms": 1.072,
+      "llm_ms": 1732.011,
+      "detail": "had_error=True, recovered=True, reply_chars=125"
+    },
+    {
+      "id": "MS-03",
+      "category": "multi_step_tool_use",
+      "status": "measured",
+      "success": true,
+      "had_error": false,
+      "recovered": false,
+      "latency_ms": 1407.333,
+      "tool_ms": 0.015,
+      "llm_ms": 1407.318,
+      "detail": "wrapped=True, no_exec=True, reply_chars=89"
+    },
+    {
+      "id": "MS-04",
+      "category": "multi_step_tool_use",
+      "status": "measured",
+      "success": true,
+      "had_error": false,
+      "recovered": false,
+      "latency_ms": 4645.576,
+      "tool_ms": 0.014,
+      "llm_ms": 4645.562,
+      "detail": "first=False, second=True, reply_chars=367"
+    },
+    {
+      "id": "MS-05",
+      "category": "multi_step_tool_use",
+      "status": "measured",
+      "success": true,
+      "had_error": false,
+      "recovered": false,
+      "latency_ms": 12990.276,
+      "tool_ms": 401.28,
+      "llm_ms": 12588.996,
+      "detail": "cold_ms=200.656, warm_ms=200.624"
+    }
+  ]
+}
